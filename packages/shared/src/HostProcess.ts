@@ -134,7 +134,7 @@ export const Addresses = Context.Reference<Effect.Effect<ReadonlySet<string>>>(
   {
     // The enclosing operation owns the span for this inline handler.
     defaultValue: Effect.fnUntraced(function* () {
-      const interfaces = Object.values(NodeOS.networkInterfaces())
+      const interfaces = Object.values((yield* NetworkInterfaces)())
         .flat()
         .flatMap((entry) => (entry ? [entry.address] : []));
       const hostname = NodeOS.hostname();
@@ -157,17 +157,13 @@ export const Addresses = Context.Reference<Effect.Effect<ReadonlySet<string>>>(
 export const TunnelAddresses = Context.Reference<Effect.Effect<ReadonlySet<string>>>(
   "@t3tools/shared/HostProcess/TunnelAddresses",
   {
-    defaultValue: () =>
-      Effect.sync(
-        () =>
-          new Set(
-            Object.values(NodeOS.networkInterfaces())
-              .flat()
-              .flatMap((entry) =>
-                entry && entry.mac === "00:00:00:00:00:00" ? [entry.address] : [],
-              ),
-          ),
-      ),
+    defaultValue: Effect.fnUntraced(function* () {
+      return new Set(
+        Object.values((yield* NetworkInterfaces)())
+          .flat()
+          .flatMap((entry) => (entry && entry.mac === "00:00:00:00:00:00" ? [entry.address] : [])),
+      );
+    }),
   },
 );
 

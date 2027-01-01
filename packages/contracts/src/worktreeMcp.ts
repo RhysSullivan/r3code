@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 
 import { GitRefName, TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { TASK_FOLDER_DEFAULT_REPOSITORIES_MAX } from "./workspaceFolders.ts";
 
 /** Uses the managed worktree folder; handoff detaches the provider, ending this turn and resuming there next run. */
 export const WorktreeMcpHandoffInput = Schema.Struct({
@@ -15,6 +16,14 @@ export const WorktreeMcpHandoffInput = Schema.Struct({
       description:
         "True: fetch, start from the remote ref; check `startedFromOrigin`. Default: server setting.",
     }),
+  ),
+  repositories: Schema.optional(
+    Schema.Array(TrimmedNonEmptyString)
+      .check(Schema.isMaxLength(TASK_FOLDER_DEFAULT_REPOSITORIES_MAX))
+      .annotate({
+        description:
+          "Project of several repositories: the ones this thread changes, as paths in the project folder. Required above 8.",
+      }),
   ),
   runSetupScript: Schema.optional(
     Schema.Boolean.annotate({

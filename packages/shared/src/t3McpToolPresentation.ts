@@ -96,6 +96,7 @@ export type T3McpToolSummaryAction =
   | "html-preview"
   | "html-render"
   | "send-to-user"
+  | "status-update"
   | "feedback"
   | "tool-search";
 
@@ -363,6 +364,11 @@ const T3_MCP_TOOL_DEFINITIONS = {
     "browser",
     "browser",
   ),
+  browser_hand_to_user: tool(
+    ["Hand", "Handing", "Handed", "a page to you in the Browser panel"],
+    "browser",
+    "browser",
+  ),
   device_list: tool(["List", "Listing", "Listed", "simulators and emulators"], "device", "device"),
   device_open: tool(
     ["Open", "Opening", "Opened", "a device in the Device panel"],
@@ -384,6 +390,7 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Handle", "Handling", "Handled", "pending questions"],
     "question-respond",
   ),
+  t3_ask: tool(["Ask", "Asking", "Asked", "a model"], "thread-send"),
   t3_workflow: tool(["Use", "Using", "Used", "workflow runs"], "thread-send"),
   t3_submit_output: tool(["Submit", "Submitting", "Submitted", "the result"], "thread-send"),
   t3_queue_list: tool(["List", "Listing", "Listed", "queued messages"], "queue-list"),
@@ -421,6 +428,11 @@ const T3_MCP_TOOL_DEFINITIONS = {
   t3_thread_search: tool(["Search", "Searching", "Searched", "thread content"], "thread-search"),
   t3_thread_transfers: tool(["Read", "Reading", "Read", "thread transfers"], "thread-transfers"),
   t3_thread_organize: tool(["Organize", "Organizing", "Organized", "a thread"], "thread-organize"),
+  t3_captain_thread: tool(["Take over", "Taking over", "Took over", "a thread"], "thread-organize"),
+  t3_captain_thread_give_back: tool(
+    ["Give back", "Giving back", "Gave back", "a thread"],
+    "thread-organize",
+  ),
   t3_thread_group: tool(["Organize", "Organizing", "Organized", "a thread"], "thread-organize"),
   t3_thread_update: tool(["Update", "Updating", "Updated", "T3 thread metadata"], "thread-update"),
   t3_worktree_list: tool(["List", "Listing", "Listed", "workspace branches"], "worktree-list"),
@@ -468,6 +480,10 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Import", "Importing", "Imported", "a thread from another environment"],
     "thread-create",
   ),
+  t3_linked_mention_next: tool(
+    ["Collect", "Collecting", "Collected", "a notification for a linked environment"],
+    "thread-send",
+  ),
   t3_thread_delegation_claims: tool(
     ["Update", "Updating", "Updated", "T3 thread metadata"],
     "thread-update",
@@ -478,6 +494,55 @@ const T3_MCP_TOOL_DEFINITIONS = {
   t3_project_update: tool(["Update", "Updating", "Updated", "a project"], "project-update"),
   t3_project_delete: tool(["Delete", "Deleting", "Deleted", "a project"], "project-delete"),
   t3_project_clone: tool(["Clone", "Cloning", "Cloned", "a repository"], "project-clone"),
+  t3_claude_project_list: tool(["List", "Listing", "Listed", "Claude Projects"], "project-list"),
+  t3_claude_project_get: tool(["Read", "Reading", "Read", "a Claude Project"], "project-read"),
+  t3_claude_project_create: tool(
+    ["Create", "Creating", "Created", "a Claude Project"],
+    "project-create",
+  ),
+  t3_claude_project_update: tool(
+    ["Update", "Updating", "Updated", "a Claude Project"],
+    "project-update",
+  ),
+  t3_claude_project_delete: tool(
+    ["Delete", "Deleting", "Deleted", "a Claude Project"],
+    "project-delete",
+  ),
+  t3_claude_project_set_thread: tool(
+    ["Change", "Changing", "Changed", "a chat's Claude Project"],
+    "thread-organize",
+  ),
+  t3_claude_project_read_file: tool(
+    ["Read", "Reading", "Read", "a Claude Project file"],
+    "project-read",
+  ),
+  t3_claude_project_write_file: tool(
+    ["Save", "Saving", "Saved", "a Claude Project file"],
+    "project-update",
+  ),
+  t3_claude_project_delete_file: tool(
+    ["Delete", "Deleting", "Deleted", "a Claude Project file"],
+    "project-update",
+  ),
+  t3_group_create: tool(["Start", "Starting", "Started", "a group chat"], "thread-send"),
+  t3_group_post: tool(["Post", "Posting", "Posted", "in a group chat"], "thread-send"),
+  t3_group_read: tool(["Read", "Reading", "Read", "a group chat"], "thread-send"),
+  t3_group_list: tool(["List", "Listing", "Listed", "group chats"], "thread-send"),
+  t3_group_members: tool(
+    ["Change", "Changing", "Changed", "who follows a group chat"],
+    "thread-send",
+  ),
+  t3_group_close: tool(["Close", "Closing", "Closed", "a group chat"], "thread-send"),
+  t3_message_search: tool(["Search", "Searching", "Searched", "messages"], "thread-search"),
+  t3_responsibilities_update: tool(
+    ["Update", "Updating", "Updated", "the project's list"],
+    "project-update",
+  ),
+  t3_responsibilities_list: tool(["Read", "Reading", "Read", "the project's list"], "project-read"),
+  t3_claude_project_search: tool(
+    ["Search", "Searching", "Searched", "Claude Project files"],
+    "project-read",
+  ),
   t3_attachment_prepare_upload: tool(
     ["Prepare", "Preparing", "Prepared", "an attachment upload"],
     "attachment-prepare",
@@ -489,7 +554,10 @@ const T3_MCP_TOOL_DEFINITIONS = {
   t3_thread_send_attachments: tool(["Send", "Sending", "Sent", "attachments"], "attachment-send"),
   html_preview: tool(["Preview", "Previewing", "Previewed", "an HTML page"], "html-preview"),
   html_render: tool(["Render", "Rendering", "Rendered", "an HTML page"], "html-render"),
+  show_thread_visual: tool(["Show", "Showing", "Showed", "a thread's page"], "html-render"),
   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
+  message_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
+  user_status_update: tool(["Update", "Updating", "Updated", "its status"], "status-update"),
   t3_feedback: tool(["Write", "Writing", "Wrote", "T3 feedback"], "feedback"),
   tool_search: tool(["Search", "Searching", "Searched", "T3 tools"], "tool-search"),
 } satisfies Record<string, T3McpToolDefinition>;
@@ -571,6 +639,7 @@ const asSummaryInput = (input: unknown): SummaryInput | undefined =>
 /** Action tools present each call as the single-purpose tool its action replaced. */
 const ACTION_TOOLS: Readonly<Record<string, (action: string) => string | undefined>> = {
   preview_act: (action) => `preview_${action}`,
+  t3_captain_thread: (action) => `t3_captain_thread_${action}`,
   t3_queue: (action) => `t3_queue_${action}`,
   t3_pending_request: (action) => `t3_pending_request_${action}`,
   t3_thread_transfer: (action) =>

@@ -31,6 +31,8 @@ import {
 import { graphemeCutIndex } from "./String.ts";
 
 export const HTML_RENDER_TOOL_NAME = "html_render";
+/** How a captain shows a page one of its threads rendered; it has no pages of its own. */
+export const SHOW_THREAD_VISUAL_TOOL_NAME = "show_thread_visual";
 export const HTML_RENDER_MIN_HEIGHT = 80;
 export const HTML_RENDER_MAX_HEIGHT = 2000;
 // A client fits the frame to the live page up to this height. It only stops a

@@ -12,6 +12,59 @@ import {
   SpeechSynthesisTimingsRequest,
 } from "./readAloud.ts";
 import { BrowserLinkTarget } from "./settings.ts";
+import { ResponsibilityListResult, ResponsibilityUserChange } from "./responsibility.ts";
+import {
+  AgentGroupListQuery,
+  AgentGroupListResult,
+  AgentGroupMentionChange,
+  AgentGroupMentionChangeResult,
+  AgentGroupMentionPage,
+  AgentGroupMentionQuery,
+  AgentGroupParams,
+  AgentGroupSummary,
+} from "./agentGroups.ts";
+import {
+  ChatNotificationChange,
+  ChatNotificationPage,
+  ChatNotificationQuery,
+  AlertTake,
+  AlertTaken,
+  PushDevice,
+  PushDeviceResult,
+  UserPresence,
+} from "./chatNotification.ts";
+import { ActivityChange } from "./activityChange.ts";
+import { WorkDoneSeenRequest } from "./workDone.ts";
+import { WorkDoneList, WorkDonePage } from "./workDoneEntry.ts";
+import {
+  TopicProjectConflictError,
+  TopicProjectCreatePayload,
+  TopicProjectDeleteResult,
+  TopicProjectDetail,
+  TopicProjectDocContent,
+  TopicProjectDocContentParams,
+  TopicProjectDocDeleteResult,
+  TopicProjectDocParams,
+  TopicProjectDocWriteRequest,
+  TopicProjectDocWriteResult,
+  TopicProjectExistsError,
+  TopicProjectInstructionsWriteRequest,
+  TopicProjectInvalidError,
+  TopicProjectListResult,
+  TopicProjectNesting,
+  TopicProjectOrder,
+  TopicProjectMemoryWriteRequest,
+  TopicProjectNotFoundError,
+  TopicProjectParams,
+  TopicProjectResponsibilityNotFoundError,
+  TopicProjectSearchHit,
+  TopicProjectSearchRequest,
+  TopicProjectSummary,
+  TopicProjectThreadRequest,
+  TopicProjectTooLargeError,
+  TopicProjectUpdateRequest,
+  TopicProjectWriteResult,
+} from "./topicProject.ts";
 import * as Context from "effect/Context";
 import type * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
@@ -1213,8 +1266,265 @@ class EnvironmentWebhooksHttpApi extends HttpApiGroup.make("webhooks")
   .add(HttpApiEndpoint.get("webhookGet", WEBHOOK_PATH, webhookEndpoint))
   .annotate(HttpApi.RedactedNames, { params: ["token"] }) {}
 
+class EnvironmentAgentGroupsHttpApi extends HttpApiGroup.make("agentGroups")
+  .add(
+    HttpApiEndpoint.get("list", "/api/agent-groups", {
+      headers: OptionalBearerHeaders,
+      query: AgentGroupListQuery,
+      success: AgentGroupListResult,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("get", "/api/agent-groups/:threadId", {
+      headers: OptionalBearerHeaders,
+      params: AgentGroupParams,
+      success: Schema.NullOr(AgentGroupSummary),
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("mentions", "/api/agent-group-mentions", {
+      headers: OptionalBearerHeaders,
+      query: AgentGroupMentionQuery,
+      success: AgentGroupMentionPage,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("changeMention", "/api/agent-group-mentions/:threadId", {
+      headers: OptionalBearerHeaders,
+      params: AgentGroupParams,
+      payload: AgentGroupMentionChange,
+      success: AgentGroupMentionChangeResult,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  ) {}
+
+class EnvironmentNotificationsHttpApi extends HttpApiGroup.make("notifications")
+  .add(
+    HttpApiEndpoint.get("list", "/api/notifications", {
+      headers: OptionalBearerHeaders,
+      query: ChatNotificationQuery,
+      success: ChatNotificationPage,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("change", "/api/notifications", {
+      headers: OptionalBearerHeaders,
+      payload: ChatNotificationChange,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("reportPresence", "/api/notifications/presence", {
+      headers: OptionalBearerHeaders,
+      payload: UserPresence,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("takeAlert", "/api/notifications/take", {
+      headers: OptionalBearerHeaders,
+      payload: AlertTake,
+      success: AlertTaken,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.put("registerDevice", "/api/notifications/device", {
+      headers: OptionalBearerHeaders,
+      payload: PushDevice,
+      success: PushDeviceResult,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.delete("forgetDevice", "/api/notifications/device", {
+      headers: OptionalBearerHeaders,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  ) {}
+
+const TOPIC_PROJECT_PATH = "/api/topic-projects/:slug";
+const EnvironmentTopicProjectErrors = [
+  EnvironmentRequestInvalidError,
+  ...EnvironmentScopedOperationErrors,
+  TopicProjectNotFoundError,
+  TopicProjectInvalidError,
+] as const;
+
+class EnvironmentTopicProjectsHttpApi extends HttpApiGroup.make("topicProjects")
+  .add(
+    HttpApiEndpoint.get("list", "/api/topic-projects", {
+      headers: OptionalBearerHeaders,
+      success: TopicProjectListResult,
+      error: EnvironmentScopedOperationErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.put("reorder", "/api/topic-projects/order", {
+      headers: OptionalBearerHeaders,
+      payload: TopicProjectOrder,
+      success: TopicProjectOrder,
+      error: [EnvironmentRequestInvalidError, ...EnvironmentScopedOperationErrors],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.put("nest", "/api/topic-projects/nesting", {
+      headers: OptionalBearerHeaders,
+      payload: TopicProjectNesting,
+      success: TopicProjectNesting,
+      error: [EnvironmentRequestInvalidError, ...EnvironmentScopedOperationErrors],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("create", "/api/topic-projects", {
+      headers: OptionalBearerHeaders,
+      payload: TopicProjectCreatePayload,
+      success: TopicProjectDetail,
+      error: [...EnvironmentTopicProjectErrors, TopicProjectExistsError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("get", TOPIC_PROJECT_PATH, {
+      headers: OptionalBearerHeaders,
+      params: TopicProjectParams,
+      success: TopicProjectDetail,
+      error: EnvironmentTopicProjectErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.patch("update", TOPIC_PROJECT_PATH, {
+      headers: OptionalBearerHeaders,
+      params: TopicProjectParams,
+      payload: TopicProjectUpdateRequest,
+      success: TopicProjectDetail,
+      error: EnvironmentTopicProjectErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.delete("remove", TOPIC_PROJECT_PATH, {
+      headers: OptionalBearerHeaders,
+      params: TopicProjectParams,
+      success: TopicProjectDeleteResult,
+      error: EnvironmentTopicProjectErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.put("writeInstructions", `${TOPIC_PROJECT_PATH}/instructions`, {
+      headers: OptionalBearerHeaders,
+      params: TopicProjectParams,
+      payload: TopicProjectInstructionsWriteRequest,
+      success: TopicProjectWriteResult,
+      error: [...EnvironmentTopicProjectErrors, TopicProjectConflictError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.put("writeMemory", `${TOPIC_PROJECT_PATH}/memory`, {
+      headers: OptionalBearerHeaders,
+      params: TopicProjectParams,
+      payload: TopicProjectMemoryWriteRequest,
+      success: TopicProjectWriteResult,
+      error: [...EnvironmentTopicProjectErrors, TopicProjectConflictError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("readDoc", `${TOPIC_PROJECT_PATH}/docs/:kind/:fileName`, {
+      headers: OptionalBearerHeaders,
+      params: TopicProjectDocContentParams,
+      success: TopicProjectDocContent,
+      error: EnvironmentTopicProjectErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("writeDoc", `${TOPIC_PROJECT_PATH}/docs`, {
+      headers: OptionalBearerHeaders,
+      params: TopicProjectParams,
+      payload: TopicProjectDocWriteRequest,
+      success: TopicProjectDocWriteResult,
+      error: [...EnvironmentTopicProjectErrors, TopicProjectTooLargeError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.delete("removeDoc", `${TOPIC_PROJECT_PATH}/docs/:fileName`, {
+      headers: OptionalBearerHeaders,
+      params: TopicProjectDocParams,
+      success: TopicProjectDocDeleteResult,
+      error: EnvironmentTopicProjectErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("search", `${TOPIC_PROJECT_PATH}/search`, {
+      headers: OptionalBearerHeaders,
+      params: TopicProjectParams,
+      payload: TopicProjectSearchRequest,
+      success: Schema.Array(TopicProjectSearchHit),
+      error: EnvironmentTopicProjectErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("setThread", `${TOPIC_PROJECT_PATH}/threads`, {
+      headers: OptionalBearerHeaders,
+      params: TopicProjectParams,
+      payload: TopicProjectThreadRequest,
+      success: TopicProjectSummary,
+      error: EnvironmentTopicProjectErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("responsibilities", `${TOPIC_PROJECT_PATH}/responsibilities`, {
+      headers: OptionalBearerHeaders,
+      params: TopicProjectParams,
+      success: ResponsibilityListResult,
+      error: EnvironmentTopicProjectErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("changeResponsibility", `${TOPIC_PROJECT_PATH}/responsibilities`, {
+      headers: OptionalBearerHeaders,
+      params: TopicProjectParams,
+      payload: ResponsibilityUserChange,
+      success: ResponsibilityListResult,
+      error: [...EnvironmentTopicProjectErrors, TopicProjectResponsibilityNotFoundError],
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("workDone", `${TOPIC_PROJECT_PATH}/work-done`, {
+      headers: OptionalBearerHeaders,
+      params: TopicProjectParams,
+      query: Schema.Struct({
+        before: Schema.optionalKey(Schema.String),
+        /** Everything without it. */
+        list: Schema.optionalKey(WorkDoneList),
+      }),
+      success: WorkDonePage,
+      error: EnvironmentTopicProjectErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("seeWorkDone", `${TOPIC_PROJECT_PATH}/work-done/seen`, {
+      headers: OptionalBearerHeaders,
+      params: TopicProjectParams,
+      payload: WorkDoneSeenRequest,
+      error: EnvironmentTopicProjectErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.post("changeActivity", `${TOPIC_PROJECT_PATH}/activity`, {
+      headers: OptionalBearerHeaders,
+      params: TopicProjectParams,
+      payload: ActivityChange,
+      error: EnvironmentTopicProjectErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  ) {}
+
 export class EnvironmentHttpApi extends HttpApi.make("environment")
   .add(EnvironmentMetadataHttpApi)
+  .add(EnvironmentAgentGroupsHttpApi)
+  .add(EnvironmentNotificationsHttpApi)
+  .add(EnvironmentTopicProjectsHttpApi)
   .add(EnvironmentAuthHttpApi)
   .add(EnvironmentMcpOAuthHttpApi)
   .add(EnvironmentOrchestrationHttpApi)

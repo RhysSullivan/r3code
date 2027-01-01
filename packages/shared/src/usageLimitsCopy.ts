@@ -81,7 +81,9 @@ export function collectLimitNotices(
   presentations: LimitPresentations,
   resolve: M = mSource,
 ): readonly string[] {
-  return collectLimitNoticesWith(presentations, limitNoticeCopy(resolve));
+  return collectLimitNoticesWith(presentations, limitNoticeCopy(resolve)).map((notice) =>
+    notice.replace(/[^\s@]+@[^\s@]+/g, "•••"),
+  );
 }
 
 /** @public */

@@ -18,6 +18,7 @@ export const MAX_CITATION_HREF_LENGTH =
       3 * ASSISTANT_CITATION_MAX_ID_LENGTH +
       2 * ASSISTANT_CITATION_CONTEXT_LENGTH) +
   1_000;
+const CITATION_LINK_OPENING = `[Assistant quote](${CITATION_HREF_PREFIX}`;
 const CITATION_LINK = new RegExp(
   String.raw`\[Assistant quote\]\((${CITATION_HREF_PREFIX}[^\s)]{1,${MAX_CITATION_HREF_LENGTH - CITATION_HREF_PREFIX.length}})\)`,
   "g",
@@ -128,6 +129,115 @@ export function collectAssistantCitations(text: string) {
     });
   }
   return citations;
+}
+
+const CONTEXT_CHIP = /!?\[([^[\]\n]*)\]\(t3-context:\/\/v1\/([a-z0-9-]+)\/[^\s)]*\)/giu;
+
+/**
+ * What the user wrote in a message that quotes something: a comment they put on a quote is often all
+ * of it. A quote itself is left out, and any other chip keeps its name.
+ */
+export function wordsBesideQuotes(text: string): string {
+  const quotes = collectAssistantCitations(text);
+  const rest = quotes
+    .reduce((left, { source }) => left.replace(source, " "), text)
+    .replace(CONTEXT_CHIP, (_, label: string, kind: string) => (kind === "response" ? " " : label));
+  return [...quotes.flatMap(({ citation }) => citation.comment ?? []), rest]
+    .map((part) => part.trim())
+    .filter((part) => part !== "")
+    .join("\n");
+}
+
+/** The quote a draft begins with, which a composer shows above its text, and where that text begins. */
+export function leadingAssistantCitation(text: string) {
+  const quote = text.startsWith(CITATION_LINK_OPENING)
+    ? collectAssistantCitations(text)[0]
+    : undefined;
+  if (quote?.start !== 0) return { quote: null, length: 0 };
+  // One space belongs to the quote. Any other is the user's.
+  return { quote, length: text[quote.end] === " " ? quote.end + 1 : quote.end };
+}
+
+/** A draft with other text after the quote it begins with. */
+export function withTextAfterCitation(draft: string, text: string): string {
+  const lead = draft.slice(0, leadingAssistantCitation(draft).length);
+  return lead === "" || lead.endsWith(" ") || text === "" ? lead + text : `${lead} ${text}`;
+}
+
+/**
+ * A draft without its quotes, except the one at `keep`, and where the position `at` ends up in it.
+ * What the user wrote about a quote stays where that was, on a line of its own at the beginning.
+ */
+export function withoutAssistantCitations(
+  text: string,
+  {
+    at = text.length,
+    keep,
+  }: { readonly at?: number | undefined; readonly keep?: number | undefined } = {},
+): { readonly text: string; readonly at: number } {
+  let result = "";
+  let cursor = 0;
+  let position = at;
+  let isBeginning = true;
+  const append = (part: string) => {
+    if (part.trim() !== "") isBeginning = false;
+    result += part;
+  };
+  for (const { citation, start, end } of collectAssistantCitations(text)) {
+    if (start === keep) continue;
+    append(text.slice(cursor, start));
+    cursor = text[end] === " " ? end + 1 : end;
+    const space = text.slice(end, cursor);
+    const comment = citation.comment ?? "";
+    const rest = cursor < text.length;
+    const left = comment === "" ? "" : comment + (isBeginning ? (rest ? "\n" : "") : space);
+    result += left;
+    if (at > start) position = at >= cursor ? result.length + at - cursor : result.length;
+  }
+  append(text.slice(cursor));
+  return { text: result, at: Math.min(position, result.length) };
+}
+
+export const hasAssistantCitation = (text: string) =>
+  text.includes(CITATION_LINK_OPENING) && collectAssistantCitations(text).length > 0;
+
+const samePassage = (left: AssistantCitation, right: AssistantCitation) =>
+  serializeAssistantCitation(withAssistantCitationComment(left, "")) ===
+  serializeAssistantCitation(withAssistantCitationComment(right, ""));
+
+/**
+ * A draft that begins with this quote in place of any other. The passage it quotes already keeps
+ * its comment.
+ */
+export function withAssistantCitation(
+  text: string,
+  citation: AssistantCitation,
+  at = text.length,
+): { readonly text: string; readonly at: number } {
+  if (collectAssistantCitations(text).some((quote) => samePassage(quote.citation, citation))) {
+    return { text, at };
+  }
+  const lead = `${serializeAssistantCitation(citation)} `;
+  const rest = withoutAssistantCitations(text, { at });
+  return { text: lead + rest.text, at: lead.length + rest.at };
+}
+
+/**
+ * A draft replies to one message at a time. Of several quotes the newest stays: one that `previous`
+ * did not have, or else the last. `at` is where a position in it ends up.
+ */
+export function withOneAssistantCitation(
+  text: string,
+  previous = "",
+  at = text.length,
+): { readonly text: string; readonly at: number } {
+  if (text.indexOf(CITATION_LINK_OPENING) === text.lastIndexOf(CITATION_LINK_OPENING)) {
+    return { text, at };
+  }
+  const quotes = collectAssistantCitations(text);
+  if (quotes.length < 2) return { text, at };
+  const newest = quotes.findLast(({ source }) => !previous.includes(source)) ?? quotes.at(-1);
+  return withoutAssistantCitations(text, { at, keep: newest?.start });
 }
 
 export function assistantCitationsToPlainText(prompt: string): string {

@@ -7,6 +7,7 @@ import * as Predicate from "effect/Predicate";
 import {
   HTML_RENDER_TOOL_NAME,
   readHtmlRenderReference,
+  SHOW_THREAD_VISUAL_TOOL_NAME,
   type HtmlRenderReference,
 } from "./htmlRender.ts";
 import {
@@ -18,11 +19,24 @@ import {
 import { resolveT3McpToolId } from "./t3McpToolPresentation.ts";
 
 export const SEND_TO_USER_TOOL_NAME = "send_to_user";
+/** How a captain speaks to the user; in its thread nothing else it writes is shown. */
+export const MESSAGE_USER_TOOL_NAME = "message_user";
+export const USER_STATUS_UPDATE_TOOL_NAME = "user_status_update";
+/** Starts the id of the timeline marker for a thread that became, or stopped being, a captain. */
+export const CAPTAIN_ROLE_ITEM_PREFIX = "turn-item:captain-role:";
 const HOME_WIDGET_SET_TOOL_NAME = "t3_widget_set";
 // 4,000 UTF-16 units stay inside MAX_PARSED_BYTES even as 3-byte characters.
 export const SEND_TO_USER_MAX_LENGTH = 4_000;
+/** Room for a finished answer a captain passes on as written, so it never has to be split. */
+export const MESSAGE_USER_MAX_LENGTH = 12_000;
+/** Apps from before `fullMessage` show nothing at all of a longer `sentMessage`. */
+const OLD_APP_MESSAGE_MAX_LENGTH = 4_000;
+const OLD_APP_NOTICE =
+  "\n\n---\n\n**This message goes on.** This version of T3 Code is too old to show the rest. Reload or update the app to read all of it.";
 
 const MAX_PARSED_BYTES = 16_384;
+// JSON can take six bytes for one character of a message; the rest is what comes with it.
+const MAX_MESSAGE_RESULT_BYTES = 6 * MESSAGE_USER_MAX_LENGTH + 8_192;
 const MAX_METADATA_BYTES = 8_192;
 const MAX_ID_LENGTH = 256;
 const MAX_THREADS = 100;
@@ -68,6 +82,10 @@ interface CompactToolOutput {
   guides?: Array<{ outcome: "started" | "running" | "failed" }>;
   checks?: Array<{ rerun: boolean }>;
   sentMessage?: string;
+  /** All of a message too long for older apps, which read only `sentMessage`: how it begins. */
+  fullMessage?: string;
+  /** The finished work a captain's message is about. */
+  workDoneId?: string;
   homeWidgetId?: string;
 }
 
@@ -140,6 +158,37 @@ function boundedId(value: unknown): string | undefined {
   return Array.from(value).join("");
 }
 
+/** How a long message begins, for an app that cannot show all of it, and that it goes on. */
+function beginningForOldApps(message: string): string {
+  const fence = "\n```";
+  const room = OLD_APP_MESSAGE_MAX_LENGTH - OLD_APP_NOTICE.length - fence.length;
+  const head = message.slice(0, room);
+  const end = ["\n\n", "\n", " "].map((gap) => head.lastIndexOf(gap)).find((at) => at > room / 2);
+  const shown = head
+    .slice(0, end)
+    .replace(/[\uD800-\uDBFF]$|\n#+ [^\n]*\s*$/u, "")
+    .trimEnd();
+  const isInCode = (shown.match(/^```/gmu)?.length ?? 0) % 2 === 1;
+  return `${shown}${isInCode ? fence : ""}${OLD_APP_NOTICE}`;
+}
+
+/** The wire carries what this returns, and clients read it again. */
+function readSentMessage(
+  data: Record<PropertyKey, unknown>,
+): Pick<CompactToolOutput, "sentMessage" | "fullMessage"> {
+  const message = data.fullMessage ?? data.sentMessage;
+  if (
+    typeof message !== "string" ||
+    message.trim() === "" ||
+    message.length > MESSAGE_USER_MAX_LENGTH
+  ) {
+    return {};
+  }
+  return message.length <= OLD_APP_MESSAGE_MAX_LENGTH
+    ? { sentMessage: message }
+    : { sentMessage: beginningForOldApps(message), fullMessage: message };
+}
+
 // All or nothing: a partial list would make the summary report wrong counts.
 function readEntries<T>(
   value: unknown,
@@ -170,7 +219,11 @@ export function compactDynamicToolOutput(
   const readsThread = resolveT3McpToolId(toolName) === "t3_thread_read";
   const budget: ResultReadBudget = {
     // Thread-read pages can exceed the generic envelope budget before JSON escaping.
-    remainingBytes: readsThread ? 128 * 1024 : MAX_PARSED_BYTES,
+    remainingBytes: readsThread
+      ? 128 * 1024
+      : mayCarrySentMessage(toolName)
+        ? MAX_MESSAGE_RESULT_BYTES
+        : MAX_PARSED_BYTES,
     remainingNodes: MAX_ENVELOPE_NODES,
     exceeded: false,
   };
@@ -209,12 +262,11 @@ export function compactDynamicToolOutput(
       typeof entry.rerun === "boolean" ? { rerun: entry.rerun } : undefined,
     );
     if (checks !== undefined) output.checks = checks;
-    if (
-      typeof data.sentMessage === "string" &&
-      data.sentMessage.trim() !== "" &&
-      data.sentMessage.length <= SEND_TO_USER_MAX_LENGTH
-    ) {
-      output.sentMessage = data.sentMessage;
+    const sent = readSentMessage(data);
+    if (sent.sentMessage !== undefined) {
+      Object.assign(output, sent);
+      const workDoneId = boundedId(data.workDoneId);
+      if (workDoneId !== undefined) output.workDoneId = workDoneId;
     }
     // The wire carries this compact form, which clients compact again.
     const homeWidgetId = boundedId(
@@ -291,15 +343,17 @@ export function compactDynamicToolOutput(
 }
 
 // OpenCode 2 Code Mode reports a script's nested T3 tool calls as one item with the script's result.
-const OPENCODE_CODE_MODE_TOOL_NAME = "execute";
+export const OPENCODE_CODE_MODE_TOOL_NAME = "execute";
 
 export function htmlRenderFromToolItem(item: {
   readonly toolName: string | null | undefined;
   readonly output?: unknown;
 }): HtmlRenderReference | undefined {
+  const id = resolveT3McpToolId(item.toolName);
   if (
     item.toolName !== OPENCODE_CODE_MODE_TOOL_NAME &&
-    resolveT3McpToolId(item.toolName) !== HTML_RENDER_TOOL_NAME
+    id !== HTML_RENDER_TOOL_NAME &&
+    id !== SHOW_THREAD_VISUAL_TOOL_NAME
   ) {
     return undefined;
   }
@@ -307,19 +361,37 @@ export function htmlRenderFromToolItem(item: {
   return output?.isError ? undefined : output?.htmlRender;
 }
 
-/** The text `send_to_user` showed the user, which clients render as the agent's own words. */
+const isSentMessageTool = (toolName: string | null | undefined): boolean => {
+  const id = resolveT3McpToolId(toolName);
+  return id === SEND_TO_USER_TOOL_NAME || id === MESSAGE_USER_TOOL_NAME;
+};
+
+const mayCarrySentMessage = (toolName: string | null | undefined): boolean =>
+  toolName === OPENCODE_CODE_MODE_TOOL_NAME || isSentMessageTool(toolName);
+
+/** The text `send_to_user` or `message_user` showed the user, which clients render as the agent's own words. */
 export function sentMessageFromToolItem(item: {
   readonly toolName: string | null | undefined;
   readonly output?: unknown;
 }): string | undefined {
-  if (
-    item.toolName !== OPENCODE_CODE_MODE_TOOL_NAME &&
-    resolveT3McpToolId(item.toolName) !== SEND_TO_USER_TOOL_NAME
-  ) {
-    return undefined;
-  }
-  const output = compactDynamicToolOutput(item.output);
-  return output?.isError ? undefined : output?.sentMessage;
+  if (!mayCarrySentMessage(item.toolName)) return undefined;
+  const output = compactDynamicToolOutput(item.output, item.toolName);
+  return output?.isError ? undefined : (output?.fullMessage ?? output?.sentMessage);
+}
+
+/** What a sent message carries besides its text: the page shown in it, and the finished work it is about. */
+export function sentMessageExtrasFromToolItem(item: {
+  readonly toolName: string | null | undefined;
+  readonly output?: unknown;
+}): { readonly htmlRender?: HtmlRenderReference; readonly workDoneId?: string } {
+  if (!isSentMessageTool(item.toolName)) return {};
+  const output = compactDynamicToolOutput(item.output, item.toolName);
+  if (output === undefined || output.isError || output.sentMessage === undefined) return {};
+  const { htmlRender, workDoneId } = output;
+  return {
+    ...(htmlRender === undefined ? {} : { htmlRender }),
+    ...(workDoneId === undefined ? {} : { workDoneId }),
+  };
 }
 
 /** The thread-owned file `preview_recording_stop` stored for the agent. */

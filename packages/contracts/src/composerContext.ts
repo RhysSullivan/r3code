@@ -15,6 +15,7 @@ import {
   TurnItemId,
 } from "./baseSchemas.ts";
 import { GUEST_MESSAGE_MAX_LENGTH, GUEST_NAME_MAX_LENGTH } from "./guestShare.ts";
+import { TopicProjectSlug } from "./topicProject.ts";
 
 /** Image and file records reference `ChatAttachment` ids, never bytes. */
 
@@ -29,6 +30,7 @@ export const COMPOSER_CONTEXT_KINDS = [
   "skill",
   "thread",
   "environment",
+  "project",
   "response",
 ] as const;
 export type KnownComposerContextKind = (typeof COMPOSER_CONTEXT_KINDS)[number];
@@ -247,6 +249,29 @@ export const EnvironmentContextRecord = Schema.Struct({
 export type EnvironmentContextRecord = typeof EnvironmentContextRecord.Type;
 
 /**
+ * A Claude Project, mentioned so the agent can find it and its main chat. Only identity travels,
+ * never its instructions, memory or files. The slug outlives a rename; the rest is as of the mention.
+ */
+export const ProjectContextRecord = Schema.Struct({
+  ...recordBase,
+  kind: Schema.Literal("project"),
+  /** The machine that holds the project and its main chat. */
+  environmentId: EnvironmentId,
+  slug: TopicProjectSlug,
+  name: ContextLabel,
+  /** Null while the project has no main chat. */
+  mainThreadId: Schema.NullOr(ThreadId),
+});
+export type ProjectContextRecord = typeof ProjectContextRecord.Type;
+
+/** Where a message can ask for work to go: a machine or a Claude Project. */
+export const DestinationContextRecord = Schema.Union([
+  EnvironmentContextRecord,
+  ProjectContextRecord,
+]);
+export type DestinationContextRecord = typeof DestinationContextRecord.Type;
+
+/**
  * An earlier assistant response the user is replying to. Only its identity and opening travel:
  * the agent rereads the rest by item id, so a reply costs the same however long the response is.
  */
@@ -301,6 +326,7 @@ export const KnownComposerContextRecord = Schema.Union([
   SkillContextRecord,
   ThreadContextRecord,
   EnvironmentContextRecord,
+  ProjectContextRecord,
   ResponseContextRecord,
 ]);
 export type KnownComposerContextRecord = typeof KnownComposerContextRecord.Type;

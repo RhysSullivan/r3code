@@ -23,6 +23,8 @@ export const HostPressureAgent = Schema.Struct({
   memoryBytes: NonNegativeInt,
   /** CPU cores in use, coarsely rounded; null until two samples exist. */
   cpuCores: Schema.NullOr(Schema.Number),
+  /** Work no thread started, such as a background service; `agent` is then its name. */
+  background: Schema.optionalKey(Schema.Boolean),
 });
 export type HostPressureAgent = typeof HostPressureAgent.Type;
 
@@ -53,7 +55,7 @@ export const HostPressure = Schema.Struct({
   disk: HostPressureLevel,
   /** Free bytes on the fullest of those volumes, coarsely rounded; null when unreadable. */
   diskFreeBytes: Schema.NullOr(NonNegativeInt),
-  /** The largest agents by the resource under pressure; empty while memory and CPU are calm. */
+  /** The largest agents and background services by the resource under pressure; empty while memory and CPU are calm. */
   heaviestAgents: Schema.Array(HostPressureAgent),
   /** Null when macOS reports pressure but T3 is below the alert threshold or cannot be measured. */
   macOSMemory: Schema.optionalKey(

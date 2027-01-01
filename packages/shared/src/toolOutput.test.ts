@@ -6,6 +6,7 @@ import {
   compactT3McpToolOutput,
   homeWidgetIdFromToolItem,
   mcpToolResultOutput,
+  MESSAGE_USER_MAX_LENGTH,
   SEND_TO_USER_MAX_LENGTH,
   sentMessageFromToolItem,
   toolOutputImages,
@@ -35,7 +36,6 @@ describe("compactDynamicToolOutput", () => {
       const json = JSON.stringify({ sentMessage, message: "Shown to the user." });
       expect(compactDynamicToolOutput([{ type: "text", text: json }])).toEqual({ sentMessage });
     }
-    expect(compactDynamicToolOutput({ sentMessage: `${longest}界` })).toBeUndefined();
     // OpenCode 2 Code Mode reports a script's nested send_to_user call as one `execute` item.
     const output = JSON.stringify({ sentMessage: "Draft", message: "Shown to the user." });
     expect(sentMessageFromToolItem({ toolName: "execute", output })).toBe("Draft");
@@ -51,6 +51,26 @@ describe("compactDynamicToolOutput", () => {
       compactT3McpToolOutput("t3-code.preview_recording_stop", { isError: true, id: "ignored" }),
     ).toEqual({ isError: true });
     expect(compactT3McpToolOutput("other.send_to_user", output)).toBeUndefined();
+  });
+
+  it("carries all of a captain's long message, and tells an older app that it goes on", () => {
+    const toolName = "mcp__t3-code__message_user";
+    const intro = "The answer, in two parts.\n\n";
+    const start = `${intro}\`\`\`\n${"界面\n".repeat(1_300)}`;
+    const message = `${start}${"x".repeat(MESSAGE_USER_MAX_LENGTH - start.length)}`;
+    const output = [{ type: "text", text: JSON.stringify({ sentMessage: message }) }];
+    const wire = compactDynamicToolOutput(output, toolName)!;
+    expect(wire.fullMessage).toBe(message);
+    expect(sentMessageFromToolItem({ toolName, output: wire })).toBe(message);
+    expect(compactDynamicToolOutput(wire, toolName)).toEqual(wire);
+    // An app from before this shows nothing of a `sentMessage` over 4,000 characters.
+    expect(wire.sentMessage!.length).toBeLessThanOrEqual(4_000);
+    expect(wire.sentMessage).toMatch(
+      /^The answer, in two parts\.[^]*界面\n```\n\n---\n\n\*\*This message goes on/,
+    );
+    expect(
+      sentMessageFromToolItem({ toolName, output: { sentMessage: `${message}x` } }),
+    ).toBeUndefined();
   });
 
   it("keeps a saved widget's id through the server's compaction and the client's", () => {

@@ -7,7 +7,7 @@ import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { isProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { resolveReportedProviderEnabled, type ServerSettings } from "@t3tools/contracts/settings";
-import { readCustomModelEntries } from "./model.ts";
+import { normalizeSelectionOptions, readCustomModelEntries } from "./model.ts";
 
 export type ModelListSource = {
   readonly settings: ServerSettings;
@@ -95,4 +95,39 @@ export function replaceHiddenModel(
   return selection && provider && isModelHidden(source.settings, provider, selection.model)
     ? firstListedModel(source, projectId, provider.instanceId)
     : selection;
+}
+
+const COORDINATOR_MODEL = {
+  driver: "claudeAgent",
+  model: "claude-opus-5-6",
+  options: [{ id: "effort", value: "low" }],
+};
+
+/**
+ * What a topic project's main chat starts on unless the user picks, ahead of the ordinary new-thread
+ * default. Null where the picker does not offer it, and that ordinary default applies. `preferred`,
+ * the configured default's instance, is tried first: with several accounts it names the one to use.
+ */
+export function projectCoordinatorDefaultModel(
+  source: ModelListSource,
+  projectId: ProjectId | null,
+  preferred: ModelSelection["instanceId"] | null,
+): ModelSelection | null {
+  const { driver, model: slug, options } = COORDINATOR_MODEL;
+  const isPreferred = (provider: ServerProvider) => provider.instanceId === preferred;
+  const candidates = [
+    ...source.providers.filter(isPreferred),
+    ...source.providers.filter((provider) => !isPreferred(provider)),
+  ];
+  for (const provider of candidates) {
+    if (provider.driver !== driver || !isProviderRunnable(source, projectId, provider)) continue;
+    const model = provider.models.find((candidate) => candidate.slug === slug);
+    if (!model || isModelHidden(source.settings, provider, slug)) continue;
+    return normalizeSelectionOptions(
+      { instanceId: provider.instanceId, model: slug, options },
+      provider.driver,
+      model.capabilities,
+    );
+  }
+  return null;
 }

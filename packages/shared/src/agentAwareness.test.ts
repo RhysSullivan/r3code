@@ -3,6 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   type EnvironmentId,
   type ThreadId,
+  RunId,
   RuntimeRequestId,
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
@@ -32,6 +33,8 @@ describe("projectThreadAwarenessV2", () => {
         | "pendingRuntimeRequest"
         | "lineage"
         | "settledOverride"
+        | "userNotification"
+        | "latestRunId"
       >
     > = {},
   ) => ({
@@ -42,6 +45,7 @@ describe("projectThreadAwarenessV2", () => {
       relationshipToParent: null,
     },
     title: "Integrate orchestration",
+    latestRunId: null,
     modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
     status: "running" as const,
     pendingRuntimeRequest: null,
@@ -251,6 +255,54 @@ describe("projectThreadAwarenessV2", () => {
         thread: v2Thread({ status: "completed", pendingBackgroundTasks: tasks }),
       }),
     ).toMatchObject({ phase });
+  });
+
+  it("alerts once for a notification its agent waits at, and not after the thread is settled", () => {
+    const states = [
+      { status: "running" },
+      { status: "completed" },
+      { status: "completed", settledOverride: "settled" },
+    ] as const;
+    const phases = states.map((fields) =>
+      projectThreadAwarenessV2({
+        environmentId: "env-1" as EnvironmentId,
+        project,
+        thread: v2Thread({
+          ...fields,
+          userNotification: { id: "w1", at: "2026-12-28T20:00:00.000Z", waits: true },
+        }),
+      }),
+    );
+    // The end of its turn is no news, so the phone hears of it once.
+    expect(phases.map((state) => state?.phase)).toEqual([
+      "waiting_for_input",
+      "waiting_for_input",
+      undefined,
+    ]);
+  });
+
+  it("names the notification rather than the chat, and nothing once the user is done with it", () => {
+    const run = RunId.make("run-1");
+    const alert = (fields: Parameters<typeof v2Thread>[0]) => {
+      const state = projectThreadAwarenessV2({
+        environmentId: "env-1" as EnvironmentId,
+        project,
+        thread: v2Thread({ status: "completed", latestRunId: run, ...fields }),
+      });
+      return state && [state.phase, state.threadTitle, state.projectTitle];
+    };
+    const sent = { id: "w1", at: "2026-12-28T20:00:00.000Z", title: "Backups work again" };
+    const own = ["completed", "Integrate orchestration", project.title];
+    expect(alert({ userNotification: { ...sent, runId: run } })).toEqual([
+      "completed",
+      "Backups work again",
+      "Integrate orchestration",
+    ]);
+    expect(alert({ userNotification: { ...sent, waits: true } })?.[1]).toBe("Backups work again");
+    expect(alert({ userNotification: { ...sent, runId: run, settled: true } })).toBeNull();
+    // A later turn has news of its own.
+    expect(alert({ userNotification: { ...sent, runId: RunId.make("run-0") } })).toEqual(own);
+    expect(alert({})).toEqual(own);
   });
 
   it("reports an async question as input while the run keeps working", () => {

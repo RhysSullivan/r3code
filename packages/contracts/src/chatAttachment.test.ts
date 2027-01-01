@@ -46,15 +46,14 @@ it.effect("writes a file past the usual cap in a form older readers accept", () 
   }),
 );
 
-it("counts only inline images toward the 80 MiB image limit", () => {
-  const attachments = (type: "file" | "image", count: number, sizeBytes: number) =>
-    Array.from({ length: count }, () => ({ type, mimeType: "image/png", sizeBytes }));
-  const inlineImages = attachments("image", 8, PROVIDER_SEND_TURN_MAX_IMAGE_BYTES);
+it("limits how many attachments a message has, not their size", () => {
+  const images = (count: number) =>
+    Array.from({ length: count }, () => ({
+      type: "image",
+      mimeType: "image/png",
+      sizeBytes: PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+    }));
 
-  assert.isUndefined(
-    getProviderAttachmentLimitError([...inlineImages, ...attachments("file", 2, 45 * 1024 * 1024)]),
-  );
-  assert.isDefined(
-    getProviderAttachmentLimitError([...inlineImages, ...attachments("image", 1, 1)]),
-  );
+  assert.isUndefined(getProviderAttachmentLimitError(images(100)));
+  assert.isDefined(getProviderAttachmentLimitError(images(101)));
 });

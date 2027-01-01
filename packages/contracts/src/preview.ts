@@ -173,6 +173,16 @@ export const PREVIEW_STREAM_HOST_SETUP_CLOSE_CODE = 4503;
 /** The server's browser cannot start (not installed, still installing, unsupported). Preceded by an `unavailable` message with its reason. */
 export const PREVIEW_STREAM_UNAVAILABLE_CLOSE_CODE = 4500;
 
+/**
+ * A tab only the user sees, for a step that is theirs: a sign-in, a human check, an approval.
+ * Agents get it once the user presses Done.
+ */
+export const PreviewUserHold = Schema.Struct({
+  reason: Schema.String,
+  expiresAt: Schema.String,
+});
+export type PreviewUserHold = typeof PreviewUserHold.Type;
+
 export const PreviewSessionSnapshot = Schema.Struct({
   threadId: TrimmedNonEmptyString,
   tabId: PreviewTabId,
@@ -192,6 +202,8 @@ export const PreviewSessionSnapshot = Schema.Struct({
   revealRequest: Schema.optional(Schema.Struct({ id: Schema.String, force: Schema.Boolean })),
   /** The tab whose page opened this one as a popup; clients return to it when the popup closes. */
   openerTabId: Schema.optional(PreviewTabId),
+  /** Its address is only ever the site: the rest can carry a sign-in code. */
+  userHold: Schema.optional(PreviewUserHold),
   updatedAt: Schema.String,
 });
 export type PreviewSessionSnapshot = typeof PreviewSessionSnapshot.Type;

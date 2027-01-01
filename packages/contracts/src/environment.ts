@@ -107,6 +107,8 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
       maxUploadBytes: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
       /** The server sees this socket's peer at a Tailscale address, with no proxy between. */
       tailscalePeer: Schema.optionalKey(Schema.Literal(true)),
+      /** Files go up in pieces of any number on any route, so `maxUploadBytes` does not bind them. */
+      resumable: Schema.optionalKey(Schema.Literal(true)),
     }),
   ),
   pullRequests: Schema.optionalKey(Schema.Boolean),
@@ -115,6 +117,16 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Side chats: hidden `lineage.sideChat` forks. Older servers ignore the fork flag. */
   sideChats: Schema.optionalKey(Schema.Boolean),
   vcsBranchStatus: Schema.optionalKey(Schema.Boolean),
+  /** `subscribeTopicProjectChanges`. */
+  topicProjectChanges: Schema.optionalKey(Schema.Boolean),
+  /** Lists what ordinary chats have for the user. */
+  chatNotifications: Schema.optionalKey(Schema.Boolean),
+  /** Sends alerts for them to iPhones by itself, without T3 Connect. */
+  directPush: Schema.optionalKey(Schema.Boolean),
+  /** Wants to hear that the user is there, to keep their phone quiet meanwhile. */
+  userPresence: Schema.optionalKey(Schema.Boolean),
+  /** `subscribeAlertOffers`: it alone decides which of the user's devices an alert comes to. */
+  alertOffers: Schema.optionalKey(Schema.Boolean),
   /** Every protocol-2 server sends this; older mobile builds still read it. */
   inlineMessageContext: Schema.optionalKey(Schema.Boolean),
   requiredWorktreeBootstrap: Schema.optionalKey(Schema.Boolean),
@@ -219,6 +231,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   threadHandoffBlocked: Schema.optionalKey(Schema.Boolean),
   /** Server has the Thread groups beta and its `threadGroupsEnabled` setting. */
   threadGroups: Schema.optionalKey(Schema.Boolean),
+  /** Server has the Group chats beta and its `agentGroupsEnabled` setting. */
+  agentGroups: Schema.optionalKey(Schema.Boolean),
+  /** A new topic project takes the user's first message to its captain. */
+  topicProjectContext: Schema.optionalKey(Schema.Boolean),
+  /** Messages can carry `project` context records. Older servers drop them, so the agent would
+      see only a name. */
+  topicProjectMentions: Schema.optionalKey(Schema.Boolean),
   /** Server's `/mcp` narrows an OAuth client's modes from `T3-Mode-Limit`, so
       a linked environment's calls keep its agent's limits. Another environment
       links to this one only when it is set. */
@@ -230,6 +249,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Serves a thread's stream, history pages and item detail to a link's session
       (`PEER_LINK_THREAD_STREAM_ROUTE`), so a client of the linking environment can read it. */
   linkThreadStream: Schema.optionalKey(Schema.Boolean),
+  /** Serves files that a thread names to a link's session (`PEER_LINK_THREAD_FILE_ROUTE`). */
+  linkThreadFiles: Schema.optionalKey(Schema.Boolean),
+  /** Threads here that work for one in a linked environment use the group chats, message search,
+      project and Notifications there. */
+  linkedWorkerHome: Schema.optionalKey(Schema.Boolean),
+  /** Keeps what those threads send to Notifications until the linked environment collects it. */
+  linkedMentions: Schema.optionalKey(Schema.Boolean),
   /** A full-access link can ask this server for a one-time pairing credential for a client
       of the linking environment. Absent on servers from before it. */
   linkClientPairing: Schema.optionalKey(Schema.Boolean),
@@ -296,6 +322,11 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   gitLabIssueSummaries: Schema.optionalKey(Schema.Boolean),
   /** Keeps more than one account per standalone issue tracker; older servers keep one. */
   issueTrackerAccounts: Schema.optionalKey(Schema.Boolean),
+  /**
+   * Takes secrets, approvals and T3 Code's own prompts out of every step it sends. Clients show a
+   * captain's steps only from such a server.
+   */
+  hiddenStepContent: Schema.optionalKey(Schema.Boolean),
   /** Follows the relay's signed mint key manifests; older servers trust only the key pinned at link. */
   cloudMintKeyManifests: Schema.optionalKey(Schema.Boolean),
   /** Max count-windowed stream chunks a single WebSocket Ack releases when `?ackWindow=<n>` is set. */

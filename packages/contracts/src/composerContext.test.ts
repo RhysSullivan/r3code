@@ -118,6 +118,15 @@ const knownRecords: Record<(typeof COMPOSER_CONTEXT_KINDS)[number], Record<strin
     label: "vps",
     environmentId: "environment-vps",
   },
+  project: {
+    ...base,
+    kind: "project",
+    label: "Evergreen",
+    environmentId: "environment-1",
+    slug: "evergreen",
+    name: "Evergreen",
+    mainThreadId: "thread-1",
+  },
   response: {
     ...base,
     kind: "response",

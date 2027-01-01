@@ -33,9 +33,33 @@ export function scheduledTaskEffectiveIntervalMs(everyMs: number): number {
 
 const ScheduledTaskIntervalMs = Schema.Int.check(Schema.isGreaterThan(0));
 
+/** Generous next to what checks do in practice, and low enough to stop one that repeats itself. */
+export const DEFAULT_SCRIPT_WAKES_PER_DAY = 48;
+export const DEFAULT_SCRIPT_QUESTIONS_PER_DAY = 200;
+
+const DailyLimit = Schema.optional(
+  Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 2_000 })),
+);
+
+/** Timed schedules only: a webhook's request already carries its data. */
+const ScheduledTaskTimedFields = {
+  promptFromScript: Schema.optional(Schema.Boolean).annotate({
+    description: "Add the gate script's stdout to the prompt; blank stdout skips the run.",
+  }),
+  triageModel: Schema.optional(ModelSelection).annotate({
+    description: "Model that decides, without tools, whether the gate's output needs a run.",
+  }),
+  dailyLimits: Schema.optional(
+    Schema.Struct({ wakes: DailyLimit, questions: DailyLimit }),
+  ).annotate({
+    description: `At a limit the check pauses and tells its thread. Default ${DEFAULT_SCRIPT_WAKES_PER_DAY} wakes, ${DEFAULT_SCRIPT_QUESTIONS_PER_DAY} \`t3 ask\` questions.`,
+  }),
+};
+
 const ScheduledTaskIntervalSchedule = Schema.Struct({
   type: Schema.Literal("interval"),
   everyMs: ScheduledTaskIntervalMs,
+  ...ScheduledTaskTimedFields,
 });
 
 const ScheduledTaskFixedTimeSchedule = Schema.Struct({
@@ -50,6 +74,7 @@ const ScheduledTaskFixedTimeSchedule = Schema.Struct({
       description: "Default: every day.",
     }),
   ),
+  ...ScheduledTaskTimedFields,
 });
 
 const ISO_WITH_OFFSET =
@@ -59,7 +84,7 @@ const YEAR_0000 = Date.parse("0000-01-01T00:00:00Z");
 const YEAR_10000 = Date.parse("+010000-01-01T00:00:00Z");
 
 /** Date.parse rolls impossible days like Feb 30 into the next month, so check the day too. */
-function isIsoWithOffset(value: string): boolean {
+export function isIsoWithOffset(value: string): boolean {
   const match = ISO_WITH_OFFSET.exec(value);
   // The server stores UTC, which must stay a four-digit year to decode again.
   const time = Date.parse(value);
@@ -78,6 +103,7 @@ const ScheduledTaskOnceSchedule = Schema.Struct({
       (value) => isIsoWithOffset(value) || "Expected an ISO date and time with an offset.",
     ),
   ),
+  ...ScheduledTaskTimedFields,
 });
 
 const ScheduledTaskWebhookSignatureFields = {
@@ -233,6 +259,13 @@ export const ScheduledTaskSchedule = Schema.Union([
 ]);
 export type ScheduledTaskSchedule = typeof ScheduledTaskSchedule.Type;
 
+const timedEdits = {
+  ...ScheduledTaskTimedFields,
+  triageModel: Schema.optional(Schema.NullOr(ModelSelection)).annotate({
+    description:
+      "Tool-free model to filter a wake, with its `instanceId`. Omit to keep, null to clear.",
+  }),
+};
 export const ScheduledTaskUpsertSchedule = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("interval"),
@@ -241,9 +274,10 @@ export const ScheduledTaskUpsertSchedule = Schema.Union([
     ).annotate({
       description: "Min 60000.",
     }),
+    ...timedEdits,
   }),
-  ScheduledTaskFixedTimeSchedule,
-  ScheduledTaskOnceSchedule,
+  Schema.Struct({ ...ScheduledTaskFixedTimeSchedule.fields, ...timedEdits }),
+  Schema.Struct({ ...ScheduledTaskOnceSchedule.fields, ...timedEdits }),
   ScheduledTaskUpsertWebhookSchedule,
 ]);
 export type ScheduledTaskUpsertSchedule = typeof ScheduledTaskUpsertSchedule.Type;
@@ -282,6 +316,29 @@ export function scheduledTaskEffectiveSendMode(
   return scheduledTaskThreadMode(task) === "continue" ? task.sendMode : "queue";
 }
 
+export const ScheduledTaskScriptUse = Schema.Struct({
+  lastCheckedAt: Schema.NullOr(IsoDateTime),
+  lastWokeAt: Schema.NullOr(IsoDateTime),
+  /** Counted since midnight on the server, or since the check was turned on again after a limit. */
+  wakesToday: Schema.Int,
+  wakesPerDay: Schema.Int,
+  questionsToday: Schema.Int,
+  questionsPerDay: Schema.Int,
+  /** What the last check came to. Absent before the first one, and from older servers. */
+  lastCheckResult: Schema.optionalKey(Schema.Literals(["nothing_new", "news", "failed"])),
+  lastCheckError: Schema.optionalKey(Schema.String),
+  /** The last run failed before an agent read what the script found; it starts again then. */
+  retryAt: Schema.optionalKey(IsoDateTime),
+});
+export type ScheduledTaskScriptUse = typeof ScheduledTaskScriptUse.Type;
+
+export const ScheduledTaskCreatedFrom = Schema.Struct({
+  ...OrchestrationV2ThreadReference.fields,
+  /** The chat that thread belongs to, when it works for another one on a linked machine. */
+  listedChat: Schema.optional(OrchestrationV2ThreadReference),
+});
+export type ScheduledTaskCreatedFrom = typeof ScheduledTaskCreatedFrom.Type;
+
 export const ScheduledTask = Schema.Struct({
   id: ScheduledTaskId,
   title: TrimmedNonEmptyString,
@@ -302,7 +359,7 @@ export const ScheduledTask = Schema.Struct({
   createdBy: OrchestrationV2Actor,
   creationSource: OrchestrationV2CreationSource,
   /** The thread whose agent scheduled it, when a person did not. */
-  createdFrom: Schema.optional(OrchestrationV2ThreadReference),
+  createdFrom: Schema.optional(ScheduledTaskCreatedFrom),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
   nextRunAt: Schema.NullOr(IsoDateTime),
@@ -314,8 +371,13 @@ export const ScheduledTask = Schema.Struct({
   /** The last run was sent and its turn has not ended, so its status is not final yet. */
   lastRunInProgress: Schema.optional(Schema.Boolean),
   runCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
-  /** Shell command run before each scheduled run; the run starts only if it exits 0. */
+  /**
+   * Shell command run before each scheduled run. Exit 0 starts it and a silent exit 1 skips it. Any
+   * other result is a broken check, which the run then reports instead of doing its work.
+   */
   gateScript: Schema.optional(TrimmedNonEmptyString),
+  /** How the gate script is doing. Absent without one, and from older servers. */
+  scriptUse: Schema.optionalKey(ScheduledTaskScriptUse),
   webhook: Schema.optional(ScheduledTaskWebhookEndpoint),
   /** Why the task cannot run regardless of `enabled`, such as a managed policy refusing webhooks. */
   blockedByPolicy: Schema.optionalKey(Schema.String),
@@ -372,7 +434,7 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
   createdBy: Schema.optional(OrchestrationV2Actor),
   creationSource: Schema.optional(OrchestrationV2CreationSource),
   /** Kept from the save that creates the task; later saves do not change it. */
-  createdFrom: Schema.optional(OrchestrationV2ThreadReference),
+  createdFrom: Schema.optional(ScheduledTaskCreatedFrom),
 });
 export type ScheduledTaskUpsertInput = typeof ScheduledTaskUpsertInput.Type;
 

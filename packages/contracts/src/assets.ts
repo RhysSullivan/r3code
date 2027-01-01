@@ -8,14 +8,13 @@ import {
   TurnItemId,
 } from "./baseSchemas.ts";
 import {
-  PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
   PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES,
 } from "./chatAttachment.ts";
 import { ProjectFaviconPath } from "./project.ts";
 import { ToolActivityNativeAppReference } from "./providerRuntime.ts";
 import { EnvironmentThemeId } from "./server.ts";
+import { TopicProjectSlug } from "./topicProjectSlug.ts";
 
 const ASSET_PATH_MAX_LENGTH = 4096;
 // Real file names and directories can begin or end with spaces; trimming resolves a different entry.
@@ -59,6 +58,8 @@ export const AssetResource = Schema.Union([
     mimeType: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(100))),
     /** Defaults to download; viewers may request inline after checking the type is safe. */
     disposition: Schema.optionalKey(Schema.Literals(["inline", "attachment"])),
+    /** For a chat: a picture over the image limit comes as its smaller copy, where the server has one. */
+    scaled: Schema.optionalKey(Schema.Literal(true)),
     renderIntent: Schema.optionalKey(Schema.Literal("mcp-app")),
     mcpAppDocumentId: Schema.optionalKey(Schema.String.check(Schema.isUUID())),
   }),
@@ -74,6 +75,11 @@ export const AssetResource = Schema.Union([
   }),
   Schema.TaggedStruct("native-app-icon", {
     app: NativeAppIconReference,
+  }),
+  Schema.TaggedStruct("topic-project-icon", {
+    slug: TopicProjectSlug,
+    /** Tells one image from the next, so that a new one is never taken from a cache. */
+    revision: Schema.String.check(Schema.isPattern(/^[0-9a-f]{16}$/)),
   }),
   // Media a change request body points at on its host. A private repository serves these only
   // to a request that carries a credential, which the client has none of, so the server fetches
@@ -128,26 +134,28 @@ const ImageAttachmentCreateUploadUrlInput = Schema.Struct({
   ),
 });
 
-const fileAttachmentCreateUploadUrlInput = (maxBytes: number) =>
-  Schema.Struct({
-    type: Schema.Literal("file"),
-    name: TrimmedNonEmptyString.check(Schema.isMaxLength(255)),
-    mimeType: TrimmedNonEmptyString.check(Schema.isMaxLength(100)),
-    sizeBytes: NonNegativeInt.check(
-      Schema.isGreaterThanOrEqualTo(1),
-      Schema.isLessThanOrEqualTo(maxBytes),
-    ),
-  });
+const fileAttachmentCreateUploadUrlFields = {
+  type: Schema.Literal("file"),
+  name: TrimmedNonEmptyString.check(Schema.isMaxLength(255)),
+  mimeType: TrimmedNonEmptyString.check(Schema.isMaxLength(100)),
+  sizeBytes: NonNegativeInt.check(Schema.isGreaterThanOrEqualTo(1)),
+};
 
-/** The server refuses a file past the usual cap unless the upload arrives on a direct route. */
 export const AttachmentCreateUploadUrlInput = Schema.Union([
   ImageAttachmentCreateUploadUrlInput,
-  fileAttachmentCreateUploadUrlInput(PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES),
+  Schema.Struct({
+    ...fileAttachmentCreateUploadUrlFields,
+    /**
+     * The client's own lasting name for this file. The same key, session, name and size get the
+     * same upload again, with what already arrived, so the file goes up in pieces and goes on
+     * after a break. Only for a server that advertises `resumable`.
+     */
+    resumeKey: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(256))),
+  }),
 ]);
-/** Uploads an agent tool prepares stay within the usual cap. */
 export const AgentAttachmentCreateUploadUrlInput = Schema.Union([
   ImageAttachmentCreateUploadUrlInput,
-  fileAttachmentCreateUploadUrlInput(PROVIDER_SEND_TURN_MAX_FILE_BYTES),
+  Schema.Struct(fileAttachmentCreateUploadUrlFields),
 ]);
 export type AttachmentCreateUploadUrlInput = typeof AttachmentCreateUploadUrlInput.Type;
 
@@ -159,6 +167,15 @@ export const AttachmentCreateUploadUrlResult = Schema.Struct({
   ),
   expiresAt: Schema.Number,
 });
+/** The query parameter that says where in the file a piece begins. */
+export const ATTACHMENT_UPLOAD_OFFSET_PARAM = "offset";
+export const AttachmentCreateClientUploadUrlResult = Schema.Struct({
+  ...AttachmentCreateUploadUrlResult.fields,
+  /** What of a resumable upload is stored; the next piece starts here. All of it: nothing is left to send. */
+  receivedBytes: Schema.optionalKey(NonNegativeInt),
+});
+export type AttachmentCreateClientUploadUrlResult =
+  typeof AttachmentCreateClientUploadUrlResult.Type;
 export type AttachmentCreateUploadUrlResult = typeof AttachmentCreateUploadUrlResult.Type;
 
 export const AttachmentDeleteInput = Schema.Struct({
@@ -174,6 +191,32 @@ export class AttachmentUploadSigningKeyError extends Schema.TaggedError<Attachme
 ) {
   override get message(): string {
     return "Failed to load the attachment upload signing key.";
+  }
+}
+
+const gigabytes = (bytes: number) => (bytes / 1_000_000_000).toFixed(1);
+
+/** The server's drive has no room for the file. Sent only to clients that upload in pieces. */
+export class AttachmentStorageFullError extends Schema.TaggedError<AttachmentStorageFullError>()(
+  "AttachmentStorageFullError",
+  {
+    neededBytes: NonNegativeInt,
+    /** What attachments may still take, after the reserve and the uploads under way. */
+    availableBytes: NonNegativeInt,
+  },
+) {
+  override get message(): string {
+    return `Not enough space on the server: this file still needs ${gigabytes(this.neededBytes)} GB, and ${gigabytes(this.availableBytes)} GB is free for attachments.`;
+  }
+}
+
+/** The folder for large attachments is missing, so its drive is probably not there. */
+export class AttachmentStorageUnavailableError extends Schema.TaggedError<AttachmentStorageUnavailableError>()(
+  "AttachmentStorageUnavailableError",
+  { cause: Schema.Defect() },
+) {
+  override get message(): string {
+    return "The server's drive for large files is not available right now.";
   }
 }
 

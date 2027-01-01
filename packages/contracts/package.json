@@ -9,6 +9,7 @@
   "exports": {
     "./acpRegistry": "./src/acpRegistry.ts",
     "./agentFeedback": "./src/agentFeedback.ts",
+    "./agentGroups": "./src/agentGroups.ts",
     "./agentSessions": "./src/agentSessions.ts",
     "./agentTools": "./src/agentTools.ts",
     "./applicationEvent": "./src/applicationEvent.ts",
@@ -21,7 +22,6 @@
     "./browserProfile": "./src/browserProfile.ts",
     "./canonicalDigest": "./src/canonicalDigest.ts",
     "./chatAttachment": "./src/chatAttachment.ts",
-    "./checkpointDiff": "./src/checkpointDiff.ts",
     "./clientRpcPermissions": "./src/clientRpcPermissions.ts",
     "./composerContext": "./src/composerContext.ts",
     "./composerContextClipboard": "./src/composerContextClipboard.ts",
@@ -64,6 +64,7 @@
     "./providerUsageLimits": "./src/providerUsageLimits.ts",
     "./pullRequest": "./src/pullRequest.ts",
     "./pullRequestReviewGuide": "./src/pullRequestReviewGuide.ts",
+    "./quietHours": "./src/quietHours.ts",
     "./readAloud": "./src/readAloud.ts",
     "./relay": "./src/relay.ts",
     "./relayClient": "./src/relayClient.ts",
@@ -85,14 +86,22 @@
     "./threadPullRequest": "./src/threadPullRequest.ts",
     "./threadSearch": "./src/threadSearch.ts",
     "./threadTitle": "./src/threadTitle.ts",
+    "./responsibility": "./src/responsibility.ts",
+    "./topicProject": "./src/topicProject.ts",
+    "./topicProjectSlug": "./src/topicProjectSlug.ts",
     "./usage": "./src/usage.ts",
     "./usageLimitSourceId": "./src/usageLimitSourceId.ts",
     "./vcs": "./src/vcs.ts",
+    "./workDone": "./src/workDone.ts",
+    "./notificationNeed": "./src/notificationNeed.ts",
+    "./workDoneEntry": "./src/workDoneEntry.ts",
     "./workflow": "./src/workflow.ts",
     "./workspaceFolders": "./src/workspaceFolders.ts",
     "./worktreeMcp": "./src/worktreeMcp.ts",
     "./worktreeSetup": "./src/worktreeSetup.ts",
-    "./wrapped": "./src/wrapped.ts"
+    "./wrapped": "./src/wrapped.ts",
+    "./activityChange": "./src/activityChange.ts",
+    "./chatNotification": "./src/chatNotification.ts"
   },
   "dependencies": {
     "effect": "catalog:"

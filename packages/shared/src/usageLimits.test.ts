@@ -19,6 +19,7 @@ import {
   exhaustedUsageWindow,
   paceOf,
   paceRemainingPercent,
+  remainingPercent,
   usageLimitDisplayPercent,
   resolveNewThreadModelSelection,
   unshownFailedHubAccounts,
@@ -226,6 +227,12 @@ describe("new thread model fallback", () => {
 });
 
 describe("pace", () => {
+  it("does not round either edge of an active plan to full or empty", () => {
+    const left = remainingPercent({ ...window, usedPercent: 0.163 });
+    expect(left).toBe(99.84);
+    expect(usageLimitDisplayPercent(left, true)).toBe(0.16);
+    expect(remainingPercent({ ...window, usedPercent: 99.93 })).toBe(0.07);
+  });
   it("shows consumed quota and elapsed pace when used display is selected", () => {
     expect(usageLimitDisplayPercent(80, false)).toBe(80);
     expect(usageLimitDisplayPercent(80, true)).toBe(20);

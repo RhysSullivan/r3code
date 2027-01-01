@@ -130,6 +130,7 @@ export interface UsageContractMismatch {
 }
 
 export interface MergedUsage {
+  readonly unavailable?: boolean;
   readonly costUsd: number;
   readonly uncachedInputTokens: number;
   readonly cachedInputTokens: number;
@@ -524,6 +525,7 @@ export function usageByComputer(
 }
 
 const EMPTY_MERGED: MergedUsage = {
+  unavailable: true,
   costUsd: 0,
   uncachedInputTokens: 0,
   cachedInputTokens: 0,
@@ -796,6 +798,14 @@ export function mergeUsage(
   );
 
   return {
+    ...(current.length === 0 ||
+    (records === 0 &&
+      current.every(
+        (e) =>
+          e.summary.sources.length > 0 && e.summary.sources.every((s) => s.status === "failed"),
+      ))
+      ? { unavailable: true }
+      : {}),
     costUsd,
     uncachedInputTokens,
     cachedInputTokens,

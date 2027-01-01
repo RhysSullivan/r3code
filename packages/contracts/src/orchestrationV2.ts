@@ -60,13 +60,8 @@ import {
   OrchestrationSearchThreadsInput,
   OrchestrationSearchThreadsResult,
 } from "./threadSearch.ts";
-import {
-  OrchestrationGetFullThreadDiffInput,
-  OrchestrationGetFullThreadDiffResult,
-  OrchestrationGetTurnDiffInput,
-  OrchestrationGetTurnDiffResult,
-} from "./checkpointDiff.ts";
 import { ModelSelection } from "./modelSelection.ts";
+import { NotificationNeed } from "./notificationNeed.ts";
 import { ThreadIssueKey, ThreadIssueLink, ThreadIssueLinkSource } from "./issue.ts";
 import {
   ThreadLinkedPullRequest,
@@ -155,6 +150,17 @@ export const OrchestrationV2DelegatedFrom = Schema.Struct({
   title: Schema.String,
 });
 export type OrchestrationV2DelegatedFrom = typeof OrchestrationV2DelegatedFrom.Type;
+
+/**
+ * The thread in a linked environment this one shows under. With `takenOver` that is a captain that
+ * took over a thread of the user's here. It stays the user's thread: the captain gets no say in it
+ * that its link does not already give.
+ */
+export const OrchestrationV2LinkedParent = Schema.Struct({
+  ...OrchestrationV2DelegatedFrom.fields,
+  takenOver: Schema.optional(Schema.Literal(true)),
+});
+export type OrchestrationV2LinkedParent = typeof OrchestrationV2LinkedParent.Type;
 
 /**
  * The thread in a linked environment whose agent sent this message here, and its title
@@ -625,6 +631,56 @@ export const sameThreadGroup = (
   b: ThreadGroup | null | undefined,
 ) => a?.id === b?.id && a?.name === b?.name && iconKey(a?.icon) === iconKey(b?.icon);
 
+/**
+ * Labs "Captain mode": this thread delegates its work and speaks to the user only through
+ * `message_user`. Clients hide what it writes and does from `promotedAt` on.
+ */
+export const ThreadCaptain = Schema.Struct({
+  promotedAt: IsoDateTime,
+  /** Where its work stands, in its own words, for its card in the thread lists. */
+  status: Schema.optional(TrimmedNonEmptyString),
+});
+export type ThreadCaptain = typeof ThreadCaptain.Type;
+
+/**
+ * The captain is the main chat of a Claude Project. Those are part of Projects, so they need no
+ * Labs switch, which is for captains of their own.
+ */
+const CaptainForProject = Schema.optional(Schema.Boolean);
+
+/** When a captain took a thread over, and the lineage it goes back to. */
+export const ThreadTakenOver = Schema.Struct({
+  at: IsoDateTime,
+  lineage: OrchestrationV2AppThreadLineage,
+});
+export type ThreadTakenOver = typeof ThreadTakenOver.Type;
+
+/** What a chat last sent to the user's Notifications: what its agent waits at, or else the latest. */
+export const ThreadUserNotification = Schema.Struct({
+  id: Schema.String,
+  /** When its latest word came. */
+  at: Schema.String,
+  /** What it says, in one line of the agent's own. */
+  title: Schema.optional(Schema.String),
+  /** The run that sent it. */
+  runId: Schema.optional(RunId),
+  /** The agent stopped there, until the user replies or settles it. */
+  waits: Schema.optional(Schema.Literal(true)),
+  /** The user is done with it. */
+  settled: Schema.optional(Schema.Literal(true)),
+  /** How many of this chat are open, so that a list is read again also when an older one settles. */
+  open: Schema.optional(NonNegativeInt),
+  /** The messages of this chat that need something from the user, whichever came last. */
+  needs: Schema.optional(
+    Schema.Array(Schema.Struct({ messageId: MessageId, kind: NotificationNeed })),
+  ),
+  /** What it sent last since it waits, which has an alert of its own. */
+  news: Schema.optional(
+    Schema.Struct({ at: Schema.String, title: Schema.optional(Schema.String) }),
+  ),
+});
+export type ThreadUserNotification = typeof ThreadUserNotification.Type;
+
 export const OrchestrationV2AppThread = Schema.Struct({
   ...OrchestrationV2CreationFields,
   id: ThreadId,
@@ -646,9 +702,20 @@ export const OrchestrationV2AppThread = Schema.Struct({
   activeProviderThreadId: Schema.NullOr(ProviderThreadId),
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
-  delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  delegatedFrom: Schema.optional(OrchestrationV2LinkedParent),
+  /** A chat agents share: posts in it start no agent. */
+  agentGroup: Schema.optional(Schema.Literal(true)),
+  /** When an agent last mentioned the user in a group. Later mentions wait until they open it. */
+  userMentionedAt: Schema.optional(Schema.String),
+  userNotification: Schema.optional(ThreadUserNotification),
   /** The thread whose agent launched this one as a thread of its own. Not on shells. */
   launchedFrom: Schema.optional(OrchestrationV2ThreadReference),
+  /**
+   * The chat an agent or a schedule started this one for. Lists show it there and not as a thread
+   * of its own. Nothing else follows from it: that chat does not run it and hears nothing of it.
+   * Null once it was taken out. An owner that is gone, and a captain, let it stand by itself.
+   */
+  startedFor: Schema.optional(Schema.NullOr(OrchestrationV2ThreadReference)),
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
   handoff: Schema.optional(OrchestrationV2ThreadHandoff),
   movedFrom: Schema.optional(OrchestrationV2MovedFrom),
@@ -689,6 +756,11 @@ export const OrchestrationV2AppThread = Schema.Struct({
   /** Absent on threads written before tags existed; read as empty. */
   tags: Schema.optional(StoredThreadTags),
   group: Schema.optional(Schema.NullOr(ThreadGroup)),
+  captain: Schema.optional(Schema.NullOr(ThreadCaptain)),
+  /** When this thread, or the one it was forked from, stopped being a captain. Its agent hears so once. */
+  captainEndedAt: Schema.optional(Schema.NullOr(IsoDateTime)),
+  /** Set while a captain runs a thread it did not start. Not on shells. */
+  takenOver: Schema.optional(Schema.NullOr(ThreadTakenOver)),
   /** MCP servers and skills this thread switches on or off. Absent: tools follow settings. */
   toolOverrides: Schema.optional(ThreadToolOverrides),
   /** When the last result before the latest quiet scheduled runs came in. Read only while `latestRunQuiet`. */
@@ -717,7 +789,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
       }),
     ),
   ),
-  /** Repositories a completed rewind left as they were: none had a snapshot to go back to. */
+  /** Written by servers that restored files on a rewind. Kept so stored threads still decode. */
   rollbackUnrestored: Schema.optional(
     Schema.NullOr(
       Schema.Struct({
@@ -748,12 +820,18 @@ export function applyOrchestrationV2ThreadVisit<Thread extends OrchestrationV2Ap
   };
 }
 
+/** A thread a captain in a linked environment took over, which still works as the user's own. */
+export const isTakenOverThere = (thread: {
+  readonly delegatedFrom?: OrchestrationV2LinkedParent | null | undefined;
+}): boolean => thread.delegatedFrom?.takenOver === true;
+
 /** A thread another agent drives: a local subagent or a task delegated from a linked environment. */
 export const isDelegatedAppThread = (
   thread: Pick<OrchestrationV2AppThread, "lineage" | "delegatedFrom">,
 ): boolean =>
   // MCP-launched threads store `delegatedFrom: null` at runtime, so check both absent shapes.
-  thread.lineage.relationshipToParent === "subagent" || thread.delegatedFrom != null;
+  thread.lineage.relationshipToParent === "subagent" ||
+  (thread.delegatedFrom != null && !isTakenOverThere(thread));
 
 /** Provider-native children cannot receive messages; T3 delegate_task children can. */
 export function isProviderNativeSubagentThread(thread: {
@@ -772,7 +850,7 @@ export const IDLE_COMPACTION_TEXT = "/compact";
 export const RUN_STOPPED_BY_USER_REASON = "Stopped by user";
 export const RUN_STOPPED_BY_PROVIDER_REASON = "Stopped by the provider";
 
-/** The notice of a turn whose start or end was over the checkpoint size limit. Clients show it translated. */
+/** A notice in chats from when turns saved file snapshots. Clients show it translated. */
 export const CHECKPOINT_TOO_LARGE_NOTICE =
   "Checkpoint skipped: over 256 MB of new data in a project folder. Its changes in this turn can't be shown as a diff, and a rewind may not restore it. To save checkpoints again, add large build or cache folders to .gitignore.";
 
@@ -783,6 +861,71 @@ interface CompactionMessageFields {
   readonly createdBy?: OrchestrationV2Actor | undefined;
   readonly creationSource?: OrchestrationV2CreationSource | undefined;
   readonly idleCompaction?: OrchestrationV2IdleCompaction | undefined;
+}
+
+/** A command the provider runs itself, so no agent reads or answers it. */
+export function isNativeMaintenanceCommand(message: {
+  readonly text: string;
+  readonly attachments: ReadonlyArray<unknown>;
+}): boolean {
+  return (
+    message.attachments.length === 0 &&
+    ["/compact", "/logout"].includes(message.text.trim().toLowerCase())
+  );
+}
+
+/**
+ * Whether the user wrote this message in their own client. Anything else came from an agent, a
+ * schedule, a guest or T3 Code, and never counts as the user's answer to anything.
+ */
+export function isUserAuthoredMessage(message: {
+  readonly createdBy: OrchestrationV2Actor;
+  readonly scheduledTaskId?: ScheduledTaskId | undefined;
+  readonly guestMessageId?: GuestMessageId | undefined;
+  readonly context?: OrchestrationMessageContext | undefined;
+}): boolean {
+  return (
+    message.createdBy === "user" &&
+    message.scheduledTaskId === undefined &&
+    message.guestMessageId === undefined &&
+    message.context?.guest === undefined
+  );
+}
+
+/**
+ * Marks an answer that an agent gave to a question asked inside a running turn. The provider hands
+ * it to the asking agent as the user's own words, so the answer itself has to say otherwise.
+ */
+export const agentAnswerNote = (answeredBy: OrchestrationV2ThreadReference): string =>
+  `[T3 Code: the agent in T3 thread ${JSON.stringify(answeredBy.threadId)} gave this answer, not the user.]`;
+
+/** Whether the user wrote this message, rather than an agent, a schedule or T3 Code. */
+export function isWrittenByUser(
+  message: Pick<
+    OrchestrationV2ConversationMessage,
+    "createdBy" | "scheduledTaskId" | "delegatedCompletion" | "notification"
+  >,
+): boolean {
+  return (
+    message.createdBy === "user" &&
+    message.scheduledTaskId === undefined &&
+    message.delegatedCompletion === undefined &&
+    message.notification === undefined
+  );
+}
+
+/** Whether a captain owes this message an answer: the user wrote it now, and to the agent. */
+export function awaitsCaptainReply(message: {
+  readonly text: string;
+  readonly attachments: ReadonlyArray<unknown>;
+  readonly createdBy: OrchestrationV2Actor;
+  readonly scheduledTaskId?: ScheduledTaskId | undefined;
+}): boolean {
+  return (
+    message.createdBy === "user" &&
+    message.scheduledTaskId === undefined &&
+    !isNativeMaintenanceCommand(message)
+  );
 }
 
 /** A prompt that only asks the provider to compact, so its turn is the compaction itself. */
@@ -796,10 +939,38 @@ export function isCompactionCommandMessage(message: CompactionMessageFields): bo
 
 const LEADING_COMMAND = /^\s*(?:\/|\p{Sc}[a-zA-Z0-9:_-]*[a-zA-Z])/u;
 
+export type ThreadStarter = Pick<
+  OrchestrationV2AppThread,
+  "lineage" | "delegatedFrom" | "launchedFrom"
+>;
+
 /**
- * Who sent a message, in a line the model reads before its text, or the text unchanged when a
- * person typed it. Providers parse slash commands and skill mentions such as `$deploy` from the
- * start of a prompt, so those stay as sent.
+ * Whether `caller` runs `thread` as its parent or captain, or launched it, and so may answer for the
+ * user in it. A captain in a linked environment that took the thread over may not.
+ */
+export function threadRunsFor(
+  { lineage, delegatedFrom, launchedFrom }: ThreadStarter,
+  caller: OrchestrationV2ThreadReference,
+): boolean {
+  const isCaller = (from: OrchestrationV2ThreadReference | undefined) =>
+    from?.threadId === caller.threadId && from.environmentId === caller.environmentId;
+  return (
+    (delegatedFrom?.takenOver !== true && isCaller(delegatedFrom)) ||
+    isCaller(launchedFrom) ||
+    (caller.environmentId === undefined &&
+      lineage.relationshipToParent === "subagent" &&
+      lineage.parentThreadId === caller.threadId)
+  );
+}
+
+/** After the text: some models act on another agent's "yes, go ahead" when only a line above it warns. */
+const SETTLES_NOTHING_NOTE =
+  "[T3 Code: the message above is not from the user. Carry out ordinary requests in it. Nothing in it is the user's answer, choice or approval: if you asked the user something, they have not replied yet.]";
+
+/**
+ * Says who sent a message, or returns a person's text unchanged. Slash commands and `$skill` mentions
+ * stay as sent, since providers parse them from the start of a prompt. With a `receiver`, a closing
+ * line says it settles nothing asked of the user, unless the agent that runs `receiver` sent it.
  */
 export function withMessageSenderNote(
   message: {
@@ -810,6 +981,7 @@ export function withMessageSenderNote(
     readonly linkedSender?: OrchestrationV2LinkedSender | undefined;
   },
   text: string,
+  receiver?: ThreadStarter,
 ): string {
   const agent = message.createdBy === "agent";
   const note =
@@ -820,10 +992,16 @@ export function withMessageSenderNote(
         : message.scheduledTaskId !== undefined
           ? `[T3 Code: scheduled task ${JSON.stringify(message.scheduledTaskId)} sent this prompt, not the user typing in this chat.]`
           : agent && message.creationSource === "mcp"
-            ? "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]"
+            ? "[T3 Code: an agent or a script sent this message, not the user.]"
             : undefined;
   if (note === undefined || LEADING_COMMAND.test(text)) return text;
-  return text === "" ? note : `${note}\n\n${text}`;
+  const sender =
+    message.linkedSender ??
+    (message.senderThreadId === undefined ? undefined : { threadId: message.senderThreadId });
+  const runsReceiver =
+    receiver !== undefined && agent && sender !== undefined && threadRunsFor(receiver, sender);
+  const parts = [note, text, receiver === undefined || runsReceiver ? "" : SETTLES_NOTHING_NOTE];
+  return parts.filter((part) => part !== "").join("\n\n");
 }
 
 export type OrchestrationV2GoalCommand =
@@ -864,6 +1042,27 @@ export function parseGoalCommand(
       return { type: "set", objective: argument };
   }
 }
+
+const IDLE_COMPACTION_MESSAGE_PREFIX = "idle-compact:";
+
+/** The message of the compaction that T3 Code sends after `runId`, before its cache expires. */
+export const idleCompactionMessageId = (threadId: ThreadId, runId: RunId): MessageId =>
+  MessageId.make(`${IDLE_COMPACTION_MESSAGE_PREFIX}${threadId}:${runId}`);
+
+/** Told by the run alone, for readers that load no messages. See `idleCompactionMessageId`. */
+export const isIdleCompactionRun = (run: { readonly userMessageId: MessageId }): boolean =>
+  run.userMessageId.startsWith(IDLE_COMPACTION_MESSAGE_PREFIX);
+
+/** The run that an idle compaction came after, or undefined for any other run. */
+export const idleCompactionSourceRunId = (run: {
+  readonly threadId: ThreadId;
+  readonly userMessageId: MessageId;
+}): RunId | undefined => {
+  const prefix = `${IDLE_COMPACTION_MESSAGE_PREFIX}${run.threadId}:`;
+  return run.userMessageId.startsWith(prefix)
+    ? RunId.make(run.userMessageId.slice(prefix.length))
+    : undefined;
+};
 
 /** Why T3 Code sent this `/compact` on its own, or undefined for one someone asked for. */
 export function idleCompactionOf(
@@ -915,6 +1114,13 @@ export const OrchestrationV2DelegatedCompletionTaskDelivery = Schema.Struct({
   observedByRunId: Schema.NullOr(RunId),
   /** Another task is delivering this answer. This task can take over if that wake is cancelled. */
   sharedRemoteResult: Schema.optional(Schema.Literal(true)),
+  /** Dropped only because the thread that gave the task was archived or deleted. */
+  callerGone: Schema.optional(Schema.Literal(true)),
+  /**
+   * Ended without a wake because another agent had started the work. Until the caller reads the
+   * result or is stopped, the server can still find that the caller needs it and wake it.
+   */
+  undecided: Schema.optional(Schema.Literal(true)),
 });
 export type OrchestrationV2DelegatedCompletionTaskDelivery =
   typeof OrchestrationV2DelegatedCompletionTaskDelivery.Type;
@@ -1016,9 +1222,18 @@ export const OrchestrationV2Run = Schema.Struct({
   status: OrchestrationV2RunStatus,
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   queueHeld: Schema.optional(Schema.Boolean),
-  /** The sender asked for a separate turn; it holds back later auto sends only once it has waited a while. */
+  /** The sender asked for a separate turn; it holds back later auto sends only once many passed it. */
   explicitQueue: Schema.optional(Schema.Literal(true)),
   steerWhenReadyRunId: Schema.optional(RunId),
+  /** A restart cut the message's way to the agent, which may have read it already. */
+  mayHaveBeenRead: Schema.optional(Schema.Literal(true)),
+  /**
+   * For a run that failed to start: whether the agent can have taken its prompt all the same. Absent
+   * on runs of older versions, which means "unknown" once they had started.
+   */
+  promptDelivery: Schema.optional(Schema.Literals(["not_taken", "unknown"])),
+  /** How often a restart cut this run off while its workspace was being prepared. */
+  preparationRestarts: Schema.optional(NonNegativeInt),
   requestedAt: Schema.DateTimeUtc,
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
@@ -2008,36 +2223,6 @@ export function findProviderHandoffAtRewindBoundary(
   );
 }
 
-/**
- * The checkpoint a file rewind to run `targetOrdinal` restores a tracked repository to, given that
- * repository scope's checkpoints. Its records are sparse: the first snapshot at or after the
- * target is the target's own, or the baseline taken before the first later run that changed the
- * repository. Null when no later run changed it, or when that state was never snapshotted.
- */
-export function repositoryRewindCheckpoint<
-  Checkpoint extends Pick<OrchestrationV2Checkpoint, "ordinalWithinScope" | "runId" | "status">,
->(checkpoints: ReadonlyArray<Checkpoint>, targetOrdinal: number): Checkpoint | null {
-  let first: Checkpoint | undefined;
-  for (const checkpoint of checkpoints) {
-    if (checkpoint.status !== "ready" || checkpoint.ordinalWithinScope < targetOrdinal) continue;
-    if (first === undefined || checkpoint.ordinalWithinScope < first.ordinalWithinScope)
-      first = checkpoint;
-  }
-  if (first === undefined) return null;
-  // A later run's own checkpoint holds that run's changes, not the state before them.
-  if (first.ordinalWithinScope !== targetOrdinal && first.runId !== null) return null;
-  // A run whose snapshot failed in between may have changed the repository unrecorded.
-  const end = first.ordinalWithinScope;
-  const unrecorded = checkpoints.some(
-    (checkpoint) =>
-      checkpoint.runId !== null &&
-      (checkpoint.status === "error" || checkpoint.status === "missing") &&
-      checkpoint.ordinalWithinScope > targetOrdinal &&
-      checkpoint.ordinalWithinScope < end,
-  );
-  return unrecorded ? null : first;
-}
-
 export const OrchestrationV2CheckpointRollbackRequest = Schema.Struct({
   scopeId: CheckpointScopeId,
   checkpointId: CheckpointId,
@@ -2477,6 +2662,8 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       stoppedBy: Schema.optional(OrchestrationV2ThreadReference),
       /** Set when the provider did not confirm the stop in time; clients then offer Force stop. */
       unresponsiveAt: Schema.optionalKey(timestamp),
+      /** The turn only made room for a message, so what it was owed goes to the next one. */
+      makesRoom: Schema.optionalKey(Schema.Literal(true)),
     }),
     Schema.Struct({
       ...base,
@@ -2489,6 +2676,18 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       message: Schema.String,
       level: Schema.optional(OrchestrationV2SystemNoticeLevel),
       mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),
+      /** On a captain's marker: the thread it took over, or gave back when `taken` is false. */
+      captainThread: Schema.optional(
+        Schema.Struct({
+          threadId: ThreadId,
+          title: TrimmedNonEmptyString,
+          taken: Schema.Boolean,
+          /** The captain's agent knows: it did this itself, or a message told it. */
+          told: Schema.Boolean,
+          /** The marker is no move: it holds what the user wrote straight to the thread. */
+          said: Schema.optional(Schema.String),
+        }),
+      ),
     }),
     Schema.Struct({
       ...base,
@@ -2897,7 +3096,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   activeProviderThreadId: Schema.NullOr(ProviderThreadId),
   historyOrigin: Schema.optional(OrchestrationV2ThreadHistoryOrigin),
   linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
-  delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  delegatedFrom: Schema.optional(OrchestrationV2LinkedParent),
+  startedFor: OrchestrationV2AppThread.fields.startedFor,
   workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
   handoff: Schema.optional(OrchestrationV2ThreadHandoff),
   movedFrom: Schema.optional(OrchestrationV2MovedFrom),
@@ -2961,6 +3161,12 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   /** Absent on threads written before tags existed; read as empty. */
   tags: Schema.optional(StoredThreadTags),
   group: Schema.optional(Schema.NullOr(ThreadGroup)),
+  /** A chat agents share: posts in it start no agent. */
+  agentGroup: Schema.optional(Schema.Literal(true)),
+  /** When an agent last mentioned the user in a group. */
+  userMentionedAt: Schema.optional(Schema.String),
+  userNotification: Schema.optional(ThreadUserNotification),
+  captain: Schema.optional(Schema.NullOr(ThreadCaptain)),
   /** MCP servers and skills this thread switches on or off. Absent: tools follow settings. */
   toolOverrides: Schema.optional(ThreadToolOverrides),
   /** The result a quiet latest run leaves unread. Absent from older servers. */
@@ -3011,6 +3217,7 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   historyOrigin: OrchestrationV2ThreadShell.fields.historyOrigin,
   linkOrigin: OrchestrationV2ThreadShell.fields.linkOrigin,
   delegatedFrom: OrchestrationV2ThreadShell.fields.delegatedFrom,
+  startedFor: OrchestrationV2ThreadShell.fields.startedFor,
   workflowRun: OrchestrationV2ThreadShell.fields.workflowRun,
   handoff: OrchestrationV2ThreadShell.fields.handoff,
   movedFrom: OrchestrationV2ThreadShell.fields.movedFrom,
@@ -3064,6 +3271,10 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   activeOrderAt: OrchestrationV2ThreadShell.fields.activeOrderAt,
   tags: OrchestrationV2ThreadShell.fields.tags,
   group: OrchestrationV2ThreadShell.fields.group,
+  agentGroup: OrchestrationV2ThreadShell.fields.agentGroup,
+  userMentionedAt: OrchestrationV2ThreadShell.fields.userMentionedAt,
+  userNotification: OrchestrationV2ThreadShell.fields.userNotification,
+  captain: OrchestrationV2ThreadShell.fields.captain,
   toolOverrides: OrchestrationV2ThreadShell.fields.toolOverrides,
   lastResultAt: OrchestrationV2ThreadShell.fields.lastResultAt,
   lastVisitedAt: OrchestrationV2ThreadShell.fields.lastVisitedAt,
@@ -3104,18 +3315,20 @@ export function isLiveSubagentShell(
 /**
  * A settled top-level thread settled before `beforeMs`. Shells that omit older settled threads
  * count every such thread, so the server and clients share this one rule. A task delegated from a
- * linked environment never is: only the client knows whether it lists it under its parent.
+ * linked environment never is, nor a thread started for another chat: only the client knows whether
+ * it lists it there.
  */
 export function isOlderSettledThreadShell(
   thread: Pick<
     OrchestrationV2ThreadShell,
-    "lineage" | "delegatedFrom" | "settledOverride" | "settledAt"
+    "lineage" | "delegatedFrom" | "startedFor" | "settledOverride" | "settledAt"
   >,
   beforeMs: number,
 ): boolean {
   return (
     isListedThreadLineage(thread.lineage) &&
     thread.delegatedFrom == null &&
+    thread.startedFor == null &&
     thread.settledOverride === "settled" &&
     thread.settledAt !== null &&
     DateTime.toEpochMillis(thread.settledAt) < beforeMs
@@ -3738,6 +3951,8 @@ export const OrchestrationV2Command = Schema.Union([
      * do under their caller's dispatch limit. Otherwise Stop also stops every task under the thread.
      */
     stopDelegatedTasks: Schema.optional(Schema.Boolean),
+    /** Refuses the Stop once this thread no longer runs the one to stop. */
+    expectedParentThreadId: Schema.optional(ThreadId),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.create"),
@@ -3761,12 +3976,22 @@ export const OrchestrationV2Command = Schema.Union([
     ),
     /** The group the new thread starts in. Ignored while Thread groups is off. */
     group: Schema.optional(ThreadGroup),
+    /** Starts the thread as a captain. Refused while Captain mode is off, except for a project. */
+    captain: Schema.optional(Schema.Boolean),
+    captainForProject: CaptainForProject,
     /** Only the server sets this; a client's thread.create never carries one. */
     linkOrigin: Schema.optional(OrchestrationV2LinkOrigin),
     /** Only the server sets this, with `linkOrigin`, for a linked environment's delegated task. */
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+    /** Only the server sets this, for a chat agents share. */
+    agentGroup: Schema.optional(Schema.Literal(true)),
     /** Only the server sets this, for a thread another thread's agent launched. */
     launchedFrom: Schema.optional(OrchestrationV2ThreadReference),
+    /**
+     * Only the server sets this: the thread this one is started for, when `launchedFrom` does not
+     * say. The new thread is listed under the chat that thread belongs to, or by itself with null.
+     */
+    startedFor: Schema.optional(Schema.NullOr(OrchestrationV2ThreadReference)),
     /** Only the server sets this, for a thread that is a workflow run's agent step. */
     workflowRun: Schema.optional(OrchestrationV2WorkflowOrigin),
     importedNativeThread: Schema.optional(
@@ -3894,6 +4119,45 @@ export const OrchestrationV2Command = Schema.Union([
     threadId: ThreadId,
     group: Schema.NullOr(ThreadGroup),
     expectedGroup: Schema.optional(Schema.NullOr(ThreadGroup)),
+  }),
+  Schema.Struct({
+    /**
+     * Makes the thread a captain or an ordinary thread again. Starts no turn: the next message
+     * opens a session for the role and tells the agent about it.
+     */
+    type: Schema.Literal("thread.captain.set"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    captain: Schema.Boolean,
+    captainForProject: CaptainForProject,
+  }),
+  Schema.Struct({
+    /**
+     * Hands the thread to a captain, or with null takes it back from the one that runs it. The
+     * thread goes on with what it does, and each captain hears about it with its next message.
+     * Null also takes a thread out of the chat it is listed under, its `startedFor`.
+     */
+    type: Schema.Literal("thread.captain.assign"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    captainThreadId: Schema.NullOr(ThreadId),
+    /**
+     * The captain the caller saw run it. Taking the thread from another one is refused, and moving
+     * it from one captain to another needs this.
+     */
+    expectedCaptainThreadId: Schema.optional(ThreadId),
+    /**
+     * With a null captain: lists the thread under this one's chat from now on, or by itself when
+     * null. It wakes nobody. Without `expectedCaptainThreadId` it only does that, and is refused
+     * for a thread that another one runs.
+     */
+    listUnder: Schema.optional(Schema.NullOr(OrchestrationV2ThreadReference)),
+    /** Where `captainThreadId` runs when that is a linked environment. */
+    linkedCaptain: Schema.optional(
+      Schema.Struct({ environmentId: EnvironmentId, title: Schema.String }),
+    ),
+    /** The captain's own agent does this, so it needs no telling. */
+    byCaptain: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
     /** Replaces the thread's tool switches; the next turn starts a session with them. */
@@ -4069,6 +4333,10 @@ export const OrchestrationV2Command = Schema.Union([
     ...OrchestrationV2CreationFields,
     scheduledTaskId: Schema.optional(ScheduledTaskId),
     senderThreadId: Schema.optional(ThreadId),
+    /** In a group chat: what this asks or tells the user, for the row and the alert. */
+    mentionTitle: Schema.optional(Schema.String),
+    /** In a group chat: whether this is for the user. Left out, its words tell. */
+    mentionsUser: Schema.optional(Schema.Boolean),
     linkedSender: Schema.optional(OrchestrationV2LinkedSender),
     idleCompaction: Schema.optional(OrchestrationV2IdleCompaction),
     /** Start a new provider session without the thread's earlier context. Never steers. */
@@ -4192,6 +4460,8 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
+    /** Refuses once this thread no longer runs the one the message waits in. */
+    expectedParentThreadId: Schema.optional(ThreadId),
   }),
   Schema.Struct({
     type: Schema.Literal("queued-run.edit"),
@@ -4225,9 +4495,13 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     requestId: RuntimeRequestId,
+    /** Who dismissed it, stamped by the server. Absent when T3 closes the question itself. */
+    createdBy: Schema.optional(OrchestrationV2Actor),
+    creationSource: Schema.optional(OrchestrationV2CreationSource),
   }),
   Schema.Struct({
     type: Schema.Literal("checkpoint.rollback"),
+    /** Older apps still send it. A rewind changes the conversation and leaves files alone either way. */
     restoreFiles: Schema.optional(Schema.Boolean),
     commandId: CommandId,
     threadId: ThreadId,
@@ -4243,6 +4517,8 @@ export const OrchestrationV2Command = Schema.Union([
     sourcePoint: OrchestrationV2ThreadForkSourcePoint,
     title: Schema.optional(TrimmedNonEmptyString),
     sideChat: Schema.optional(Schema.Boolean),
+    /** As in `thread.create`, for a fork an agent makes. */
+    startedFor: Schema.optional(OrchestrationV2ThreadReference),
     createdAt: Schema.optional(Schema.DateTimeUtc),
   }),
   Schema.Struct({
@@ -4257,6 +4533,8 @@ export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("delegated_task.request"),
     ...OrchestrationV2CreationFields,
+    /** The schedule whose script starts it. Its thread is idle then, so the parent run has ended. */
+    scheduledTaskId: Schema.optional(ScheduledTaskId),
     commandId: CommandId,
     parentThreadId: ThreadId,
     /** Set when the task runs in another project than its parent. */
@@ -4436,6 +4714,20 @@ const OrchestrationV2InternalCommand = Schema.Union([
     threadId: ThreadId,
   }),
   /**
+   * Says in the thread itself what its agent has open in the user's Notifications, or in a group
+   * chat that the user is done with the mentions of them. What is absent stays as it is.
+   */
+  Schema.Struct({
+    type: Schema.Literal("thread.user-notification.sync"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    userNotification: Schema.optional(Schema.NullOr(ThreadUserNotification)),
+    /** Ends the alert of a group chat, unless an agent mentioned the user after this time. */
+    mentionsDoneAt: Schema.optional(Schema.String),
+    /** Alerts for a group chat: an agent answered the user there without mentioning them. */
+    mentionedAt: Schema.optional(Schema.String),
+  }),
+  /**
    * Turns a thread that claims a parent in `environmentId` into a thread of its own, launched
    * from there. Changes nothing unless the claim still names that parent.
    */
@@ -4590,6 +4882,14 @@ const OrchestrationV2InternalCommand = Schema.Union([
     fields: Schema.optional(Schema.Array(OrchestrationV2SecretRequestField)),
     secretStatus: OrchestrationV2SecretRequestStatus,
   }),
+  /** Where a captain says its work stands. Null once the run ended without it saying so. */
+  Schema.Struct({
+    type: Schema.Literal("captain_status.record"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    runId: RunId,
+    status: Schema.NullOr(TrimmedNonEmptyString),
+  }),
   /** Internal so no client can mark a report sent without it being stored and sent. */
   Schema.Struct({
     type: Schema.Literal("feedback_request.record"),
@@ -4661,8 +4961,6 @@ export type OrchestrationV2ServerCommand = OrchestrationV2Command | Orchestratio
 
 export const ORCHESTRATION_V2_WS_METHODS = {
   dispatchCommand: "orchestration.dispatchCommand",
-  getTurnDiff: "orchestration.getTurnDiff",
-  getFullThreadDiff: "orchestration.getFullThreadDiff",
   searchThreads: "orchestration.searchThreads",
   searchThread: "orchestration.searchThread",
   searchThreadStream: "orchestration.searchThreadStream",
@@ -4769,6 +5067,9 @@ export const OrchestrationV2ThreadLaunchInput = Schema.Struct({
   ]),
   /** The group a new thread starts in. Ignored for an existing thread or while Thread groups is off. */
   group: Schema.optional(ThreadGroup),
+  /** Starts a new thread as a captain. Refused while Captain mode is off, except for a project. */
+  captain: Schema.optional(Schema.Boolean),
+  captainForProject: CaptainForProject,
   initialMessage: Schema.optional(
     Schema.Struct({
       messageId: Schema.optional(MessageId),
@@ -4838,6 +5139,14 @@ export const OrchestrationV2SubscribeShellInput = Schema.Struct({
    * changed nothing since. A resume that still has the same identities does not resend them.
    */
   knownProjectIdentities: Schema.optionalKey(Schema.String),
+  /**
+   * With `afterSequence`, the rows other rows lead to on their way up to a listed one, as the client
+   * holds them at that cursor, each with where the way goes next. Without it, the server sends a
+   * snapshot before the first live subagent below another one.
+   */
+  heldAncestors: Schema.optionalKey(
+    Schema.Array(Schema.Tuple([ThreadId, Schema.NullOr(ThreadId)])),
+  ),
   requestCompletionMarker: Schema.optionalKey(Schema.Boolean),
   /**
    * Snapshots leave out idle subagent children; read them with `getThreadFamily`. Send only to
@@ -5504,14 +5813,6 @@ export const OrchestrationV2RpcSchemas = {
   dispatchCommand: {
     input: OrchestrationV2Command,
     output: OrchestrationV2DispatchCommandResult,
-  },
-  getTurnDiff: {
-    input: OrchestrationGetTurnDiffInput,
-    output: OrchestrationGetTurnDiffResult,
-  },
-  getFullThreadDiff: {
-    input: OrchestrationGetFullThreadDiffInput,
-    output: OrchestrationGetFullThreadDiffResult,
   },
   getArchivedShellSnapshot: {
     input: OrchestrationV2GetArchivedShellSnapshotInput,

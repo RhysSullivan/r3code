@@ -6,9 +6,13 @@ import {
   collectAssistantCitations,
   expandAssistantCitationsForProvider,
   formatAssistantCitationHref,
+  leadingAssistantCitation,
   parseAssistantCitationHref,
   serializeAssistantCitation,
   withAssistantCitationComment,
+  withAssistantCitation,
+  withOneAssistantCitation,
+  withTextAfterCitation,
 } from "./assistantCitations.ts";
 
 const citation: AssistantCitation = {
@@ -136,6 +140,56 @@ describe("assistant citation references", () => {
     expect(expanded.match(/<\/assistant_citations>/g)).toHaveLength(1);
     expect(expanded).not.toContain("<other>");
     expect(expanded).not.toContain("t3-citation://");
+  });
+
+  it("tells the quote a draft begins with from its text and from a quote within it", () => {
+    const quote = serializeAssistantCitation(citation);
+    const read = (draft: string) => {
+      const { quote: lead, length } = leadingAssistantCitation(draft);
+      return [lead?.source ?? null, draft.slice(length)];
+    };
+    expect(read("")).toEqual([null, ""]);
+    expect(read(`Yes ${quote} `)).toEqual([null, `Yes ${quote} `]);
+    expect(read(quote)).toEqual([quote, ""]);
+    expect(read(`${quote}  Yes`)).toEqual([quote, " Yes"]);
+
+    expect(withTextAfterCitation("Yes", "No")).toBe("No");
+    expect(withTextAfterCitation(`${quote} Yes`, "")).toBe(`${quote} `);
+    expect(withTextAfterCitation(quote, "No")).toBe(`${quote} No`);
+  });
+
+  it("replaces the quote of a draft and keeps what the user wrote, also about the old one", () => {
+    const [first, second] = [citation, legacyCitation];
+    const noted = withAssistantCitationComment(first, "Only the left bed");
+    const [one, two, one_] = [first, second, noted].map(serializeAssistantCitation);
+    const replace = (draft: string, at?: number) => withAssistantCitation(draft, second, at);
+
+    expect(replace("Yes", 1)).toEqual({ text: `${two} Yes`, at: two!.length + 2 });
+    expect(replace(`${one} Yes please`, one!.length + 4)).toEqual({
+      text: `${two} Yes please`,
+      at: two!.length + 4,
+    });
+    expect(replace(`${one_} Yes`)).toEqual({
+      text: `${two} Only the left bed\nYes`,
+      at: `${two} Only the left bed\nYes`.length,
+    });
+    expect(replace(`${one_} `).text).toBe(`${two} Only the left bed`);
+    expect(replace(`See ${one_} soon`).text).toBe(`${two} See Only the left bed soon`);
+    // The same passage again is no change, so its comment stays with it.
+    expect(withAssistantCitation(`${one_} Yes`, first).text).toBe(`${one_} Yes`);
+  });
+
+  it("keeps the newest of several quotes", () => {
+    const noted = withAssistantCitationComment(citation, "Left bed");
+    const [one, two, one_] = [citation, legacyCitation, noted].map(serializeAssistantCitation);
+    expect(withOneAssistantCitation(`${one} Yes`).text).toBe(`${one} Yes`);
+    expect(withOneAssistantCitation(`${one_} ${two} Yes`).text).toBe(`Left bed\n${two} Yes`);
+    expect(withOneAssistantCitation(`${two} Yes ${one}`, `Yes ${one}`).text).toBe(`${two} Yes `);
+    const pasted = `Yes ${one} ${two} please`;
+    expect(withOneAssistantCitation(pasted, "Yes please", pasted.length - 7)).toEqual({
+      text: `Yes ${two} please`,
+      at: `Yes ${two}`.length,
+    });
   });
 
   it("replaces each marker once, including adjacent and repeated citations", () => {

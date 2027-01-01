@@ -1,8 +1,10 @@
+import { awaitsMentionedUser } from "@t3tools/contracts/agentGroups";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isListedThreadLineage,
   isProviderNativeSubagentThread,
   type OrchestrationV2ThreadShell,
+  type ThreadUserNotification,
 } from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
 import * as DateTime from "effect/DateTime";
@@ -101,6 +103,38 @@ export function subagentUserWait(
   };
 }
 
+/** What a subagent asks its coordinator. A question it doesn't wait for outlives the run. */
+export function subagentQuestion(
+  thread: Pick<
+    OrchestrationV2ThreadShell,
+    "activityRunStatus" | "creationSource" | "lineage" | "pendingRuntimeRequest"
+  >,
+): OrchestrationV2ThreadShell["pendingRuntimeRequest"] {
+  const request = thread.pendingRuntimeRequest;
+  return thread.lineage.relationshipToParent === "subagent" &&
+    !isProviderNativeSubagentThread(thread) &&
+    request?.kind === "user_input" &&
+    (thread.activityRunStatus != null || request.blocking === false)
+    ? request
+    : null;
+}
+
+/**
+ * Whether a captain can still answer what its thread asked at `askedAt`. It is told to leave open
+ * what only the user can decide, so the end of a turn after the question makes it the user's.
+ */
+export const captainMayAnswer = (
+  captain: Pick<
+    OrchestrationV2ThreadShell,
+    "activityRunStatus" | "latestRunCompletedAt" | "status"
+  >,
+  askedAt: DateTime.Utc,
+): boolean =>
+  captain.activityRunStatus != null ||
+  captain.status === "queued" ||
+  captain.latestRunCompletedAt == null ||
+  DateTime.isLessThan(captain.latestRunCompletedAt, askedAt);
+
 export interface AgentAwarenessState {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -129,8 +163,10 @@ export interface ProjectThreadAwarenessV2Input {
     | "activityRunStatus"
     | "delegatedFrom"
     | "id"
+    | "lastVisitedAt"
     | "lineage"
     | "latestRunBackgroundWake"
+    | "latestRunId"
     | "latestRunQuiet"
     | "latestRunStopRequested"
     | "modelSelection"
@@ -140,6 +176,8 @@ export interface ProjectThreadAwarenessV2Input {
     | "status"
     | "title"
     | "updatedAt"
+    | "userMentionedAt"
+    | "userNotification"
   >;
   /** What a live subagent below this thread is waiting on the user for. */
   readonly pendingSubagentRequest?: SubagentRequestAwareness | null;
@@ -149,6 +187,22 @@ export function projectThreadAwarenessV2(
   input: ProjectThreadAwarenessV2Input,
 ): AgentAwarenessState | null {
   const { environmentId, project, thread } = input;
+  // The one thing a group chat tells the user on its own: an agent there mentioned them.
+  if (thread.userMentionedAt !== undefined) {
+    return awaitsMentionedUser(thread)
+      ? {
+          environmentId,
+          threadId: thread.id,
+          projectTitle: thread.userNotification?.title === undefined ? project.title : thread.title,
+          threadTitle: thread.userNotification?.title ?? thread.title,
+          phase: "waiting_for_input",
+          headline: "An agent mentioned you",
+          modelTitle: "Group chat",
+          updatedAt: thread.userMentionedAt,
+          deepLink: buildAgentAwarenessDeepLink({ environmentId, threadId: thread.id }),
+        }
+      : null;
+  }
   const sideChat = thread.lineage.sideChat === true;
   if (!sideChat && !isListedThreadLineage(thread.lineage)) return null;
   const subagentRequest = input.pendingSubagentRequest ?? null;
@@ -165,6 +219,10 @@ export function projectThreadAwarenessV2(
   ) {
     return null;
   }
+  // The run ended with a notification that the user is done with by now.
+  const sent = thread.userNotification;
+  const isFromLatestRun = sent?.runId !== undefined && sent.runId === thread.latestRunId;
+  if (phase === "completed" && isFromLatestRun && sent.settled === true) return null;
   // Like a local subagent's, a linked environment's task outcome reaches the user through its parent.
   if (thread.delegatedFrom != null && (phase === "completed" || phase === "failed")) {
     return null;
@@ -189,8 +247,9 @@ export function projectThreadAwarenessV2(
   return {
     environmentId,
     threadId: thread.id,
-    projectTitle: project.title,
-    threadTitle: thread.title,
+    ...(sent?.title !== undefined && isAbout(sent, phase, isFromLatestRun, thread)
+      ? { projectTitle: thread.title, threadTitle: sent.title }
+      : { projectTitle: project.title, threadTitle: thread.title }),
     phase,
     headline: headlineForPhase(phase),
     ...(detail === undefined ? {} : { detail }),
@@ -206,6 +265,17 @@ export function projectThreadAwarenessV2(
   };
 }
 
+/** Whether what an alert is about is the notification, which then says it best. */
+const isAbout = (
+  sent: ThreadUserNotification,
+  phase: AgentAwarenessPhase,
+  isFromLatestRun: boolean,
+  { pendingRuntimeRequest }: Pick<OrchestrationV2ThreadShell, "pendingRuntimeRequest">,
+): boolean =>
+  phase === "waiting_for_input"
+    ? sent.waits === true && pendingRuntimeRequest === null
+    : phase === "completed" && isFromLatestRun;
+
 function resolveThreadAwarenessPhaseV2(
   thread: ProjectThreadAwarenessV2Input["thread"],
   subagentRequest: SubagentRequestAwareness | null,
@@ -217,7 +287,11 @@ function resolveThreadAwarenessPhaseV2(
   ) {
     return "waiting_for_approval";
   }
-  if (backgroundWorkNeedsUserAction(thread.pendingBackgroundTasks ?? [])) {
+  if (
+    backgroundWorkNeedsUserAction(thread.pendingBackgroundTasks ?? []) ||
+    // The agent stopped at a notification. Once the user settles the thread they are done with it.
+    (thread.userNotification?.waits === true && thread.settledOverride !== "settled")
+  ) {
     return "waiting_for_input";
   }
   // The parent can finish its own turn while a delegated child keeps working,

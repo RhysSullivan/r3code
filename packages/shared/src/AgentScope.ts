@@ -3,11 +3,31 @@ import * as Deferred from "effect/Deferred";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 
 export interface AgentProcess {
   readonly agent: string;
   readonly threadId?: string | undefined;
   readonly registeredAt: number;
+}
+
+/** In bytes. */
+export interface AgentMemoryLimits {
+  /** What one agent session, terminal or preview browser can use. */
+  readonly session: number;
+  /** What everything T3 Code servers on this host launch can use together. */
+  readonly shared: number;
+}
+
+/** The kernel killed something an agent started for lack of memory; the agent lives on. */
+export interface AgentMemoryKill {
+  /** Undefined for a process several threads share. */
+  readonly threadId: string | undefined;
+  /** What launched it, such as `claude` or `codex`. */
+  readonly agent: string;
+  /** `shared` also covers a host that ran out of memory below the shared limit. */
+  readonly limit: "session" | "shared";
+  readonly limits: AgentMemoryLimits;
 }
 
 export interface AgentScopeShape {
@@ -55,6 +75,9 @@ export interface AgentScopeShape {
    * killed here. Succeeds with whether a scope was killed.
    */
   readonly kill: (threadId: string) => Effect.Effect<boolean>;
+  /** Undefined where agents run without scopes, so without limits. */
+  readonly memoryLimits: Effect.Effect<AgentMemoryLimits | undefined>;
+  readonly memoryKills: Stream.Stream<AgentMemoryKill>;
   /**
    * Where agents' memory can be read: the cgroup of the agents slice and of each
    * live agent scope, with the thread that owns it. Undefined without scopes.
@@ -151,6 +174,8 @@ export const AgentScope = Context.Reference<AgentScopeShape>("@t3tools/shared/Ag
     stop: () => Effect.void,
     hold: () => Effect.void,
     kill: () => Effect.succeed(false),
+    memoryLimits: Effect.undefined,
+    memoryKills: Stream.empty,
     controlGroups: Effect.undefined,
     clear: () => Effect.void,
   }),
@@ -179,7 +204,54 @@ const SCOPED_LAUNCH_SCRIPT = [
   'exec "$@"',
 ].join("\n");
 
+/** Set on what starts in the spare group, so that `stop` finds what it leaves running there. */
+export const AGENT_LAUNCH_UNIT_VARIABLE = "T3CODE_AGENT_LAUNCH_UNIT";
+
+const REGISTER_ATTEMPTS = 8;
+
+/** The launch gave up before the command ran, so starting it again cannot do its work twice. */
+const AGENT_NOT_STARTED_EXIT_CODE = 75;
+
+/**
+ * Has the service manager put this very process in its scope, and starts the command in the spare
+ * group when it does not answer: on a full host it can hang for minutes, and `systemd-run` would
+ * then end without starting anything. An answer that comes late still moves the process.
+ */
+const registeredLaunchScript = (scope: AgentSystemdScope, registration: AgentScopeRegistration) =>
+  [
+    SCOPED_LAUNCH_SCRIPT.replace('\nexec "$@"', ""),
+    `placed() { while read -r line; do case $line in */${scope.unit}) return 0;; esac; done </proc/self/cgroup; return 1; }`,
+    "attempt=0",
+    "until placed; do",
+    "  attempt=$((attempt + 1))",
+    `  if [ $attempt -gt ${REGISTER_ATTEMPTS} ]; then echo "Failed to start transient scope unit: no answer from the service manager" >&2; exit ${AGENT_NOT_STARTED_EXIT_CODE}; fi`,
+    `  if PATH=/usr/bin:/bin timeout -k 1 6 ${quoteShell(registration.busctl)} --user --timeout=5 --quiet call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' ${scope.unit} fail ${registration.properties.length + 2} PIDs au 1 $$ Slice s ${scope.slice} ${registration.properties.join(" ")} 0 </dev/null >/dev/null 2>&1; then`,
+    "    waited=0",
+    "    until placed || [ $waited -ge 40 ]; do waited=$((waited + 1)); PATH=/usr/bin:/bin sleep 0.05; done",
+    "    if placed; then break; fi",
+    "  fi",
+    ...(registration.spareGroup === undefined
+      ? []
+      : [
+          `  if { echo $$ >${quoteShell(registration.spareGroup)}/cgroup.procs; } 2>/dev/null; then ${AGENT_LAUNCH_UNIT_VARIABLE}=${scope.unit}; export ${AGENT_LAUNCH_UNIT_VARIABLE}; break; fi`,
+        ]),
+    // The manager may still be at it: asking again then fails at once, as the unit exists.
+    "  PATH=/usr/bin:/bin sleep 2",
+    "done",
+    'exec "$@"',
+  ].join("\n");
+
+/** How a launch registers itself with systemd instead of through `systemd-run`. */
+export interface AgentScopeRegistration {
+  readonly busctl: string;
+  /** Typed as `busctl` takes them, such as `MemoryMax t 1024`. */
+  readonly properties: ReadonlyArray<string>;
+  /** An existing cgroup of ours outside the server's own: moving in needs no service manager. */
+  readonly spareGroup: string | undefined;
+}
+
 export interface AgentSystemdScope {
+  readonly registration?: AgentScopeRegistration | undefined;
   readonly systemdRun: string;
   readonly slice: string;
   readonly unit: string;
@@ -209,6 +281,14 @@ export function agentScopeCommand(input: {
   const { command, args, scope, shell = DEFAULT_SHELL } = input;
   if (scope === undefined) {
     return { command: shell, args: ["-c", LAUNCH_SCRIPT, "t3-agent", command, ...args], shell };
+  }
+  if (scope.registration !== undefined) {
+    const script = registeredLaunchScript(scope, scope.registration);
+    return {
+      command: shell,
+      args: ["-c", script, "t3-agent", scope.runtimeDir, command, ...args],
+      shell,
+    };
   }
   return {
     command: shell,

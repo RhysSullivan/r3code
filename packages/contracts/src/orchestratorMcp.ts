@@ -23,8 +23,10 @@ import {
   TurnItemId,
 } from "./baseSchemas.ts";
 import { OrchestrationMessageContext } from "./composerContext.ts";
+import { TASK_FOLDER_DEFAULT_REPOSITORIES_MAX } from "./workspaceFolders.ts";
 import {
   ScheduledTask,
+  ScheduledTaskScriptUse,
   ScheduledTaskRunStatus,
   ScheduledTaskSchedule,
   ScheduledTaskUpsertSchedule,
@@ -43,13 +45,14 @@ import {
   ThreadGroup,
   OrchestrationV2Actor,
   OrchestrationV2CreationSource,
-  OrchestrationV2DelegatedFrom,
+  OrchestrationV2LinkedParent,
   OrchestrationV2FileOperation,
   OrchestrationV2LinkedSender,
   OrchestrationV2RunStatus,
   OrchestrationV2ThreadShell,
   OrchestrationV2TurnItemStatus,
-  type OrchestrationV2ThreadHandoff,
+  OrchestrationV2ThreadHandoff,
+  OrchestrationV2ThreadReference,
   isProviderNativeSubagentThread,
 } from "./orchestrationV2.ts";
 import {
@@ -59,6 +62,7 @@ import {
 } from "./model.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+import { ResponsibilityId } from "./responsibility.ts";
 
 const OrchestratorMcpPrompt = TrimmedNonEmptyString.check(Schema.isMaxLength(120_000));
 export const ORCHESTRATOR_MCP_TITLE_MAX_LENGTH = 512;
@@ -206,12 +210,25 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
     Schema.Union([OrchestratorMcpTarget, Schema.fromJsonString(OrchestratorMcpTarget)]),
   ),
   title: Schema.optional(OrchestratorMcpTitle),
+  responsibilityId: Schema.optional(
+    ResponsibilityId.annotate({
+      description: "Captains only: the entry of the project's list this works on.",
+    }),
+  ),
   role: Schema.optional(OrchestratorMcpTaskRole),
   isolation: Schema.optional(
     Schema.Literals(["shared", "worktree"]).annotate({
       description:
         "'shared' (default): parent checkout. 'worktree': new prepared checkout from the parent commit, for a separate checkout or PR per child. Uncommitted edits stay out.",
     }),
+  ),
+  repositories: Schema.optional(
+    Schema.Array(TrimmedNonEmptyString)
+      .check(Schema.isMaxLength(TASK_FOLDER_DEFAULT_REPOSITORIES_MAX))
+      .annotate({
+        description:
+          "Isolation 'worktree' in a project of several repositories: the ones the child changes, as paths in the project folder. Required above 8.",
+      }),
   ),
   mode: Schema.optional(
     Schema.Literals(["async", "wait"]).annotate({
@@ -238,7 +255,7 @@ export const orchestratorMcpQuestionBlocksSend = (
   threadId: string,
   requestIds: ReadonlyArray<string>,
 ): string =>
-  `Nothing was sent: thread ${threadId} is waiting on a question, and a message cannot reach it. Read the question with t3_pending_request action read, threadId ${threadId}, and requestId ${requestIds.join(" or ")}. Answer it with action respond only when the answer follows from the user's instructions; otherwise ask the user. Never guess an answer.`;
+  `Nothing was sent: thread ${threadId} is waiting on a question, and a message cannot reach it. Read the question with t3_pending_request action read, threadId ${threadId}, and requestId ${requestIds.join(" or ")}. If you run that thread, answer it with action respond only when the answer follows from the user's instructions; otherwise ask the user. Never guess an answer. From any other thread, leave it to the user and send with mode queue.`;
 
 /** Why `t3_thread_send` refused a subagent its provider runs. Nothing was sent or claimed. */
 export const orchestratorMcpReadOnlySubagentSend = (input: {
@@ -309,6 +326,8 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
     Schema.Struct({ environmentId: EnvironmentId, threadId: ThreadId, label: Schema.String }),
   ),
   link: Schema.optional(Schema.String),
+  /** Why the task started here although this thread's workers start on another machine. */
+  startedHere: Schema.optional(Schema.String),
   childRunId: Schema.NullOr(RunId),
   childNodeId: NodeId,
   status: OrchestratorMcpDelegatedTaskStatus.annotate({
@@ -323,6 +342,7 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   latestTerminalResultContextTransferId: Schema.NullOr(ContextTransferId),
   providerInstanceId: ProviderInstanceId,
   model: Schema.NullOr(Schema.String),
+  modelAdjustment: Schema.optional(Schema.String),
   executedModel: Schema.optional(OrchestratorMcpExecutedModel),
   options: Schema.optional(Schema.Array(ProviderOptionSelection)),
   summary: Schema.NullOr(Schema.String),
@@ -373,7 +393,7 @@ export type OrchestratorMcpCreateThreadRequest = typeof OrchestratorMcpCreateThr
 export const OrchestratorMcpCreateThreadsInput = Schema.Struct({
   threads: Schema.Array(OrchestratorMcpCreateThreadRequest).check(
     Schema.isMinLength(1),
-    Schema.isMaxLength(20),
+    Schema.isMaxLength(64),
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
 });
@@ -397,6 +417,7 @@ export const OrchestratorMcpCreatedThread = Schema.Struct({
   creationSource: OrchestrationV2CreationSource,
   providerInstanceId: ProviderInstanceId,
   model: Schema.String,
+  modelAdjustment: Schema.optional(Schema.String),
 });
 export type OrchestratorMcpCreatedThread = typeof OrchestratorMcpCreatedThread.Type;
 
@@ -527,7 +548,7 @@ export const OrchestratorMcpThreadListItem = Schema.Struct({
   readOnly: OrchestratorMcpThreadReadOnly,
   movedTo: OrchestratorMcpThreadMovedTo,
   /** The linked environment's thread that delegated this one; absent otherwise. */
-  delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  delegatedFrom: Schema.optional(OrchestrationV2LinkedParent),
   /** Set on archived threads only. */
   archivedAt: Schema.optional(IsoDateTime),
   itemCount: NonNegativeInt,
@@ -619,7 +640,7 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   readOnly: OrchestratorMcpThreadReadOnly,
   movedTo: OrchestratorMcpThreadMovedTo,
   /** The linked environment's thread that delegated this one; absent otherwise. */
-  delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom),
+  delegatedFrom: Schema.optional(OrchestrationV2LinkedParent),
   runCount: NonNegativeInt,
   itemCount: NonNegativeInt,
   pendingRequestCount: NonNegativeInt,
@@ -891,6 +912,8 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   driverKind: ProviderDriverKind,
   displayName: Schema.NullOr(Schema.String),
+  /** Origin of the proxy it sends its requests to. Only a linked environment is told, and keeps it from its agents. */
+  endpoint: Schema.optional(TrimmedNonEmptyString),
   models: Schema.Array(
     Schema.Struct({
       id: Schema.String,
@@ -942,6 +965,8 @@ export const OrchestratorMcpThreadImportInput = Schema.Struct({
       orderKey: Schema.NullOr(TrimmedNonEmptyString),
     }),
   ),
+  /** The chat that lists the thread, with its environment. */
+  startedFor: Schema.optional(OrchestrationV2ThreadReference),
   /** Where the conversation comes from; with `handoffId`, this names the import. */
   source: Schema.Struct({
     environmentId: EnvironmentId,
@@ -1059,14 +1084,18 @@ export const OrchestratorMcpThreadHandoffInput = Schema.Struct({
 });
 export type OrchestratorMcpThreadHandoffInput = typeof OrchestratorMcpThreadHandoffInput.Type;
 
-export const OrchestratorMcpThreadHandoffResult = Schema.Struct({
-  /** The user was asked; the thread moves only if they accept. */
-  state: Schema.Literal("proposed"),
-  /** The suggested environment, when one was named. */
-  environmentId: Schema.NullOr(EnvironmentId),
-  label: Schema.NullOr(Schema.String),
-  message: Schema.String,
-});
+export const OrchestratorMcpThreadHandoffResult = Schema.Union([
+  Schema.Struct({
+    /** The user was asked; the thread moves only if they accept. */
+    state: Schema.Literal("proposed"),
+    /** The suggested environment, when one was named. */
+    environmentId: Schema.NullOr(EnvironmentId),
+    label: Schema.NullOr(Schema.String),
+    message: Schema.String,
+  }),
+  // Autonomous callers move directly and receive the same state the UI move action returns.
+  OrchestrationV2ThreadHandoff,
+]);
 export type OrchestratorMcpThreadHandoffResult = typeof OrchestratorMcpThreadHandoffResult.Type;
 
 export const OrchestratorMcpEnvironmentLink = Schema.Struct({
@@ -1097,6 +1126,10 @@ export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
   inheritedOptions: Schema.optional(Schema.Array(ProviderOptionSelection)),
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
+  /** Present only while tasks this thread delegates start on a linked machine by default. */
+  workersStartOn: Schema.optional(
+    Schema.Struct({ environmentId: EnvironmentId, label: Schema.String, note: Schema.String }),
+  ),
   providers: Schema.Array(OrchestratorMcpProviderCapability),
   features: Schema.Struct({
     appOwnedSubagents: Schema.Boolean,
@@ -1134,6 +1167,22 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
       description: "Use `auto` when the bound thread's agent waits in one long turn.",
     }),
   ),
+  gateScript: Schema.optional(
+    Schema.NullOr(TrimmedNonEmptyString).annotate({
+      description:
+        "Unsandboxed shell check in the project before each timed run, 60 seconds at most. Exit 0 starts the run, a silent exit 1 skips it, and anything else wakes the thread to fix the check. It runs in `sh` with `$T3_STATE`, a folder it keeps between runs. To judge text, `t3 ask` puts one question to a small model; ask about the new part only, or old news wakes you again. `t3 ask --help` has a whole script to copy. `t3 thread start` starts an agent under this thread. Full-access threads in this project only. Null clears.",
+    }),
+  ),
+  runModel: Schema.optional(
+    Schema.Struct({
+      model: TrimmedNonEmptyString,
+      providerInstanceId: Schema.optional(ProviderInstanceId),
+      options: Schema.optional(OrchestratorMcpTargetOptions),
+    }).annotate({
+      description:
+        "Runs posted here use this thread's model and re-read its whole history. For a plain scheduled check or routine work that mostly ends with nothing for this thread, set a smaller model: DeepSeek Flash, or a Sonnet if the run touches money (decisions, orders, payments; collecting public data is fine), security, customer data, or messages in the user's name. It works in a thread of its own and messages this one only when needed. Leave it out only when a run needs what this thread knows, or when the script already wakes you only for real news. Agent DeepSeek requests use `opencode-go/deepseek-v4.1-flash-fast`. Ids: `orchestrator_capabilities`.",
+    }),
+  ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
 });
 export type OrchestratorMcpScheduleTaskInput = typeof OrchestratorMcpScheduleTaskInput.Type;
@@ -1157,12 +1206,27 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   enabled: Schema.Boolean,
   projectId: ProjectId,
   boundThreadId: Schema.NullOr(ThreadId),
+  modelAdjustment: Schema.optional(Schema.String),
+  runModel: Schema.optional(TrimmedNonEmptyString).annotate({
+    description: "The model runs use. Absent: that of the thread they go to.",
+  }),
   freshSession: Schema.Boolean,
   sendMode: ScheduledTask.fields.sendMode,
   schedule: ScheduledTaskSchedule,
   nextRunAt: Schema.NullOr(IsoDateTime),
   lastRunStatus: ScheduledTaskRunStatus,
   lastRunQueued: ScheduledTask.fields.lastRunQueued,
+  lastRunAt: Schema.optional(IsoDateTime),
+  lastRunError: Schema.optional(Schema.String),
+  lastCheckAt: Schema.optional(IsoDateTime).annotate({
+    description: "When the gate script last ran. Its result can be newer than the last run.",
+  }),
+  lastCheckResult: ScheduledTaskScriptUse.fields.lastCheckResult,
+  lastCheckError: ScheduledTaskScriptUse.fields.lastCheckError,
+  retryAt: Schema.optional(IsoDateTime).annotate({
+    description:
+      "The last run failed before an agent read what the script found. It starts again by itself then, with the same output.",
+  }),
   webhookUrl: Schema.optional(Schema.String).annotate({
     description:
       "Webhook bearer URL, returned only on task creation to callers allowed to run it. Lists and updates omit it; the user can copy it from Settings. Creation may omit it without T3 Connect remote access or run permission.",
@@ -1205,6 +1269,8 @@ export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
   bindToCurrentThread: Schema.optional(Schema.Boolean),
   freshSession: Schema.optional(Schema.Boolean),
   sendMode: OrchestratorMcpScheduleTaskInput.fields.sendMode,
+  gateScript: OrchestratorMcpScheduleTaskInput.fields.gateScript,
+  runModel: OrchestratorMcpScheduleTaskInput.fields.runModel,
 });
 export type OrchestratorMcpUpdateScheduledTaskInput =
   typeof OrchestratorMcpUpdateScheduledTaskInput.Type;
@@ -1384,6 +1450,10 @@ export type OrchestratorMcpDeleteScheduledTaskInput =
 export const OrchestratorMcpDeleteScheduledTaskResult = Schema.Struct({
   scheduledTaskId: ScheduledTaskId,
   deleted: Schema.Boolean,
+  unreadNews: Schema.optional(Schema.String).annotate({
+    description:
+      "What its script found and no agent has read yet. Nothing else brings it now, so deal with it or pass it on.",
+  }),
 });
 export type OrchestratorMcpDeleteScheduledTaskResult =
   typeof OrchestratorMcpDeleteScheduledTaskResult.Type;
@@ -1410,5 +1480,7 @@ export class OrchestratorMcpFailure extends Schema.TaggedError<OrchestratorMcpFa
       "target_required",
     ]),
     message: Schema.String,
+    /** A send whose message got there under this key before the thread was archived or deleted. */
+    alreadyArrived: Schema.optional(Schema.Literal(true)),
   },
 ) {}

@@ -1,3 +1,10 @@
+/**
+ * Anthropic rejects an image over 2000px on a side once a request holds more than 20 images, and
+ * Claude Code forwards images sent into a running turn unchanged, so one large paste breaks
+ * every later request in that thread.
+ */
+export const IMAGE_ATTACHMENT_MAX_EDGE = 2000;
+
 // Match PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES so unsupported images remain sendable as files.
 const IMAGE_MIME_TYPE_BY_EXTENSION = new Map([
   ["gif", "image/gif"],

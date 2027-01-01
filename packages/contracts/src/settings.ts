@@ -45,6 +45,7 @@ import {
   ProviderOptionSelections,
 } from "./model.ts";
 import { ModelSelection } from "./modelSelection.ts";
+import { DEFAULT_QUIET_HOURS, QuietHours } from "./quietHours.ts";
 import { ProjectScript, type ProjectMutation } from "./project.ts";
 import { DEFAULT_RUNTIME_MODE, RuntimeMode } from "./providerPolicy.ts";
 import { BrowserProfile, BrowserProfileId, DEFAULT_BROWSER_PROFILE_ID } from "./browserProfile.ts";
@@ -93,7 +94,7 @@ const DEFAULT_DIFF_LAYOUT: DiffLayout = "stacked";
 
 export const SidebarProjectSortOrder = Schema.Literals(["updated_at", "created_at", "manual"]);
 export type SidebarProjectSortOrder = typeof SidebarProjectSortOrder.Type;
-export const DEFAULT_SIDEBAR_PROJECT_SORT_ORDER: SidebarProjectSortOrder = "updated_at";
+const DEFAULT_SIDEBAR_PROJECT_SORT_ORDER: SidebarProjectSortOrder = "updated_at";
 
 export const SidebarThreadSortOrder = Schema.Literals(["updated_at", "created_at"]);
 export type SidebarThreadSortOrder = typeof SidebarThreadSortOrder.Type;
@@ -363,6 +364,15 @@ export const BrowserCustomSearchUrl = Schema.String.check(
 export const LoadBalancingWeights = Schema.Record(
   TrimmedNonEmptyString,
   Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
+);
+
+/** As `workerEnvironmentId`: whichever cleared machine has the most room when a task starts. */
+export const BEST_WORKER_ENVIRONMENT_ID = EnvironmentId.make("best");
+
+export const WORKER_ENVIRONMENT_NOTE_MAX_CHARS = 4_000;
+const WorkerEnvironmentPause = TrimmedNonEmptyString.check(Schema.isMaxLength(200));
+const WorkerEnvironmentNote = Schema.String.check(
+  Schema.isMaxLength(WORKER_ENVIRONMENT_NOTE_MAX_CHARS),
 );
 
 export const DiffColorScheme = Schema.Literals(["red-green", "blue-orange"]);
@@ -1307,6 +1317,15 @@ export const WorktreeCleanupRules = Schema.Struct({
   worktreeOnMerge: Schema.Boolean,
   worktreeOnDelete: Schema.Boolean,
   worktreeUnchanged: Schema.Boolean,
+  /**
+   * Removes a worktree folder whole or not at all: every checkout in it clean, its commits pushed
+   * or merged, and no process working in it.
+   */
+  worktreeCautious: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Worktrees made before this moment (ISO date) stay, whatever the rules say. */
+  worktreeCreatedAfter: Schema.NullOr(IsoDateTime).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
 });
 export type WorktreeCleanupRules = typeof WorktreeCleanupRules.Type;
 
@@ -1323,6 +1342,7 @@ export const PROJECT_SCOPED_SERVER_SETTING_KEYS = [
   "defaultModelSelection",
   "defaultRuntimeMode",
   "defaultThreadEnvMode",
+  "workerEnvironmentId",
   "newWorktreesStartFromOrigin",
   "worktreeSubmodules",
   "defaultAutoPull",
@@ -1363,6 +1383,7 @@ export const ProjectSettingsOverrides = Schema.Struct({
   defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
   defaultThreadEnvMode: Schema.optionalKey(ThreadEnvMode),
+  workerEnvironmentId: Schema.optionalKey(Schema.NullOr(EnvironmentId)),
   newWorktreesStartFromOrigin: Schema.optionalKey(Schema.Boolean),
   worktreeSubmodules: ForwardCompatibleOptional(WorktreeSubmodules),
   defaultAutoPull: Schema.optionalKey(Schema.Boolean),
@@ -1415,6 +1436,7 @@ const NULLABLE_PROJECT_SETTINGS_OVERRIDES: ReadonlySet<ProjectScopedServerSettin
   }[ProjectScopedServerSettingKey]
 >([
   "defaultModelSelection",
+  "workerEnvironmentId",
   "sourceControlWriterModelSelection",
   "reviewGuideModelSelection",
   "pullRequestMergeMethod",
@@ -1575,6 +1597,10 @@ export const ServerSettings = Schema.Struct({
   telemetryTier: SavedTelemetryTier,
   telemetryTierUpdatedAt: Schema.optionalKey(IsoDateTime),
   enableProviderUpdateChecks: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /** When this machine's phone alerts wait for the morning, in the time of the phone. Null for never. */
+  phoneQuietHours: Schema.NullOr(QuietHours).pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_QUIET_HOURS)),
+  ),
   autoUpdateProviders: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   continueThreadsAfterServerUpdate: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(true)),
@@ -1685,6 +1711,16 @@ export const ServerSettings = Schema.Struct({
    * groups and refuses agent edits; threads keep their group.
    */
   threadGroupsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /**
+   * Beta: group chats agents make for each other. Off takes the tools from agents and wakes nobody;
+   * the chats stay as they are.
+   */
+  agentGroupsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /**
+   * Beta: captains, threads that delegate their work and message the user on purpose. Off stops new
+   * promotions; a thread that is already a captain stays one.
+   */
+  captainsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Beta: durable workflows from the workflows folder of the T3 home. Off runs none of them. */
   workflowsEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Skipped top-level runs kept per workflow; older ones are deleted. */
@@ -1751,6 +1787,45 @@ export const ServerSettings = Schema.Struct({
   environmentName: EnvironmentName.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   /** Null inherits t3.json, then local; omit it on the wire for older clients requiring a literal. */
   defaultThreadEnvMode: OmittedWhenNull(ThreadEnvMode),
+  /**
+   * Connected apps start a new thread on this machine when the user named its project but no
+   * machine, and this one has the project. Off: each app prefers the machine it runs on.
+   */
+  newThreadsStartHere: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /**
+   * The linked machine that tasks delegated here start on when the agent names none. Null: this one.
+   * Off by default, because a new machine first has to have the projects' repositories and pass its
+   * own checks.
+   */
+  workerEnvironmentId: Schema.NullOr(EnvironmentId).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
+  /**
+   * The linked machines `BEST_WORKER_ENVIRONMENT_ID` may pick, each with its preference as Auto
+   * balance weighs it. A machine not listed is never picked, so a new link takes no work by itself.
+   * This one always may, at 50 unless listed.
+   */
+  workerEnvironmentWeights: LoadBalancingWeights.pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /**
+   * What each linked machine has and lacks, for a small model that decides whether a task no agent
+   * sent there can be done there. Without a text only the repositories and paths a task names count.
+   */
+  workerEnvironmentNotes: Schema.Record(TrimmedNonEmptyString, WorkerEnvironmentNote).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /** What a worker on each linked machine is told with a task that no agent sent there by name. */
+  workerEnvironmentTaskNotes: Schema.Record(TrimmedNonEmptyString, WorkerEnvironmentNote).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+  /**
+   * Linked machines that take no new tasks for a while, each with the reason a caller reads. Also a
+   * task that names the machine then starts here. Tasks already there go on.
+   */
+  workerEnvironmentPaused: Schema.Record(TrimmedNonEmptyString, WorkerEnvironmentPause).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
   newWorktreesStartFromOrigin: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(true)),
   ),
@@ -2375,6 +2450,8 @@ export const ServerSettingsPatch = Schema.Struct({
             worktreeOnMerge: Schema.optionalKey(Schema.Boolean),
             worktreeOnDelete: Schema.optionalKey(Schema.Boolean),
             worktreeUnchanged: Schema.optionalKey(Schema.Boolean),
+            worktreeCautious: Schema.optionalKey(Schema.Boolean),
+            worktreeCreatedAfter: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
           }),
         }),
       ]),
@@ -2400,6 +2477,7 @@ export const ServerSettingsPatch = Schema.Struct({
   telemetryTier: Schema.optionalKey(TelemetryTier),
   telemetryTierUpdatedAt: Schema.optionalKey(IsoDateTime),
   enableProviderUpdateChecks: Schema.optionalKey(Schema.Boolean),
+  phoneQuietHours: Schema.optionalKey(Schema.NullOr(QuietHours)),
   autoUpdateProviders: Schema.optionalKey(Schema.Boolean),
   continueThreadsAfterServerUpdate: Schema.optionalKey(Schema.Boolean),
   keepAwakeWhileAgentsWork: Schema.optionalKey(Schema.Boolean),
@@ -2467,6 +2545,8 @@ export const ServerSettingsPatch = Schema.Struct({
   hideTaggedThreads: Schema.optionalKey(Schema.Boolean),
   guestSharingEnabled: Schema.optionalKey(Schema.Boolean),
   threadGroupsEnabled: Schema.optionalKey(Schema.Boolean),
+  agentGroupsEnabled: Schema.optionalKey(Schema.Boolean),
+  captainsEnabled: Schema.optionalKey(Schema.Boolean),
   workflowsEnabled: Schema.optionalKey(Schema.Boolean),
   workflowSkippedRunsKept: Schema.optionalKey(WorkflowSkippedRunsKept),
   promptSuggestionsEnabled: Schema.optionalKey(Schema.Boolean),
@@ -2502,6 +2582,18 @@ export const ServerSettingsPatch = Schema.Struct({
   environmentIcon: Schema.optionalKey(Schema.NullOr(EnvironmentMachineKind)),
   environmentName: Schema.optionalKey(EnvironmentName),
   defaultThreadEnvMode: Schema.optionalKey(Schema.NullOr(ThreadEnvMode)),
+  newThreadsStartHere: Schema.optionalKey(Schema.Boolean),
+  workerEnvironmentId: Schema.optionalKey(Schema.NullOr(EnvironmentId)),
+  workerEnvironmentWeights: Schema.optionalKey(LoadBalancingWeights),
+  workerEnvironmentNotes: Schema.optionalKey(
+    Schema.Record(TrimmedNonEmptyString, WorkerEnvironmentNote),
+  ),
+  workerEnvironmentTaskNotes: Schema.optionalKey(
+    Schema.Record(TrimmedNonEmptyString, WorkerEnvironmentNote),
+  ),
+  workerEnvironmentPaused: Schema.optionalKey(
+    Schema.Record(TrimmedNonEmptyString, WorkerEnvironmentPause),
+  ),
   newWorktreesStartFromOrigin: Schema.optionalKey(Schema.Boolean),
   worktreeSubmodules: Schema.optionalKey(Schema.NullOr(WorktreeSubmodules)),
   addProjectBaseDirectory: Schema.optionalKey(TrimmedString),

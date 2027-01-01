@@ -110,9 +110,71 @@ export const HttpQuotaResponse = Schema.Struct({
   accounts: Schema.Array(HttpQuotaAccount),
 });
 
+// The local monitor can report plan facts, never credentials, login names or provider errors.
+const percent = ServerProviderUsageWindow.fields.usedPercent;
+const hourly = Schema.Number.check(Schema.isGreaterThanOrEqualTo(0));
+const planTime = Schema.String.check(
+  Schema.isPattern(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+  Schema.makeFilter((value) => Number.isFinite(Date.parse(value))),
+);
+export const UsagePlanReport = Schema.Struct({
+  generatedAt: planTime,
+  summaries: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        provider: Schema.Literals(["claude", "codex"]),
+        used: percent,
+        gapAt: Schema.NullOr(planTime),
+      }),
+    ),
+  ),
+  accounts: Schema.Array(
+    Schema.Struct({
+      provider: Schema.Literals(["claude", "codex"]),
+      number: Schema.optional(NonNegativeInt),
+      tier: Schema.optional(
+        Schema.Literals(["Ultra", "Pro Max", "Pro", "Team", "Pro Lite", "Free"]),
+      ),
+      status: Schema.Literals(["ready", "partial", "paused", "empty", "signedOut", "unknown"]),
+      readAt: Schema.optional(planTime),
+      retryAt: Schema.optional(planTime),
+      endsAt: Schema.optional(planTime),
+      resetAt: Schema.optional(planTime),
+      used: Schema.optional(percent),
+      shortUsed: Schema.optional(percent),
+      shortResetAt: Schema.optional(planTime),
+      fableUsed: Schema.optional(percent),
+      fableResetAt: Schema.optional(planTime),
+      hourly: Schema.optional(hourly),
+      credits: Schema.optional(Schema.Number),
+      creditsAt: Schema.optional(planTime),
+    }),
+  ),
+  pace: Schema.Array(
+    Schema.Struct({
+      window: Schema.Literals(["gemini-weekly", "go_weekly", "go_monthly"]),
+      readAt: planTime,
+      resetAt: Schema.NullOr(planTime),
+      hourly,
+    }),
+  ),
+  prepaid: Schema.optional(
+    Schema.Struct({
+      readAt: planTime,
+      since: planTime,
+      left: Schema.Number,
+      spent: Schema.Number,
+      hourly,
+      active: Schema.Boolean,
+    }),
+  ),
+});
+export type UsagePlanReport = typeof UsagePlanReport.Type;
+
 export const UsageLimitSourceSnapshot = Schema.Struct({
   id: UsageLimitSourceId,
-  kind: Schema.Literals(["cliproxy", "http"]),
+  kind: Schema.Literals(["cliproxy", "http", "plans"]),
+  report: Schema.optional(UsagePlanReport),
   label: TrimmedNonEmptyString,
   /** Origin of the hub, which also serves the agents sent through it. */
   origin: Schema.optional(TrimmedNonEmptyString),

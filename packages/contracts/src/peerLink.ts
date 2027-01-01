@@ -34,11 +34,14 @@ export type PeerLinkSummary = typeof PeerLinkSummary.Type;
 
 /**
  * A link's name only, for a client that may read threads here but not manage access: enough to
- * name and open a linked environment's threads, without its addresses, access or health.
+ * name and open a linked environment's threads, and to offer it to captains, without its addresses
+ * or health.
  */
 export const PeerLinkName = Schema.Struct({
   environmentId: EnvironmentId,
   label: Schema.String,
+  /** Whether captains here can take over threads there. Absent from older servers. */
+  takesOverThreads: Schema.optionalKey(Schema.Boolean),
 });
 export type PeerLinkName = typeof PeerLinkName.Type;
 
@@ -112,6 +115,8 @@ const PEER_LINK_THREAD_ROUTE_PREFIX = "/api/links/thread";
 export const PEER_LINK_THREAD_STREAM_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/stream`;
 export const PEER_LINK_THREAD_HISTORY_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/history`;
 export const PEER_LINK_THREAD_ITEM_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/item`;
+/** One file that the thread named, by the path it has there. */
+export const PEER_LINK_THREAD_FILE_ROUTE = `${PEER_LINK_THREAD_ROUTE_PREFIX}/file`;
 
 /** A thread on a linked environment, as a client of this environment names it. */
 export const PeerLinkThreadInput = Schema.Struct({
@@ -172,6 +177,8 @@ export class PeerLinkThreadReadError extends Schema.TaggedError<PeerLinkThreadRe
     /** What this environment calls the linked one, when it still has the link. */
     label: Schema.NullOr(Schema.String),
     message: Schema.String,
+    /** What the thread last reported, when this environment sent the task it ran and kept that. */
+    report: Schema.optionalKey(Schema.String),
     /** The failure underneath, when the read got as far as the link or the linked environment. */
     cause: Schema.optionalKey(Schema.Defect()),
   },

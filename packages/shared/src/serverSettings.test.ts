@@ -60,6 +60,15 @@ describe("fallbackTextGenerationModelSelection", () => {
       ),
     ).toEqual({ instanceId: "opencode", model: "opencode/big-pickle" });
   });
+  it("replaces the paused machines whole, so an empty record ends every pause", () => {
+    const paused = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
+      workerEnvironmentPaused: { box: "Full." },
+    });
+    expect(paused.workerEnvironmentPaused).toEqual({ box: "Full." });
+    expect(
+      applyServerSettingsPatch(paused, { workerEnvironmentPaused: {} }).workerEnvironmentPaused,
+    ).toEqual({});
+  });
   it("replaces the sidebar row layout whole, so an empty one restores the stock layout", () => {
     const custom = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
       defaultSidebarRowLayout: { top: ["title"], keep: ["middle"] },

@@ -395,3 +395,15 @@ describe("mergeUsage", () => {
     });
   });
 });
+
+it("distinguishes a quiet period from a failed or missing read", () => {
+  const quiet = summary([], [{ provider: "claude", hostId: "one", homePath: "/a" }]);
+  const merged = (s: UsageSummary) => mergeUsage([environment("one", s)], USAGE_CONTRACT_VERSION);
+  expect(merged(quiet).unavailable).toBeFalsy();
+  expect(merged(quiet).costUsd).toBe(0);
+  expect(
+    merged({ ...quiet, sources: quiet.sources.map((s) => ({ ...s, status: "failed" })) })
+      .unavailable,
+  ).toBe(true);
+  expect(mergeUsage([], USAGE_CONTRACT_VERSION).unavailable).toBe(true);
+});

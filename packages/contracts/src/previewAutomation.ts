@@ -595,6 +595,8 @@ export const PreviewAutomationRecordingStatus = Schema.Struct({
 export type PreviewAutomationRecordingStatus = typeof PreviewAutomationRecordingStatus.Type;
 
 export const PREVIEW_RECORDING_STOP_TIMEOUT_MS = 120_000;
+/** The recording page holds the video in memory until it stops. */
+export const PREVIEW_RECORDING_MAX_BYTES = 1024 * 1024 * 1024;
 
 export const PreviewAutomationRecordingArtifact = Schema.Struct({
   id: Schema.String,
@@ -1006,7 +1008,7 @@ export class PreviewAutomationRecordingTooLargeError extends Schema.TaggedError<
   { threadId: ThreadId, cause: Schema.optional(Schema.Defect()) },
 ) {
   override get message(): string {
-    return "The recording exceeds 50 MiB. Make a shorter recording.";
+    return "The recording exceeds 1 GiB. Make a shorter recording.";
   }
 }
 

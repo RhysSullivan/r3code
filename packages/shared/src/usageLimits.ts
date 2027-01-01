@@ -918,8 +918,8 @@ function poolWindows(accounts: readonly LimitAccount[], now: number): readonly L
       columns: accounts.map(
         (account) => memberByAccount.get(account.key) ?? { account, window: null },
       ),
-      usedPercent: Math.round(clampedUsed),
-      remainingPercent: Math.round(100 - clampedUsed),
+      usedPercent: displayPercent(clampedUsed),
+      remainingPercent: displayPercent(100 - clampedUsed),
       pace: meanElapsed === null ? null : paceOfShares(timedUsed, meanElapsed),
       paceRemainingPercent: meanElapsed === null ? null : Math.round((1 - meanElapsed) * 100),
       resets,
@@ -986,6 +986,8 @@ export function collectLimitNotices(
     for (const source of presentation.serverConfig?.usageLimitSources ?? []) {
       if (source.error) {
         notices.add(`${label(environmentLabel, source.label)}: ${source.error}`);
+      } else if (source.kind === "plans") {
+        continue;
       } else if (source.accounts.length === 0 && source.unreadProviders?.length) {
         notices.add(
           copy.unreadProviders(
@@ -1010,12 +1012,19 @@ export function collectLimitNotices(
   return [...notices];
 }
 
+// Small real charges and nearly exhausted plans must stay distinguishable from 0 and 100.
+function displayPercent(value: number) {
+  if ((value > 0 && value < 0.5) || (value > 99.5 && value < 100))
+    return Math.max(0.01, Math.min(99.99, Math.round(value * 100) / 100));
+  return Math.round(value);
+}
+
 export function remainingPercent(window: ServerProviderUsageWindow): number {
-  return Math.round(100 - Math.max(0, Math.min(100, window.usedPercent)));
+  return displayPercent(100 - Math.max(0, Math.min(100, window.usedPercent)));
 }
 
 export function usageLimitDisplayPercent(remaining: number, showUsed: boolean): number {
-  return showUsed ? 100 - remaining : remaining;
+  return showUsed ? Math.round((100 - remaining) * 100) / 100 : remaining;
 }
 
 function resetMillis(window: ServerProviderUsageWindow): number | null {

@@ -9,3 +9,14 @@ export function scriptNumber(tagName: string, text: string): string | null {
   const glyphs = tag === "sup" ? "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻" : "₀₁₂₃₄₅₆₇₈₉₊₋";
   return text.replace(/\S/gu, (char) => glyphs[/\d/u.test(char) ? +char : char === "+" ? 10 : 11]!);
 }
+
+const SCRIPT_TAG = /^<(\/?)(sup|sub)[\s/>]/i;
+
+/** The script digits of a `<sup>` or `<sub>` pair around `text`, or null for anything else. */
+export function scriptPair(openTag: string, closeTag: string, text: string): string | null {
+  const open = SCRIPT_TAG.exec(openTag);
+  const close = SCRIPT_TAG.exec(closeTag);
+  if (!open || open[1] || /\/\s*>$/.test(openTag) || !close || !close[1]) return null;
+  const name = open[2]!.toLowerCase();
+  return close[2]!.toLowerCase() === name ? scriptNumber(name, text) : null;
+}

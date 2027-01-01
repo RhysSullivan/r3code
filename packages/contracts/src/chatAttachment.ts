@@ -14,10 +14,11 @@ import {
 export const PROVIDER_SEND_TURN_MAX_INPUT_CHARS = 120_000;
 export const PROVIDER_SEND_TURN_MAX_ATTACHMENTS = 100;
 export const PROVIDER_SEND_TURN_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-const PROVIDER_SEND_TURN_MAX_TOTAL_IMAGE_BYTES = 80 * 1024 * 1024;
 export const PROVIDER_SEND_TURN_MAX_FILE_BYTES = 50 * 1024 * 1024;
-/** Direct uploads on this machine, the LAN or Tailscale may exceed the usual cap. */
+/** What one unbroken request may carry on this machine, the LAN or Tailscale. Uploads in pieces have no cap. */
 export const PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES = 2 * 1024 * 1024 * 1024;
+/** What a server advertises that takes files in pieces: only its drive limits their size. */
+export const UNLIMITED_FILE_BYTES = Number.MAX_SAFE_INTEGER;
 export const PROVIDER_SEND_TURN_SUPPORTED_IMAGE_MIME_TYPES = [
   "image/gif",
   "image/jpeg",
@@ -161,46 +162,42 @@ export type ChatImageAttachment = typeof ChatImageAttachment.Type;
 export const PastedTextAttachmentSource = Schema.TaggedStruct("pasted-text", {});
 export type PastedTextAttachmentSource = typeof PastedTextAttachmentSource.Type;
 
-const chatFileAttachmentFields = (maxBytes: number) => ({
+const chatFileAttachmentFields = {
   type: Schema.Literal("file"),
   id: ChatAttachmentId,
   name: TrimmedNonEmptyString.check(Schema.isMaxLength(255)),
   mimeType: TrimmedNonEmptyString.check(Schema.isMaxLength(100)),
-  sizeBytes: NonNegativeInt.check(
-    Schema.isGreaterThanOrEqualTo(1),
-    Schema.isLessThanOrEqualTo(maxBytes),
-  ),
+  sizeBytes: NonNegativeInt.check(Schema.isGreaterThanOrEqualTo(1)),
   /** Keep path-only so agents inspect selectively without consuming the context folding preserves. */
   source: Schema.optional(PastedTextAttachmentSource),
-});
+};
 
-/** Files an agent tool may name stay within the usual cap. */
-export const AgentChatFileAttachment = Schema.Struct(
-  chatFileAttachmentFields(PROVIDER_SEND_TURN_MAX_FILE_BYTES),
-);
+/** A file as an agent tool names it. */
+export const AgentChatFileAttachment = Schema.Struct(chatFileAttachmentFields);
 
-const directFileAttachmentFields = chatFileAttachmentFields(
-  PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
-);
-// Older clients and servers refuse a `sizeBytes` past the usual cap and fail the whole thread, so
-// a larger file is written with `sizeBytes` held at that cap and its real size in `fullSizeBytes`.
+// Older clients and servers refuse a `sizeBytes` past 50 MB, and later ones a `fullSizeBytes` past
+// 2 GB, and fail the whole thread. So each is held at its cap, and `exactSizeBytes` has no cap.
 export const ChatFileAttachment = Schema.Struct({
-  ...directFileAttachmentFields,
-  fullSizeBytes: Schema.optionalKey(directFileAttachmentFields.sizeBytes),
+  ...chatFileAttachmentFields,
+  fullSizeBytes: Schema.optionalKey(chatFileAttachmentFields.sizeBytes),
+  exactSizeBytes: Schema.optionalKey(chatFileAttachmentFields.sizeBytes),
 }).pipe(
   Schema.decodeTo(
-    Schema.Struct(directFileAttachmentFields),
+    Schema.Struct(chatFileAttachmentFields),
     SchemaTransformation.transform({
-      decode: ({ fullSizeBytes, ...file }) => ({
+      decode: ({ fullSizeBytes, exactSizeBytes, ...file }) => ({
         ...file,
-        sizeBytes: fullSizeBytes ?? file.sizeBytes,
+        sizeBytes: exactSizeBytes ?? fullSizeBytes ?? file.sizeBytes,
       }),
       encode: (file) =>
         file.sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES
           ? {
               ...file,
               sizeBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES,
-              fullSizeBytes: file.sizeBytes,
+              fullSizeBytes: Math.min(file.sizeBytes, PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES),
+              ...(file.sizeBytes > PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES
+                ? { exactSizeBytes: file.sizeBytes }
+                : {}),
             }
           : file,
     }),
@@ -242,17 +239,10 @@ export const ChatAttachment = Schema.Union([
 export type ChatAttachment = typeof ChatAttachment.Type;
 
 export function getProviderAttachmentLimitError(
-  attachments: ReadonlyArray<Pick<ChatAttachment, "type" | "sizeBytes">>,
+  attachments: ReadonlyArray<unknown>,
 ): string | undefined {
   if (attachments.length > PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
     return `You can attach up to ${PROVIDER_SEND_TURN_MAX_ATTACHMENTS} files per message or question response.`;
-  }
-  const imageBytes = attachments.reduce(
-    (total, attachment) => total + (attachment.type === "image" ? attachment.sizeBytes : 0),
-    0,
-  );
-  if (imageBytes > PROVIDER_SEND_TURN_MAX_TOTAL_IMAGE_BYTES) {
-    return "Images can total up to 80 MiB per message or question response. Use smaller images or send fewer at once.";
   }
 }
 
