@@ -17,6 +17,8 @@ export interface NavigationFilter {
   readonly disabled?: boolean;
   /** Toggles in place and leaves the menu open, so several choices can be made at once. */
   readonly keepsMenuOpen?: boolean;
+  /** The id of the row whose submenu this one is in. Only `MenuButton` draws submenus. */
+  readonly parent?: string;
 }
 
 /** A header button with an SF Symbol, reported by id. */

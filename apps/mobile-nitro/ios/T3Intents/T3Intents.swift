@@ -120,7 +120,7 @@ struct CheckAgentsIntent: AppIntent {
   static func summary(_ agents: T3IntentCatalog.Agents, updatedAt: String?) -> String {
     var parts: [String] = []
     if !agents.needYou.isEmpty {
-      parts.append("\(agents.needYou.count) need you: \(agents.needYou.joined(separator: ", "))")
+      parts.append("\(agents.needYou.count) waiting: \(agents.needYou.joined(separator: ", "))")
     }
     if agents.running > 0 { parts.append("\(agents.running) running") }
     if agents.failed > 0 { parts.append("\(agents.failed) failed") }

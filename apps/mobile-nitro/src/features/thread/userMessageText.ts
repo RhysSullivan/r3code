@@ -1,9 +1,13 @@
-import { pastedSecretReferenceFiles } from "@t3tools/client-runtime/secret-request";
+import {
+  linkPastedSecretReferences,
+  pastedSecretReferenceFiles,
+} from "@t3tools/client-runtime/secret-request";
 import { withLiteralBareMarkers } from "@t3tools/client-runtime/user-message";
 import type { OrchestrationMessageContext } from "@t3tools/contracts/composerContext";
 import { collectAssistantCitations } from "@t3tools/shared/assistantCitations";
 import {
   collectComposerContextReferences,
+  formatComposerContextHref,
   replaceComposerContextReferences,
 } from "@t3tools/shared/composerContextReferences";
 
@@ -12,9 +16,6 @@ import {
 const MARKDOWN_HINT =
   /[`*_~[\]<>#|\\$&@]|:\/\/|www\.|model:|^[ \t]*(?:[-+]|\d+[.)])[ \t]|^[ \t]*[-=]+[ \t]*$|^(?: {4}|\t)/im;
 const MARKDOWN_SYNTAX = /[\\`*_~[\]<>#|&$]/g;
-// A label is literal text, so one that opens like a list item (`1. `, `- `), or is all a rule
-// (`---`) or a setext underline (`===`), has that marker escaped. `-config.ts` is left alone.
-const LIST_MARKER = /^(\s*)(?:(\d+)([.)])(?=\s|$)|([-+](?=\s|$)|[-=](?=[-=\s]*$)))/;
 // A `$skill` mention under any currency sign, as apps/mobile recognises them.
 const SKILL_MENTION = /\p{Sc}[A-Za-z0-9]/u;
 const MAX_CACHED = 256;
@@ -73,24 +74,24 @@ export function withoutAssistantCitations(text: string): string {
 const cache = new Map<string, string>();
 
 /**
- * A user message as the markdown its bubble renders, or null when plain text draws the same and
- * the bubble keeps its cheaper text node. `source` is the message's text and `shown` what the
- * bubble shows as plain text; context references read as their labels in both. The typed line
- * breaks stay as written: the bubble's view keeps them (`preserveSoftBreaks`).
+ * A user message as the markdown its bubble renders, or null when plain text (`shown`) draws the
+ * same and is cheaper. Context references and saved keys stay links for `contextChips` to draw,
+ * and typed line breaks stay as written: the bubble's view keeps them (`preserveSoftBreaks`).
  */
 export function userMessageMarkdown(source: string, shown: string): string | null {
-  if (!MARKDOWN_HINT.test(shown) && !SKILL_MENTION.test(shown)) return null;
+  if (!MARKDOWN_HINT.test(shown) && !SKILL_MENTION.test(shown) && !hasContextChips(source)) {
+    return null;
+  }
   let markdown = cache.get(source);
   if (markdown === undefined) {
     if (cache.size >= MAX_CACHED) cache.delete(cache.keys().next().value!);
     markdown = withoutAssistantCitations(
-      replaceComposerContextReferences(source, (reference) =>
-        (reference.label || reference.kind)
-          .replace(MARKDOWN_SYNTAX, "\\$&")
-          .replace(LIST_MARKER, (_, space: string, digits = "", dot = "", bullet = "") =>
-            bullet === "" ? `${space}${digits}\\${dot}` : `${space}\\${bullet}`,
-          ),
-      ),
+      linkPastedSecretReferences(
+        replaceComposerContextReferences(source, (reference) => {
+          const label = (reference.label || reference.kind).replace(MARKDOWN_SYNTAX, "\\$&");
+          return `[${label}](${formatComposerContextHref(reference.kind, reference.contextId)})`;
+        }),
+      ).text,
     )
       // Leading blank lines go, but not the indent that makes a first line code.
       .replace(/^(?:[ \t]*\n)+/, "")
@@ -99,4 +100,12 @@ export function userMessageMarkdown(source: string, shown: string): string | nul
     cache.set(source, markdown);
   }
   return markdown;
+}
+
+/** Whether a message names context it carries, or a key saved out of chat. */
+export function hasContextChips(source: string): boolean {
+  return (
+    collectComposerContextReferences(source).length > 0 ||
+    pastedSecretReferenceFiles(source).length > 0
+  );
 }

@@ -19,7 +19,11 @@ import { fileBasename } from "@t3tools/shared/path";
 
 import type { ImageGalleryItem } from "../files/FilePreviews.tsx";
 import { forgeMediaSource } from "../forge/forgeMediaSource.ts";
-import type { MarkdownImage } from "../markdown/markdownDocument.ts";
+import {
+  extractInlineMarkdownImageUrls,
+  type MarkdownImage,
+  markdownParts,
+} from "../markdown/markdownDocument.ts";
 import type { MessageAudioSource } from "./MessageAudio.tsx";
 
 const DIRECT_SVG_DATA_URL = /^data:image\/svg\+xml\b/i;
@@ -220,12 +224,28 @@ export interface MessageImageGallery {
   readonly indexByUrl: ReadonlyMap<string, number>;
 }
 
-/** Collects all viewable images in a message so tapping any opens the swipeable preview gallery. */
+/** The pictures a message's text names, also inside lists, quotes and tables. */
+export function messageTextImages(text: string): ReadonlyArray<MarkdownImage> {
+  if (!/!\[|<img\b/i.test(text)) return [];
+  return markdownParts(text).flatMap((part) =>
+    part.kind === "image"
+      ? [part.image]
+      : part.kind === "markdown"
+        ? extractInlineMarkdownImageUrls(part.text).map((url) => ({ url, alt: "" }))
+        : [],
+  );
+}
+
+/**
+ * Collects all viewable images in a message so tapping any opens the swipeable preview gallery.
+ * Its `attached` pictures come first, as they stand above the text.
+ */
 export function buildMessageImageGallery(
   images: ReadonlyArray<MarkdownImage>,
   context: MessageImageContext,
+  attached: ReadonlyArray<ImageGalleryItem> = [],
 ): MessageImageGallery {
-  const items: ImageGalleryItem[] = [];
+  const items: ImageGalleryItem[] = [...attached];
   const indexByUrl = new Map<string, number>();
 
   for (const image of images) {

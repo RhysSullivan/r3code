@@ -9,6 +9,7 @@ import {
   useNavigation,
 } from "nitro-ui-navigation";
 
+import { CLOUD_ENABLED } from "../../cloud/config.ts";
 import { useMessages } from "../../i18n/messages.ts";
 import { PresentedGroup } from "../../navigation/createSheetStackNavigator.tsx";
 import { activeNavigationRouteAtom } from "../../navigation/rootNavigation.ts";
@@ -17,6 +18,7 @@ import { cloudAccountAtom, cloudAccountLoadedAtom } from "../../state/cloud.ts";
 import { environmentCatalog } from "../../state/environmentCatalog.ts";
 import { AddEnvironmentScreen } from "../settings/AddEnvironmentScreen.tsx";
 import { accountSheetOpenAtom, openAccount } from "../settings/T3ConnectProfilePage.tsx";
+import { FirstPairing } from "./FirstPairing.tsx";
 import { WelcomeScreen } from "./WelcomeScreen.tsx";
 
 type WelcomeRoutes = { Welcome: undefined; AddEnvironment: SettingsRoutes["AddEnvironment"] };
@@ -45,7 +47,10 @@ function Welcome() {
   );
 }
 
-export function WelcomeCoordinator() {
+/** What the first start without a machine shows: a sign-in, or without T3 Connect our own machines. */
+export const WelcomeCoordinator = CLOUD_ENABLED ? CloudWelcome : FirstPairing;
+
+function CloudWelcome() {
   const m = useMessages();
   const decision = useAtomValue(welcomeDecisionAtom);
   const [visible, setVisible] = useState<boolean>();

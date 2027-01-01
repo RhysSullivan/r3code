@@ -209,11 +209,13 @@ export function ThreadWorkflowGroup(props: {
   );
 }
 
-function WorkflowMemberRow(props: {
+export function WorkflowMemberRow(props: {
   readonly environmentId: EnvironmentId;
   readonly member: RuntimeSubagent;
   readonly provider: SubagentProvider;
   readonly stem: TreeRowProps["stem"];
+  /** `onOpen` also finds a thread this app has not listed. */
+  readonly opensUnlisted?: boolean;
   readonly onOpen: (threadId: ThreadId, title: string) => void;
 }) {
   const { member } = props;
@@ -294,7 +296,7 @@ function WorkflowMemberRow(props: {
         ) : null
       }
       onPress={
-        threadId !== null && shell !== null
+        threadId !== null && (shell !== null || props.opensUnlisted === true)
           ? () => props.onOpen(threadId, presentation.title)
           : undefined
       }

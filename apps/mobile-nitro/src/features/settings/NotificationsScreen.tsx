@@ -340,7 +340,7 @@ export function NotificationsScreen() {
           onChange={onNotificationsChange}
         />
         <ToggleRow
-          title={m(msg("Only when a thread needs you"))}
+          title={m(msg("Only questions and problems"))}
           description={m(msg("Approvals, questions and failures. Finished turns stay quiet."))}
           value={preferencesLoaded ? preferences.notificationsOnlyWhenNeeded : null}
           disabled={savingOnlyWhenNeeded}

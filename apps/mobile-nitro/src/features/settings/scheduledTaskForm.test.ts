@@ -1,6 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import { DEFAULT_SCHEDULE, scheduleDraftForTask, scheduleFromDraft } from "./scheduledTaskForm.ts";
+import {
+  DEFAULT_SCHEDULE,
+  scheduleDraftForTask,
+  scheduleFromDraft,
+} from "@t3tools/client-runtime/scheduled-task-draft";
 
 describe("scheduleDraftForTask", () => {
   it("opens legacy sub-minute schedules at the writable minimum", () => {

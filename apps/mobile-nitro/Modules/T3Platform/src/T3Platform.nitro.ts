@@ -14,8 +14,10 @@ export interface AppBuild {
   readonly version: string;
   readonly systemVersion: string;
   readonly deviceName: string;
-  /** `sandbox` for Debug builds, `production` for Release (TestFlight and the App Store). */
+  /** Which of Apple's push services has this build's token, as signed: `sandbox` or `production`. */
   readonly apsEnvironment: string;
+  /** iOS: the same for every app of one team on this device. Empty when iOS has none, and on Android. */
+  readonly vendorId: string;
 }
 
 /** A prefetched startup HTTP GET response captured before JS booted. */
@@ -218,12 +220,32 @@ export declare class T3Platform extends HybridObject {
   registerForPushNotifications(): Promise<string>;
 
   /**
-   * Calls `listener` with the JSON of each opened notification's `body` (the relay's
-   * `{ environmentId, threadId, deepLink }`), starting with the tap that launched the app.
+   * Calls `listener` with the JSON of each opened or answered notification, starting with the tap
+   * that launched the app. iOS gives the whole response as `expo-notifications` does:
+   * `{ actionIdentifier, userText?, notification }`. Android gives only the `body` of what the relay
+   * sent, `{ environmentId, threadId, deepLink }`.
    */
-  setNotificationResponseListener(listener: ((body: string) => void) | undefined): void;
+  setNotificationResponseListener(listener: ((response: string) => void) | undefined): void;
 
-  /** A notification whose `deepLink` is this path is not shown while the app is in front. */
+  /** iOS: notifications of `category` get a button that takes text. Sending it opens the app. */
+  offerNotificationReply(category: string, action: string, title: string, sendTitle: string): void;
+
+  /** iOS: JSON of the notifications the device still shows, each as in `expo-notifications`. */
+  getShownNotifications(): Promise<string>;
+
+  /** iOS: takes these off the lock screen and out of Notification Center, by their identifiers. */
+  dismissNotifications(identifiers: string[]): Promise<void>;
+
+  /** iOS: takes the number off the app's icon. */
+  clearBadge(): Promise<void>;
+
+  /** iOS: calls `listener` on the main thread whenever a finger goes down; `undefined` removes it. */
+  setTouchListener(listener: (() => void) | undefined): void;
+
+  /**
+   * A notification of the thread at this path makes no banner or sound while the app is in front.
+   * One that an environment sent by itself (with an `alertId`) still goes into the list.
+   */
   setForegroundSuppressedDeepLink(deepLink: string | undefined): void;
 
   /**

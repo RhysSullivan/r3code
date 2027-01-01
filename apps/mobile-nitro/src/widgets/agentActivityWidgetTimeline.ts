@@ -116,8 +116,8 @@ export function agentActivityText(
         msg`${plural(
           { count },
           {
-            one: part`${{ count }} needs you`,
-            other: part`${{ count }} need you`,
+            one: part`${{ count }} waiting`,
+            other: part`${{ count }} waiting`,
           },
         )}`,
       ),

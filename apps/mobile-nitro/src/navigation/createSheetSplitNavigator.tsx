@@ -37,8 +37,15 @@ import {
 } from "nitro-ui-navigation";
 import { useRootContext, View } from "nitro-ui-renderer";
 
+import { firstScreenLayout } from "../features/updates/firstScreen.tsx";
 import type { TabRoutes } from "../routes.ts";
 import { useIOSChromePosture } from "../ui/chromePosture.ts";
+import {
+  createSidebarDrag,
+  SidebarDragContext,
+  SidebarDrawer,
+  SidebarMeasure,
+} from "./SidebarDrawer.tsx";
 import {
   GroupStack,
   isPresentedOptions,
@@ -52,9 +59,12 @@ import {
   closeInspectorVisibility,
   EMPTY_INSPECTOR_VISIBILITY_STATE,
   EMPTY_MOUNTED_INSPECTOR_STATE,
+  INSPECTOR_MIN_DETAIL_WIDTH,
+  inspectorColumnWidth,
   InspectorColumnSupportedContext,
   InspectorPaneContext,
   type InspectorVisibilityState,
+  ListColumnSupportedContext,
   type MountedInspectorState,
   openInspectorVisibility,
   reconcileInspectorVisibility,
@@ -62,6 +72,7 @@ import {
   registerTabSplitController,
   reportTabSplitLayout,
   shouldAutoRevealInspector,
+  showsInspectorColumn,
   type SplitInspectorConfig,
   type SplitInspectorRegistry,
   SplitInspectorRegistryContext,
@@ -101,6 +112,8 @@ type NavigatorProps = DefaultNavigatorOptions<
     readonly inspectorWidth?: number;
     readonly minimumDetailWidth?: number;
     readonly placeholder?: ReactNode;
+    /** What the sidebar shows, once more for the one that a finger pulls in over a chat. */
+    readonly drawer?: ReactNode;
   };
 
 type Builder = ReturnType<
@@ -127,6 +140,8 @@ function inspectorConfigSignature(config: SplitInspectorConfig): string {
     activePane?.headerShown === false ? "0" : "1",
     config.panes.map((pane) => pane.key).join(","),
     config.revision ?? "",
+    config.readsNarrow === true ? "1" : "0",
+    config.isKeptOpen === true ? "1" : "0",
   ].join("\u001F");
 }
 
@@ -183,9 +198,10 @@ function SheetSplitNavigator({
   sidebarWidth = 336,
   minimumSidebarWidth = 300,
   maximumSidebarWidth = 380,
-  inspectorWidth = 380,
-  minimumDetailWidth = 360,
+  inspectorWidth,
+  minimumDetailWidth = INSPECTOR_MIN_DETAIL_WIDTH,
   placeholder,
+  drawer,
   ...props
 }: NavigatorProps) {
   const { state, navigation, describe, descriptors, render } = useNavigationBuilder<
@@ -194,14 +210,14 @@ function SheetSplitNavigator({
     StackActionHelpers<ParamListBase> & SplitActionHelpers<ParamListBase>,
     SheetSplitNavigationOptions,
     {}
-  >(SplitRouter, props);
+  >(SplitRouter, { screenLayout: firstScreenLayout, ...props });
   const parent = useRootContext();
   const parentSize = useViewControllerSize(parent);
   const posture = useIOSChromePosture();
   const [split] = useState(() => new NavigationSplit());
   const [inspectorStore] = useState(createInspectorStore);
   const splitLayout = useSplitLayout(split, collapsed);
-  const inspectorColumnSupported = supportsInspectorColumn({
+  const wideColumnSupported = supportsInspectorColumn({
     isCollapsed: splitLayout.isCollapsed,
     containerWidth: parentSize.width,
     fallback:
@@ -209,6 +225,14 @@ function SheetSplitNavigator({
         ? posture === "pad" || posture === "duo-unfolded-landscape"
         : !splitLayout.isCollapsed,
   });
+  const listColumnSupported = supportsInspectorColumn({
+    isCollapsed: splitLayout.isCollapsed,
+    containerWidth: parentSize.width,
+    fallback: true,
+    readsNarrow: true,
+  });
+  const inspectorColumn =
+    inspectorWidth ?? (parentSize.width > 0 ? inspectorColumnWidth(parentSize.width) : 380);
   const routeInspectors = useSyncExternalStore(
     inspectorStore.subscribe,
     inspectorStore.getSnapshot,
@@ -224,6 +248,7 @@ function SheetSplitNavigator({
     EMPTY_MOUNTED_INSPECTOR_STATE,
   );
   const [popTargetKey, setPopTargetKey] = useState<string | null>(null);
+  const [sidebarDrag] = useState(createSidebarDrag);
 
   const [revealedInspectors, setRevealedInspectors] = useState<ReadonlyMap<string, string>>(
     () => new Map(),
@@ -237,6 +262,7 @@ function SheetSplitNavigator({
     inspectorSheetOpen: false,
     hasInspector: false,
     isInspectorVisible: false,
+    hasRoomForBoth: false,
   });
 
   useLayoutEffect(() => {
@@ -303,13 +329,17 @@ function SheetSplitNavigator({
 
   useLayoutEffect(() => {
     const subscription = split.addOnInspectorHiddenListener(() => {
+      const { focusedKey, hasRoomForBoth } = latestRef.current;
       setInspectorRequest(undefined);
       setInspectorVisibility(closeInspectorVisibility);
+      // Where there is no room for both, a sidebar that has just come took its place.
+      if (split.displayMode !== "detailOnly" && !hasRoomForBoth) return;
+      if (focusedKey !== undefined) inspectorStore.getSnapshot().get(focusedKey)?.onClose?.();
     });
     return () => {
       subscription.remove();
     };
-  }, [split]);
+  }, [split, inspectorStore]);
 
   const groups: Route[][] = [];
   for (const route of state.routes) {
@@ -332,6 +362,11 @@ function SheetSplitNavigator({
   const focusedKey = focused?.key;
   const focusedDescriptor = focusedKey === undefined ? undefined : descriptors[focusedKey];
   const baseRouteKeys = new Set(base.map((route) => route.key));
+  const registeredInspector =
+    focusedKey === undefined ? undefined : routeInspectors.get(focusedKey);
+  // What is on screen decides how little room a column can do with.
+  const inspectorColumnSupported =
+    registeredInspector?.readsNarrow === true ? listColumnSupported : wideColumnSupported;
 
   // Selecting a different sidebar detail resets inspector visibility (matching apps/mobile's
   // handleSelectDetail), while pushing/popping within the same detail preserves the 3rd column.
@@ -359,8 +394,6 @@ function SheetSplitNavigator({
     [inspectorStore],
   );
 
-  const registeredInspector =
-    focusedKey === undefined ? undefined : routeInspectors.get(focusedKey);
   const optionInspector = focusedDescriptor?.options.inspector;
   const hasRegisteredInspector =
     registeredInspector !== undefined && registeredInspector.panes.length > 0;
@@ -402,8 +435,17 @@ function SheetSplitNavigator({
     inspectorRequest.key === focusedKey &&
     ((requestedConfig !== undefined && requestedConfig.panes.length > 0) ||
       (requestedDescriptor !== undefined && isInspector(requestedDescriptor.options.inspector)));
+  const hasRoomForBoth =
+    parentSize.width - sidebarWidth - inspectorColumn >= INSPECTOR_MIN_DETAIL_WIDTH;
   const isInspectorColumnVisible =
-    inspectorColumnSupported && (effectiveVisibility.showsColumn || isRequestShown) && hasInspector;
+    inspectorColumnSupported &&
+    hasInspector &&
+    showsInspectorColumn({
+      displayMode: splitLayout.displayMode,
+      isAskedFor: effectiveVisibility.showsColumn || isRequestShown,
+      isKeptOpen: hasRegisteredInspector && registeredInspector.isKeptOpen === true,
+      hasRoomForBoth,
+    });
   const inspectorSheetOpen =
     !inspectorColumnSupported &&
     focusedKey !== undefined &&
@@ -447,6 +489,7 @@ function SheetSplitNavigator({
       inspectorSheetOpen,
       hasInspector,
       isInspectorVisible,
+      hasRoomForBoth,
     };
   }, [
     rootDetailKey,
@@ -457,6 +500,7 @@ function SheetSplitNavigator({
     inspectorSheetOpen,
     hasInspector,
     isInspectorVisible,
+    hasRoomForBoth,
   ]);
 
   // Reconcile which inspector panes stay mounted for the focused route to preserve state & scroll.
@@ -483,8 +527,14 @@ function SheetSplitNavigator({
     if (sidebarStranded) split.showSidebar();
   }, [split, sidebarStranded]);
 
-  const showSidebar = useCallback(() => split.showSidebar(), [split]);
-  const hideSidebar = useCallback(() => split.hideSidebar(), [split]);
+  // One that a finger pulled in counts as the sidebar, which iOS doesn't know of.
+  const showSidebar = useCallback(() => {
+    if (!sidebarDrag.isOpen()) split.showSidebar();
+  }, [split, sidebarDrag]);
+  const hideSidebar = useCallback(() => {
+    sidebarDrag.close();
+    split.hideSidebar();
+  }, [split, sidebarDrag]);
   const showInspector = useCallback(() => {
     const key = latestRef.current.focusedKey;
     if (key !== undefined) {
@@ -492,9 +542,11 @@ function SheetSplitNavigator({
     }
   }, []);
   const hideInspector = useCallback(() => {
+    const key = latestRef.current.focusedKey;
     setInspectorRequest(undefined);
     setInspectorVisibility(closeInspectorVisibility);
-  }, []);
+    if (key !== undefined) inspectorStore.getSnapshot().get(key)?.onClose?.();
+  }, [inspectorStore]);
   const closeAndRun = useCallback(
     (then: () => void) => {
       if (!latestRef.current.inspectorSheetOpen) {
@@ -540,7 +592,8 @@ function SheetSplitNavigator({
     if (tabName === undefined) return;
     const controller: TabSplitController = {
       isCollapsed: () => latestRef.current.isCollapsed,
-      displayMode: () => latestRef.current.displayMode,
+      displayMode: () =>
+        sidebarDrag.isOpen() ? "sidebarOverDetail" : latestRef.current.displayMode,
       showSidebar,
       hideSidebar,
       hasInspector: () => latestRef.current.hasInspector,
@@ -554,7 +607,15 @@ function SheetSplitNavigator({
       unregisterTabSplitController(tabName, controller);
       clearTabSplitLayout(tabName);
     };
-  }, [tabName, showSidebar, hideSidebar, showInspector, hideInspector, toggleInspector]);
+  }, [
+    tabName,
+    sidebarDrag,
+    showSidebar,
+    hideSidebar,
+    showInspector,
+    hideInspector,
+    toggleInspector,
+  ]);
 
   const dismissGroup = (rootKey: string) => {
     const current = navigation.getState();
@@ -572,6 +633,7 @@ function SheetSplitNavigator({
     });
   };
 
+  const hasDrawer = drawer !== undefined && Platform.OS === "ios";
   const baseScreens = base.map((route, index) => {
     const descriptor = descriptors[route.key];
     if (descriptor === undefined) {
@@ -596,6 +658,7 @@ function SheetSplitNavigator({
         tabBarBadge={undefined}
       >
         <SplitRoleContext.Provider value={role}>{descriptor.render()}</SplitRoleContext.Provider>
+        {role === "sidebar" && hasDrawer ? <SidebarMeasure /> : null}
       </StackScreen>
     );
   });
@@ -709,91 +772,117 @@ function SheetSplitNavigator({
 
   return render(
     <SplitViewContext.Provider value={splitView}>
-      <InspectorColumnSupportedContext.Provider value={inspectorColumnSupported}>
-        <SplitInspectorRegistryContext.Provider value={inspectorRegistry}>
-          <NativeSplitHost
-            split={split}
-            collapsed={collapsed}
-            displayMode={displayMode}
-            splitBehavior={splitBehavior}
-            showsSidebarToggle={showsSidebarToggle}
-            sidebarWidth={sidebarWidth}
-            minimumSidebarWidth={minimumSidebarWidth}
-            maximumSidebarWidth={maximumSidebarWidth}
-            inspectorVisible={isInspectorColumnVisible}
-            inspectorWidth={inspectorWidth}
-            minimumDetailWidth={minimumDetailWidth}
-            layout={{ flex: 1 }}
-          >
-            <StackScreen
-              key="placeholder"
-              title=""
-              headerShown={sidebarDescriptor?.options.headerShown ?? true}
-              headerTintColor={sidebarDescriptor?.options.headerTintColor}
-              presentation="card"
-              sharedElementId={undefined}
-              sheetAllowedDetents={undefined}
-              sheetInitialDetentIndex={undefined}
-              sheetGrabberVisible={undefined}
-              sheetCornerRadius={undefined}
-              tabBarImage={undefined}
-              tabBarSFSymbol={undefined}
-              tabBarBadge={undefined}
-            >
-              {placeholderContent}
-            </StackScreen>
-            <StackScreen
-              key="inspector"
-              title={inspectorTitle}
-              headerShown={inspectorHeaderShown}
-              headerTintColor={focusedDescriptor?.options.headerTintColor}
-              presentation="modal"
-              sharedElementId={undefined}
-              sheetAllowedDetents={undefined}
-              sheetInitialDetentIndex={undefined}
-              sheetGrabberVisible={undefined}
-              sheetCornerRadius={undefined}
-              tabBarImage={undefined}
-              tabBarSFSymbol={undefined}
-              tabBarBadge={undefined}
-            >
-              {inspectorColumnContent}
-            </StackScreen>
-            {baseScreens}
-          </NativeSplitHost>
-          {inspectorSheetOpen && focusedDescriptor !== undefined ? (
-            <PresentedGroup
-              key={`inspector-sheet:${focusedDescriptor.route.key}`}
-              presentation="inspectorSheet"
-              detents={Platform.OS === "ios" ? [0.6, 1] : [0.6, 0.95]}
-              onDismiss={hideInspector}
-            >
-              <SingleScreenStack
-                title={inspectorTitle}
-                headerShown={inspectorHeaderShown}
-                headerTintColor={focusedDescriptor.options.headerTintColor}
+      <InspectorColumnSupportedContext.Provider value={wideColumnSupported}>
+        <ListColumnSupportedContext.Provider value={listColumnSupported}>
+          <SplitInspectorRegistryContext.Provider value={inspectorRegistry}>
+            <SidebarDragContext value={hasDrawer ? sidebarDrag : null}>
+              <NativeSplitHost
+                split={split}
+                collapsed={collapsed}
+                displayMode={displayMode}
+                splitBehavior={splitBehavior}
+                showsSidebarToggle={showsSidebarToggle}
+                sidebarWidth={sidebarWidth}
+                minimumSidebarWidth={minimumSidebarWidth}
+                maximumSidebarWidth={maximumSidebarWidth}
+                inspectorVisible={isInspectorColumnVisible}
+                inspectorWidth={inspectorColumn}
+                minimumDetailWidth={minimumDetailWidth}
+                layout={{ flex: 1 }}
               >
-                {inspectorSheetContent}
-              </SingleScreenStack>
-            </PresentedGroup>
-          ) : null}
-          {presented.map((routes) => {
-            const root = routes[0];
-            if (root === undefined) return null;
-            const options = descriptors[root.key]?.options ?? {};
-            return (
+                <StackScreen
+                  key="placeholder"
+                  title=""
+                  headerShown={sidebarDescriptor?.options.headerShown ?? true}
+                  headerTintColor={sidebarDescriptor?.options.headerTintColor}
+                  presentation="card"
+                  sharedElementId={undefined}
+                  sheetAllowedDetents={undefined}
+                  sheetInitialDetentIndex={undefined}
+                  sheetGrabberVisible={undefined}
+                  sheetCornerRadius={undefined}
+                  tabBarImage={undefined}
+                  tabBarSFSymbol={undefined}
+                  tabBarBadge={undefined}
+                >
+                  {placeholderContent}
+                </StackScreen>
+                <StackScreen
+                  key="inspector"
+                  title={inspectorTitle}
+                  headerShown={inspectorHeaderShown}
+                  headerTintColor={focusedDescriptor?.options.headerTintColor}
+                  presentation="modal"
+                  sharedElementId={undefined}
+                  sheetAllowedDetents={undefined}
+                  sheetInitialDetentIndex={undefined}
+                  sheetGrabberVisible={undefined}
+                  sheetCornerRadius={undefined}
+                  tabBarImage={undefined}
+                  tabBarSFSymbol={undefined}
+                  tabBarBadge={undefined}
+                >
+                  {inspectorColumnContent}
+                </StackScreen>
+                {baseScreens}
+              </NativeSplitHost>
+            </SidebarDragContext>
+            {hasDrawer && !splitLayout.isCollapsed && sidebarDescriptor !== undefined ? (
+              <SidebarDrawer
+                drag={sidebarDrag}
+                split={split}
+                splitView={splitView}
+                chatKey={rootDetailKey}
+                window={parentSize.width}
+              >
+                <SingleScreenStack
+                  title={sidebarDescriptor.options.title ?? sidebarDescriptor.route.name}
+                  headerShown={sidebarDescriptor.options.headerShown ?? true}
+                  headerTintColor={sidebarDescriptor.options.headerTintColor}
+                >
+                  <NavigationProvider
+                    route={sidebarDescriptor.route}
+                    navigation={sidebarDescriptor.navigation}
+                  >
+                    <SplitRoleContext.Provider value="sidebar">{drawer}</SplitRoleContext.Provider>
+                  </NavigationProvider>
+                </SingleScreenStack>
+              </SidebarDrawer>
+            ) : null}
+            {inspectorSheetOpen && focusedDescriptor !== undefined ? (
               <PresentedGroup
-                key={root.key}
-                presentation={options.presentation ?? "formSheet"}
-                detents={options.sheetDetents ?? []}
-                fitsContent={options.sheetFitsContent === true}
-                onDismiss={() => dismissGroup(root.key)}
+                key={`inspector-sheet:${focusedDescriptor.route.key}`}
+                presentation="inspectorSheet"
+                detents={Platform.OS === "ios" ? [0.6, 1] : [0.6, 0.95]}
+                onDismiss={hideInspector}
               >
-                {sheetStackOf(routes)}
+                <SingleScreenStack
+                  title={inspectorTitle}
+                  headerShown={inspectorHeaderShown}
+                  headerTintColor={focusedDescriptor.options.headerTintColor}
+                >
+                  {inspectorSheetContent}
+                </SingleScreenStack>
               </PresentedGroup>
-            );
-          })}
-        </SplitInspectorRegistryContext.Provider>
+            ) : null}
+            {presented.map((routes) => {
+              const root = routes[0];
+              if (root === undefined) return null;
+              const options = descriptors[root.key]?.options ?? {};
+              return (
+                <PresentedGroup
+                  key={root.key}
+                  presentation={options.presentation ?? "formSheet"}
+                  detents={options.sheetDetents ?? []}
+                  fitsContent={options.sheetFitsContent === true}
+                  onDismiss={() => dismissGroup(root.key)}
+                >
+                  {sheetStackOf(routes)}
+                </PresentedGroup>
+              );
+            })}
+          </SplitInspectorRegistryContext.Provider>
+        </ListColumnSupportedContext.Provider>
       </InspectorColumnSupportedContext.Provider>
     </SplitViewContext.Provider>,
   );

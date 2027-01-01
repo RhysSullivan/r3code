@@ -1,8 +1,10 @@
+import { useAtomMount, useAtomValue } from "@effect/atom-react";
+import * as Atom from "effect/reactivity/Atom";
 import { MACHINE_SYMBOLS } from "@t3tools/client-runtime/machine-symbols";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import { issueChoiceLabels } from "@t3tools/client-runtime/issue-presentation";
 import { offersLinkedEnvironments } from "@t3tools/client-runtime/link-request";
-import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { canShareWithGuest } from "@t3tools/client-runtime/state/guest-share";
 import {
   formatWorkingDurationLabel,
@@ -72,18 +74,26 @@ import { Platform } from "nitro-ui-core";
 import { Text, View } from "nitro-ui-renderer";
 
 import { ThreadJumpHintBadge } from "../keyboard/ThreadJumpHintBadge.tsx";
+import { startWithConversation } from "../topicProjects/projectList.ts";
+import { showProjectChatEnd } from "../topicProjects/showProjectChatEnd.ts";
 import { useSecondClock } from "../../lib/useSecondClock.ts";
 import { type MessageResolver, useMessages } from "../../i18n/messages.ts";
-import { selectSplitDetail, useSplitRole } from "../../navigation/splitView.ts";
+import {
+  selectSplitDetail,
+  useCloseFloatingSidebar,
+  useSplitRole,
+} from "../../navigation/splitView.ts";
 import type { DetailRoutes } from "../../routes.ts";
 import { beginNewChat, updateNewChat } from "../../state/newChat.ts";
-import { threadHandoffEnvironment } from "../../state/peerLinks.ts";
+import { projectCoordinatorKeysAtom } from "../../state/topicProjects.ts";
+import { captainReachAtom, threadHandoffEnvironment } from "../../state/peerLinks.ts";
 import { projectEnvironment } from "../../state/projects.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { serverEnvironment } from "../../state/server.ts";
 import { environmentServerConfigsAtom, useNowAfter } from "../../state/threadList.ts";
 import { environmentThreadShells, warmThread } from "../../state/threads.ts";
 import { TABULAR_FONT } from "../../ui/fonts.ts";
+import { selectThreadProjectMenu, threadProjectMenu } from "../topicProjects/threadProjectMenu.ts";
 import { type MenuEntry, ContextMenu } from "../../ui/ContextMenu.tsx";
 import { Icon, preloadIcons } from "../../ui/Icon.tsx";
 import { MenuOverlay } from "../../ui/MenuButton.tsx";
@@ -104,6 +114,18 @@ import {
   joinThreadGroup,
   removeThreadFromGroup,
 } from "./threadGroupActions.ts";
+import {
+  captainMenuState,
+  captainMoveMenu,
+  captainOfMenu,
+  captainRowLine,
+  captainRowStatus,
+  captainsFor,
+  moveTo,
+  captainWork,
+  type CaptainWorker,
+} from "@t3tools/client-runtime/state/captain";
+import { moveThreadToCaptain, setThreadCaptain } from "../thread/threadCaptainActions.ts";
 import { threadPrBadge } from "./threadPrBadge.ts";
 import { rememberActiveThreadSearch } from "./threadSearchHistory.ts";
 import {
@@ -115,6 +137,7 @@ import {
   type ThreadRowItemContent,
   TITLE_TEXT_LAYOUT,
 } from "./ThreadRowLines.tsx";
+import { openForgePage } from "../../navigation/forgePages.ts";
 
 // apps/mobile's ThreadListRow (features/threads/thread-list-items.tsx) and its metrics: body
 // text 16/23, label text 13/17, a 20 pt project icon, 20/10 row padding.
@@ -278,6 +301,8 @@ const SUB_ROW_FLUSH_LAYOUT = {
 };
 const SEARCH_INSET_LAYOUT = { marginTop: 4, paddingLeft: TITLE_INSET } as const;
 const SEARCH_FLUSH_LAYOUT = { marginTop: 4, paddingLeft: 0 } as const;
+const CAPTAIN_INSET_LAYOUT = { ...SEARCH_INSET_LAYOUT, flexDirection: "row", gap: 8 } as const;
+const CAPTAIN_FLUSH_LAYOUT = { ...SEARCH_FLUSH_LAYOUT, flexDirection: "row", gap: 8 } as const;
 const PROVIDER_NAME_LAYOUT = { marginLeft: 6, maxWidth: 140 } as const;
 const DIVIDER_LAYOUT = { height: 1, marginLeft: 20 } as const;
 const SELECTION_WRAP_LAYOUT = {
@@ -481,7 +506,7 @@ type StatusEntry = {
 
 const CONNECTION_STATUS = { icon: "wifi.slash", color: (theme: Theme) => theme.muted };
 
-const STATUS_BY_STATUS: Partial<Record<ThreadListStatus, StatusEntry>> = {
+export const STATUS_BY_STATUS: Partial<Record<ThreadListStatus, StatusEntry>> = {
   connecting: { ...CONNECTION_STATUS, label: msg({ context: "connection status" })`Connecting` },
   reconnecting: {
     ...CONNECTION_STATUS,
@@ -501,7 +526,7 @@ const STATUS_BY_STATUS: Partial<Record<ThreadListStatus, StatusEntry>> = {
   action: {
     label: msg({
       context: "thread status, the agent waits until the user does something outside the thread",
-    })`Needs you`,
+    })`Waiting`,
     icon: "person.crop.circle.badge.exclamationmark.fill",
     color: (theme) => theme.input,
   },
@@ -536,12 +561,12 @@ const STATUS_BY_STATUS: Partial<Record<ThreadListStatus, StatusEntry>> = {
     color: (theme) => theme.warningForeground,
   },
 };
-const GOAL_STATUS: StatusEntry = {
+export const GOAL_STATUS: StatusEntry = {
   label: msg({ context: "thread status, working toward a goal" })`Goal`,
   icon: "circle.dashed",
   color: (theme) => theme.working,
 };
-const DONE_STATUS: StatusEntry = {
+export const DONE_STATUS: StatusEntry = {
   label: msg({ context: "thread status, turn finished" })`Done`,
   icon: "checkmark.circle.fill",
   color: (theme) => theme.done,
@@ -578,26 +603,39 @@ function preloadRowIcons(theme: Theme, tone: ThreadRowTone) {
   ]);
 }
 
+const NO_CAPTAIN_WORKERS: ReadonlyArray<CaptainWorker> = [];
+const NO_CAPTAIN_WORKERS_ATOM = Atom.make(NO_CAPTAIN_WORKERS);
+const NOT_RUNNING_ATOM = Atom.make(false);
+
 type StatusThread = Parameters<typeof resolveThreadListRowStatus>[0] &
-  Pick<EnvironmentThreadShell, "goal" | "runtime" | "titleRegeneration">;
+  Pick<
+    EnvironmentThreadShell,
+    "captain" | "goal" | "latestUserMessageAt" | "runtime" | "titleRegeneration"
+  >;
 
 /** What a card shows of its thread's state; the list row and the Thread rows preview share it. */
 function threadCardStatus(
   thread: StatusThread,
   wokeAt: string | null,
-  { selected, syncing = false, multiSelected }: CardContext,
+  { selected, syncing = false, multiSelected, captainWorkers = NO_CAPTAIN_WORKERS }: CardContext,
 ) {
-  const status = resolveThreadListRowStatus(thread);
+  const ownStatus = resolveThreadListRowStatus(thread);
+  const { status, workingSince } = thread.captain
+    ? captainRowStatus(ownStatus, thread, captainWork(captainWorkers))
+    : { status: ownStatus, workingSince: null };
   const isUnread = status === "ready" && threadHasUnseenCompletion(thread);
   const showsWoke = status === "ready" && wokeAt !== null;
   const busy = status === "preparing" || status === "working" || status === "waiting";
-  const recede = shouldRecedeThreadListRow({
-    status,
-    isUnread,
-    isWoke: showsWoke,
-    isActive: false,
-    isSelected: selected,
-  });
+  // A captain's line is there to be read while its threads work.
+  const recede =
+    !thread.captain &&
+    shouldRecedeThreadListRow({
+      status,
+      isUnread,
+      isWoke: showsWoke,
+      isActive: false,
+      isSelected: selected,
+    });
   return {
     status,
     showsWoke,
@@ -611,7 +649,7 @@ function threadCardStatus(
       ? null
       : status === "waiting"
         ? (thread.latestRun?.completedAt ?? null)
-        : resolveThreadWorkingStartedAt(thread),
+        : (workingSince ?? resolveThreadWorkingStartedAt(thread)),
     showsTimer: busy,
     muteTitle:
       status === "ready" &&
@@ -620,13 +658,13 @@ function threadCardStatus(
       !syncing &&
       thread.titleRegeneration == null,
     // The card dims while its thread is busy.
-    fade: busy && !selected,
+    fade: busy && !selected && !thread.captain,
     // Busy rows already fade, and rows that ask for something stay clear.
     syncDimmed: syncing && status === "ready",
   };
 }
 
-function Duration(props: {
+export function Duration(props: {
   readonly environmentId: EnvironmentId;
   readonly startedAt: string | null;
   readonly color: string;
@@ -743,7 +781,14 @@ type CardContext = Pick<
   | "rowLayout"
   | "selected"
   | "syncing"
-> & { readonly multiSelected?: boolean };
+> & {
+  readonly multiSelected?: boolean;
+  /** The threads a captain runs that need the user. */
+  /** The threads a captain has at work. */
+  readonly captainWorkers?: ReadonlyArray<CaptainWorker>;
+  /** Whether a captain, or a thread under it, is in a turn. */
+  readonly captainIsRunning?: boolean;
+};
 
 type ThreadPrBadge = NonNullable<ReturnType<typeof threadPrBadge>>;
 
@@ -794,6 +839,41 @@ function threadCardProvider(thread: EnvironmentThreadShell, context: CardContext
 }
 
 const SLIM_ISSUES_TOKEN = { id: "issues", form: null, key: "issues" } as const;
+
+function renderCaptainLine(
+  { thread, context }: Pick<ThreadCardProps, "thread" | "context">,
+  layout: typeof CAPTAIN_FLUSH_LAYOUT | typeof CAPTAIN_INSET_LAYOUT,
+  tone: ThreadRowTone,
+  m: MessageResolver,
+) {
+  const line = captainRowLine(
+    thread,
+    { running: context.captainIsRunning === true, unread: threadHasUnseenCompletion(thread) },
+    m,
+  );
+  if (line === null) return null;
+  return (
+    <View layout={layout}>
+      <Text
+        fontSize={13}
+        color={tone.time}
+        numberOfLines={1}
+        iosRenderer="core-text"
+        layout={FLEX_ONE_LAYOUT}
+      >
+        {line.text}
+      </Text>
+      {line.working > 0 ? (
+        <View layout={ROW_CENTER_LAYOUT}>
+          <Icon name="robot" size={12} color={tone.tertiary} />
+          <Text fontSize={13} color={tone.tertiary} layout={MARGIN_LEFT_4_LAYOUT}>
+            {String(line.working)}
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  );
+}
 
 /** Only the issue fields are read; a slim row draws everything else itself. */
 function slimIssuesContent(
@@ -899,7 +979,8 @@ export function threadCardLines(props: ThreadCardProps, theme: Theme, m: Message
         environmentLabel: context.environmentLabel,
         environmentMachine: context.machine,
         agents: provider,
-        subagents: thread.runningSubagentCount ?? 0,
+        // A captain's own line counts its threads.
+        subagents: thread.captain ? 0 : (thread.runningSubagentCount ?? 0),
         timeLabel: props.timeLabel,
       }}
       status={
@@ -962,8 +1043,10 @@ export function threadCardLines(props: ThreadCardProps, theme: Theme, m: Message
       }
       error={threadCardError(thread, card.status, theme, tone)}
       belowTitle={
-        context.searchMatch === undefined ? undefined : (
-          <View layout={project === null ? SEARCH_FLUSH_LAYOUT : SEARCH_INSET_LAYOUT}>
+        context.searchMatch === undefined ? (
+          renderCaptainLine(props, CAPTAIN_FLUSH_LAYOUT, tone, m)
+        ) : (
+          <View layout={SEARCH_FLUSH_LAYOUT}>
             <SearchMatchExcerpt
               match={context.searchMatch}
               query={context.searchQuery}
@@ -1125,7 +1208,14 @@ function defaultThreadCard(
           })}
         </View>
       </View>
-      {context.searchMatch === undefined ? null : (
+      {context.searchMatch === undefined ? (
+        renderCaptainLine(
+          props,
+          project === null ? CAPTAIN_FLUSH_LAYOUT : CAPTAIN_INSET_LAYOUT,
+          tone,
+          m,
+        )
+      ) : (
         <View layout={project === null ? SEARCH_FLUSH_LAYOUT : SEARCH_INSET_LAYOUT}>
           <SearchMatchExcerpt
             match={context.searchMatch}
@@ -1288,8 +1378,30 @@ function ThreadListRowView(props: ThreadRowData) {
   const m = useMessages();
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
   const splitRole = useSplitRole();
-  const { item, context } = props;
+  const closeFloatingSidebar = useCloseFloatingSidebar();
+  const { item } = props;
   const { thread, variant } = item.item;
+  // The menu reads it when it opens, so it has to be there by then.
+  useAtomMount(captainReachAtom);
+  const captainWorkers = useAtomValue(
+    thread.captain
+      ? environmentThreadShells.captainWorkersAtom({
+          environmentId: thread.environmentId,
+          threadId: thread.id,
+        })
+      : NO_CAPTAIN_WORKERS_ATOM,
+  );
+  const captainIsRunning = useAtomValue(
+    thread.captain
+      ? environmentThreadShells.captainIsRunningAtom({
+          environmentId: thread.environmentId,
+          threadId: thread.id,
+        })
+      : NOT_RUNNING_ATOM,
+  );
+  const context = thread.captain
+    ? { ...props.context, captainWorkers, captainIsRunning }
+    : props.context;
   const snoozedRow = item.item.snoozed;
   const project = context.project;
   const canOperate = context.canOperate;
@@ -1407,6 +1519,14 @@ function ThreadListRowView(props: ThreadRowData) {
       case "mark-unread":
         Actions.markThreadUnread(thread);
         return;
+      case "make-captain":
+      case "end-captain":
+        void setThreadCaptain(
+          { environmentId: thread.environmentId, threadId: thread.id },
+          id === "make-captain",
+          { captainForProject: isProjectCoordinator(thread) },
+        );
+        return;
       case "share-guest":
         navigation.push("ThreadGuestShare", {
           environmentId: thread.environmentId,
@@ -1455,6 +1575,18 @@ function ThreadListRowView(props: ThreadRowData) {
           snoozedUntil === undefined ? false : Actions.snoozeThread(thread, snoozedUntil),
         );
     }
+    const captain = captainOfMenu(
+      id,
+      appAtomRegistry.get(environmentThreadShells.listedCaptainsAtom),
+    );
+    if (captain) {
+      void moveThreadToCaptain(
+        { environmentId: thread.environmentId, threadId: thread.id },
+        moveTo(captain, thread),
+      );
+      return;
+    }
+    if (selectThreadProjectMenu(thread, id)) return;
     if (id.startsWith("group:join:")) {
       const groupId = id.slice("group:join:".length);
       const group = appAtomRegistry
@@ -1528,6 +1660,22 @@ function ThreadListRowView(props: ThreadRowData) {
         project?.isScratch === true &&
         config?.environment.capabilities.threadProjectFromScratch === true,
       canGroupThreads,
+      captain: captainMenuState(
+        thread,
+        config?.settings.captainsEnabled === true,
+        isProjectCoordinator(thread),
+      ),
+      captainMove:
+        canOperate && config?.settings.captainsEnabled === true
+          ? captainMoveMenu(
+              captainsFor(
+                [thread],
+                appAtomRegistry.get(environmentThreadShells.listedCaptainsAtom),
+                appAtomRegistry.get(captainReachAtom),
+              ),
+              m,
+            )
+          : null,
       threadGroups,
       resolve: m,
     });
@@ -1601,7 +1749,9 @@ function ThreadListRowView(props: ThreadRowData) {
   const hostPressure = useThreadHostPressureNote(thread.environmentId, thread.id);
   const projectTitle = project?.title ?? "";
   const openThread = () => {
-    requestSearchMatchJump(context.searchMatch);
+    startWithConversation();
+    if (context.searchMatch?.messageId) requestSearchMatchJump(context.searchMatch);
+    else showProjectChatEnd(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)));
     rememberActiveThreadSearch();
     const release = warmThread({ environmentId: thread.environmentId, threadId: thread.id });
     selectSplitDetail<DetailRoutes, "Thread">(navigation, splitRole, "Thread", {
@@ -1610,12 +1760,13 @@ function ThreadListRowView(props: ThreadRowData) {
       title: thread.title,
       subtitle: projectTitle,
     });
+    closeFloatingSidebar();
     // The thread screen's readers hold the subscription by then.
     setTimeout(release, 1000);
   };
   const firstIssue = thread.issues?.[0];
   const openIssue = (issue: NonNullable<typeof firstIssue>) =>
-    navigation.push("Issue", {
+    openForgePage(navigation, "Issue", {
       environmentId: thread.environmentId,
       projectId: issue.projectId,
       tracker: issue.tracker,
@@ -1649,7 +1800,7 @@ function ThreadListRowView(props: ThreadRowData) {
           threadId: thread.id,
         });
       } else {
-        navigation.push("PullRequest", {
+        openForgePage(navigation, "PullRequest", {
           environmentId: thread.environmentId,
           projectId: thread.projectId,
           host: pr.host,
@@ -1989,10 +2140,15 @@ const SWIPE_BUTTONS = {
   },
 } as const;
 
-function prColor(theme: Theme, pr: NonNullable<ReturnType<typeof threadPrBadge>>) {
+export function prColor(theme: Theme, pr: NonNullable<ReturnType<typeof threadPrBadge>>) {
   if (pr.state === null || pr.isDraft) return theme.muted;
   return pr.state === "open" ? theme.online : pr.state === "closed" ? theme.closed : theme.merged;
 }
+
+const isProjectCoordinator = (thread: EnvironmentThreadShell) =>
+  appAtomRegistry
+    .get(projectCoordinatorKeysAtom)
+    .has(scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)));
 
 /** apps/mobile's row menu, nested the way it nests it on iOS. */
 function threadRowMenu(input: {
@@ -2010,6 +2166,9 @@ function threadRowMenu(input: {
   readonly canContinueElsewhere: boolean;
   readonly canTurnIntoProject: boolean;
   readonly canGroupThreads: boolean;
+  /** True offers ending the role, false offers taking it. */
+  readonly captain: boolean | undefined;
+  readonly captainMove: ReturnType<typeof captainMoveMenu>;
   readonly threadGroups: ReadonlyArray<ThreadGroup>;
   readonly resolve: MessageResolver;
 }): MenuEntry[] {
@@ -2026,6 +2185,7 @@ function threadRowMenu(input: {
     image: "archivebox",
   };
   const quickTail: RowMenuAction[] = [
+    ...threadProjectMenu(thread),
     {
       id: "select",
       title: m(msg({ context: "verb, enters multi-select mode for threads" })`Select`),
@@ -2039,7 +2199,7 @@ function threadRowMenu(input: {
   ];
   const arrangeAction: RowMenuAction = {
     id: "arrange",
-    title: m(msg("Arrange threads")),
+    title: m(msg("Arrange threads…")),
     image: "line.3.horizontal",
   };
   const reorder: RowMenuAction[] = context.reorderSupported
@@ -2102,6 +2262,27 @@ function threadRowMenu(input: {
           },
         ]
       : []),
+    ...(input.captainMove === null
+      ? []
+      : [
+          {
+            id: input.captainMove.id,
+            title: input.captainMove.title,
+            image: "square.stack.3d.up",
+            ...(input.captainMove.choices.length === 0
+              ? {}
+              : { subactions: input.captainMove.choices }),
+          },
+        ]),
+    ...(input.captain === undefined
+      ? []
+      : [
+          {
+            id: input.captain ? "end-captain" : "make-captain",
+            title: input.captain ? m(msg("Stop being captain")) : m(msg("Make captain")),
+            image: "square.stack.3d.up",
+          },
+        ]),
   ];
   const groupMenuItems: RowMenuAction[] = (() => {
     if (!input.canGroupThreads) return [];
@@ -2148,7 +2329,7 @@ function threadRowMenu(input: {
       ? [
           {
             id: "move-workspace",
-            title: m(msg("Move to project…")),
+            title: m(msg("Move to workspace…")),
             image: "folder",
             disabled: !threadRuntimeCanArchive(thread.runtime),
           },

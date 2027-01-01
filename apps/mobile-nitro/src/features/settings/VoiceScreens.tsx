@@ -31,6 +31,7 @@ import {
   CloudSpeechModelId,
   CloudSpeechProvider,
   type CloudSpeechModel,
+  DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL,
   type EnvironmentSpeechModel,
   type SpeechBenchmarkTier,
 } from "@t3tools/contracts/speech";
@@ -91,6 +92,7 @@ import {
   microphoneEntryKey,
   rememberMicrophones,
 } from "../voice/microphonePriority.ts";
+import { canReadAloud } from "../read-aloud/playback.ts";
 import { deviceMicrophoneOrder, useLocalSpeechAvailable } from "../voice/voiceSession.ts";
 import {
   ActionRow,
@@ -102,13 +104,15 @@ import {
   TextBlock,
   ToggleRow,
 } from "./controls.tsx";
+import { OpenRouterSignIn } from "./OpenRouterSignIn.tsx";
+import { ReadAloudSections } from "./ReadAloudScreens.tsx";
 
 const isDownloading = (model: EnvironmentSpeechModel) =>
   model.state === "downloading" || model.state === "verifying";
 
 const isApiKey = Schema.is(CloudSpeechApiKey);
 const isModelId = Schema.is(CloudSpeechModelId);
-const MODEL_ROWS = 6;
+/** Our fork: every match shows, so upstream's "Show all" row never appears. */
 
 const MICROPHONE_KINDS: Record<
   MicrophoneKind,
@@ -873,6 +877,8 @@ export function VoiceScreen() {
         />
       </GroupedSection>
 
+      {canReadAloud ? <ReadAloudSections /> : null}
+
       <GroupedSection>
         <GroupedRow
           icon="slider.horizontal.3"
@@ -1009,13 +1015,11 @@ function CloudModelPickerSection(props: {
 }) {
   const m = useMessages();
   const [query, setQuery] = useState("");
-  const [showAll, setShowAll] = useState(false);
   const needle = foldSearchText(query.trim());
   const selected = props.models.find((model) => model.id === props.value);
   const matches = props.models.filter((model) =>
     foldSearchText(`${model.name} ${model.id}`).includes(needle),
   );
-  const shown = showAll ? matches : matches.slice(0, MODEL_ROWS);
   const delisted =
     props.current !== undefined && !props.models.some((model) => model.id === props.current);
 
@@ -1038,7 +1042,7 @@ function CloudModelPickerSection(props: {
           layout={{ height: 40 }}
         />
       </View>
-      {selected && !shown.some((model) => model.id === selected.id) ? (
+      {selected && !matches.some((model) => model.id === selected.id) ? (
         <ChoiceRow
           title={selected.name}
           description={selected.id}
@@ -1047,7 +1051,7 @@ function CloudModelPickerSection(props: {
           onPress={() => {}}
         />
       ) : null}
-      {shown.map((model) => (
+      {matches.map((model) => (
         <ChoiceRow
           key={model.id}
           title={model.name}
@@ -1059,20 +1063,6 @@ function CloudModelPickerSection(props: {
       ))}
       {matches.length === 0 ? (
         <TextBlock lines={[m(msg("No transcription model matches."))]} />
-      ) : matches.length > shown.length ? (
-        <ActionRow
-          icon="chevron.down"
-          title={m(
-            msg`${plural(
-              { count: matches.length },
-              {
-                one: part`Show all ${{ count: matches.length }} models`,
-                other: part`Show all ${{ count: matches.length }} models`,
-              },
-            )}`,
-          )}
-          onPress={() => setShowAll(true)}
-        />
       ) : null}
     </GroupedSection>
   );
@@ -1148,7 +1138,9 @@ export function CloudVoiceScreen() {
         : null;
     setSourceId(ref?.provider ?? null);
     setDraft(ref?.reference ?? "");
-    setModel(provider === "openrouter" ? (activeModel ?? "") : "");
+    setModel(
+      provider === "openrouter" ? (activeModel ?? DEFAULT_OPENROUTER_TRANSCRIPTION_MODEL) : "",
+    );
     setEditing({ provider, enable });
   };
 
@@ -1363,6 +1355,20 @@ export function CloudVoiceScreen() {
         )
       ) : null}
 
+      {canManage && routed ? (
+        <OpenRouterSignIn
+          key="openrouter"
+          prepared={connection}
+          disabled={saving}
+          onSignedIn={() => {
+            reloadKeys();
+            if (editing.enable && isModelId(model)) {
+              void commitGrant(pendingCloudVoiceChoice(environmentId, provider, model));
+            }
+            if (navigation.isFocused()) navigation.goBack();
+          }}
+        />
+      ) : null}
       {canManage ? (
         <GroupedSection title={m(msg("API key"))} footer={keyFooter}>
           {sources.length > 0 ? (

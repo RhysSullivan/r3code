@@ -16,7 +16,7 @@ import type {
 } from "@t3tools/contracts/issue";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { msg, plural, part } from "gt-i18n";
-import { createContext, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
 import { ListDataSource, List, type ListRenderers, Text, View } from "nitro-ui-renderer";
 
@@ -554,9 +554,18 @@ function Heading(props: Rows["heading"]) {
   );
 }
 
+const OLDER_COMMENTS_AUTOLOAD = 200;
+
 function OlderRow(props: Rows["older"]) {
   const m = useMessages();
   const { loadOlder } = useIssueContext();
+  // The native List mounts this cell as it nears the viewport, under a new key per page.
+  const asked = useRef(false);
+  useEffect(() => {
+    if (props.disabled || asked.current) return;
+    asked.current = true;
+    loadOlder();
+  }, [props.disabled, loadOlder]);
   return (
     <TextButton
       label={m(msg("Load older comments"))}
@@ -861,7 +870,9 @@ function IssueRoute(props: {
         : [
             {
               type: "older" as const,
-              key: "older",
+              // This row stays in view as older comments arrive below it, so past this many it
+              // waits for a tap instead of reading the whole issue.
+              key: comments.length < OLDER_COMMENTS_AUTOLOAD ? `older:${nextCursor}` : "older",
               data: { loading: loadingOlder, disabled: busy !== null || !canLoadOlder },
             },
           ]),

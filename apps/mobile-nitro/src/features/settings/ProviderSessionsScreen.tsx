@@ -32,6 +32,7 @@ import { serverEnvironment, useEnvironmentScope } from "../../state/server.ts";
 import { environmentProjects } from "../../state/threads.ts";
 import { ContextMenu } from "../../ui/ContextMenu.tsx";
 import { GroupedSection } from "../../ui/Grouped.tsx";
+import { LoadOnMount } from "../../ui/LoadOnMount.tsx";
 import { MenuOverlay } from "../../ui/MenuButton.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { confirm } from "../../ui/uikit.ts";
@@ -231,18 +232,21 @@ function SessionList(props: {
             <Fragment key={sessionId}>{row}</Fragment>
           );
         })}
-        {nextCursor === null ? null : (
-          <ActionRow
-            key="more"
-            icon="arrow.down.circle"
-            title={m(msg("Load more"))}
-            busyTitle={m(msg("Loading…"))}
-            busy={loading}
-            spinner
-            onPress={() => load(nextCursor)}
-          />
-        )}
       </GroupedSection>
+      {nextCursor === null ? null : (
+        <LoadOnMount key={`more:${nextCursor}`} onLoad={() => load(nextCursor)}>
+          <GroupedSection>
+            <ActionRow
+              icon="arrow.down.circle"
+              title={m(msg("Load more"))}
+              busyTitle={m(msg("Loading…"))}
+              busy={loading}
+              spinner
+              onPress={() => load(nextCursor)}
+            />
+          </GroupedSection>
+        </LoadOnMount>
+      )}
     </SettingsPage>
   );
 }

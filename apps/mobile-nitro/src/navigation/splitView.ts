@@ -12,6 +12,8 @@ export {
   FILE_INSPECTOR_MIN_VIEWPORT_WIDTH,
   getTabSplitController,
   getTabSplitLayout,
+  INSPECTOR_MIN_DETAIL_WIDTH,
+  inspectorColumnWidth,
   openInspectorVisibility,
   reconcileInspectorVisibility,
   reconcileMountedInspectorPanes,
@@ -20,6 +22,8 @@ export {
   selectSplitDetail,
   shouldAutoRevealInspector,
   shouldHideComposeTabBar,
+  showsHomeSidebar,
+  showsInspectorColumn,
   subscribeTabSplitLayout,
   supportsInspectorColumn,
   unregisterTabSplitController,
@@ -54,6 +58,12 @@ export interface SplitInspectorConfig {
    * the enclosing split navigator.
    */
   readonly revision?: string | number;
+  /** The active pane is a list of short lines, which has a column also on an unfolded phone held upright. */
+  readonly readsNarrow?: boolean;
+  /** The column is open whenever this route is on screen, without being asked for, until `onClose`. */
+  readonly isKeptOpen?: boolean;
+  /** The user closed the inspector. It is not told when the sidebar only takes its place. */
+  readonly onClose?: () => void;
 }
 
 export interface SplitInspectorRegistry {
@@ -74,9 +84,12 @@ export interface InspectorPaneHandle {
 }
 
 export const SplitRoleContext = createContext<SplitRole | null>(null);
+/** Whether this is in the second sidebar, the one that a finger pulls in (SidebarDrawer). */
+export const SidebarDrawerContext = createContext<"open" | "closed" | null>(null);
 export const SplitInspectorRegistryContext = createContext<SplitInspectorRegistry | null>(null);
 export const InspectorPaneContext = createContext<InspectorPaneHandle | null>(null);
 export const InspectorColumnSupportedContext = createContext<boolean>(false);
+export const ListColumnSupportedContext = createContext<boolean>(false);
 
 /** Reads the enclosing split navigator's layout without throwing outside a split navigator. */
 export function useOptionalSplitView(): SplitView | null {
@@ -86,6 +99,23 @@ export function useOptionalSplitView(): SplitView | null {
 /** Reads whether this screen is rendered in the sidebar, detail column, inspector, or sheet. */
 export function useSplitRole(): SplitRole | null {
   return useContext(SplitRoleContext);
+}
+
+/**
+ * Closes a sidebar that floats over the detail, as on an unfolded phone held upright. It closes by
+ * itself for another detail. A list calls this for its rows, one of which may be open already.
+ */
+export function useCloseFloatingSidebar(): () => void {
+  const split = useOptionalSplitView();
+  return () => {
+    if (split?.displayMode === "sidebarOverDetail") split.hideSidebar();
+  };
+}
+
+/** Whether anything of the sidebar that this is in shows. One that iOS hides counts as focused. */
+export function useIsSidebarShown(): boolean {
+  const split = useOptionalSplitView();
+  return split !== null && !split.isCollapsed && split.displayMode !== "detailOnly";
 }
 
 /** Whether the enclosing split navigator currently shows sidebar and detail side by side. */
@@ -107,6 +137,13 @@ export function useCanUseSplitInspector(): boolean {
     return false;
   }
   return columnSupported;
+}
+
+/** The same for a list of short lines, which also has room for one from 600pt. */
+export function useCanUseListColumn(): boolean {
+  const role = useSplitRole();
+  const columnSupported = useContext(ListColumnSupportedContext);
+  return role === "detail" && columnSupported;
 }
 
 /**

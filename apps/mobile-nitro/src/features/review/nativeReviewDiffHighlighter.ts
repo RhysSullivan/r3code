@@ -1,5 +1,9 @@
 // Copied from apps/mobile's features/diffs/nativeReviewDiffHighlighter.ts, without its tracing.
-import { tokenizeCode, type HighlightScheme, type TokenizedCode } from "../../lib/highlights.ts";
+import type {
+  HighlightScheme,
+  TokenizedCode,
+} from "@t3tools/client-runtime/work-log/code-highlighter";
+import { tokenizeCode } from "../../lib/highlights.ts";
 import type {
   NativeReviewDiffFile,
   NativeReviewDiffRow,

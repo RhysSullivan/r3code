@@ -23,6 +23,7 @@ const SETTINGS_ROUTE_ROW_ID: Readonly<
   Environment: "environments",
   AddEnvironment: "environments",
   LinkEnvironment: "environments",
+  LinkSeveral: "environments",
   LinkedEnvironments: "environments",
   EnvironmentRoute: "environments",
   EnvironmentDiagnosis: "environments",
@@ -44,6 +45,8 @@ const SETTINGS_ROUTE_ROW_ID: Readonly<
   VoiceAdvanced: "voice",
   VoiceModels: "voice",
   CloudVoice: "voice",
+  ReadAloudProvider: "voice",
+  ReadAloudChoice: "voice",
   Providers: "providers",
   ProviderEnvironments: "providers",
   Provider: "providers",
@@ -124,6 +127,9 @@ export function selectedSettingsRowId(detail: SelectedSplitDetail | null): strin
     return typeof detail.params.page === "string" && SERVER_SETTINGS_PAGES.has(detail.params.page)
       ? detail.params.page
       : null;
+  }
+  if (detail.name === "OverflowChats" && typeof detail.params.page === "string") {
+    return `overflow-${detail.params.page}`;
   }
   if (Object.hasOwn(SETTINGS_ROUTE_ROW_ID, detail.name)) {
     return SETTINGS_ROUTE_ROW_ID[detail.name as keyof typeof SETTINGS_ROUTE_ROW_ID];

@@ -24,6 +24,7 @@ import {
   filePreviewKind,
   hostPreviewMimeTypeFromExtension,
 } from "@t3tools/shared/filePreview";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { msg, part, plural } from "gt-i18n";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { ScrollView, ScrollViewContent, Text, TextInput, View } from "nitro-ui-renderer";
@@ -38,8 +39,13 @@ import { ImageGalleryView } from "../../ui/ImageGalleryView.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useListBottomPadding, useUnadjustedBottomInset } from "../../ui/bottomInsets.ts";
+import { useSafeArea } from "../../ui/safeArea.ts";
 import { useTheme } from "../../ui/theme.ts";
-import { shareFile, shareUrl } from "../../ui/uikit.ts";
+import { serverEnvironment } from "../../state/server.ts";
+import { useOptionalAtomValue } from "../../state/optionalAtom.ts";
+import { composerDraftKey } from "../../state/threadRun.ts";
+import { shareFile, shareUrl, showAlert } from "../../ui/uikit.ts";
+import { addZipEntryToDraft } from "./addZipEntryToDraft.ts";
 import { ListMessage } from "../forge/ForgeUI.tsx";
 import { Markdown } from "../markdown/Markdown.tsx";
 import { DelimitedFilePreview } from "./DelimitedFilePreview.tsx";
@@ -147,6 +153,8 @@ export function ZipArchiveView(props: {
   readonly name: string;
   readonly url: string | null;
   readonly sizeBytes?: number;
+  /** The chat an entry can be added to. */
+  readonly threadRef?: ScopedThreadRef;
 }) {
   const [revision, setRevision] = useState(0);
   const [loadAnyway, setLoadAnyway] = useState(false);
@@ -161,6 +169,7 @@ export function ZipArchiveView(props: {
       limit={loadAnyway ? Infinity : ARCHIVE_MAX_BYTES}
       onLoadAnyway={() => setLoadAnyway(true)}
       onRetry={() => setRevision((value) => value + 1)}
+      {...(props.threadRef ? { threadRef: props.threadRef } : {})}
     />
   );
 }
@@ -173,6 +182,7 @@ function ZipArchiveSession(props: {
   readonly onLoad: () => void;
   readonly onLoadAnyway: () => void;
   readonly onRetry: () => void;
+  readonly threadRef?: ScopedThreadRef;
 }) {
   const theme = useTheme();
   const m = useMessages();
@@ -291,6 +301,7 @@ function ZipArchiveSession(props: {
     return (
       <ZipEntryPreview
         archiveName={props.name}
+        threadRef={props.threadRef}
         entry={selectedEntry}
         onBack={() => setSelectedEntry(null)}
       />
@@ -536,6 +547,7 @@ function ZipArchiveSession(props: {
 
 function ZipEntryPreview(props: {
   readonly archiveName: string;
+  readonly threadRef: ScopedThreadRef | undefined;
   readonly entry: ZipEntry;
   readonly onBack: () => void;
 }) {
@@ -546,6 +558,31 @@ function ZipEntryPreview(props: {
   const markdownBottomPadding = useListBottomPadding(16);
   const imageBottomInset = useUnadjustedBottomInset();
   const [rendered, setRendered] = useState(true);
+  // This header is a plain view, so nothing insets it below the navigation bar for us.
+  const { top } = useSafeArea("top");
+  const config = useOptionalAtomValue(
+    props.threadRef ? serverEnvironment.configValueAtom(props.threadRef.environmentId) : null,
+  );
+  const canAddToChat =
+    props.threadRef !== undefined && config?.environment.capabilities.fileAttachments !== undefined;
+  const [adding, setAdding] = useState<"idle" | "adding" | "added">("idle");
+  const addToChat = () => {
+    const threadRef = props.threadRef;
+    if (!threadRef) return;
+    setAdding("adding");
+    const failed = (message: string) => {
+      setAdding("idle");
+      void showAlert(m(msg("Could not add file to chat")), message);
+    };
+    void addZipEntryToDraft({
+      entry,
+      key: composerDraftKey(threadRef),
+      environmentId: threadRef.environmentId,
+    }).then(
+      (problem) => (problem === null ? setAdding("added") : failed(problem)),
+      () => failed(m(msg("Please try again."))),
+    );
+  };
   const kind = filePreviewKind({ name: entry.name, mimeType: entry.mimeType });
   const isSvg = /\.svg$/i.test(entry.name) || entry.mimeType === "image/svg+xml";
   const isText = kind === "text" || kind === "markdown" || kind === "html" || isSvg;
@@ -566,11 +603,10 @@ function ZipEntryPreview(props: {
   const hasRenderedMode = kind === "markdown" || table !== null || isSvg;
 
   return (
-    <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
+    <View layout={{ flex: 1, paddingTop: top }} style={{ background: theme.screen }}>
+      {/* The buttons get their own row: beside them a folded phone has no room for the name. */}
       <View
         layout={{
-          flexDirection: "row",
-          alignItems: "center",
           gap: 8,
           paddingLeft: 12,
           paddingRight: 12,
@@ -579,39 +615,52 @@ function ZipEntryPreview(props: {
         }}
         style={{ background: theme.groupedCard }}
       >
-        <Button label={m(msg("Back"))} tone="text" compact onPress={props.onBack} />
-        <View layout={{ flex: 1 }}>
-          <Text
-            fontSize={14}
-            fontWeight="medium"
-            color={theme.foreground}
-            numberOfLines={1}
-            iosRenderer="label"
-          >
-            {entry.name}
-          </Text>
-          <Text fontSize={11} color={theme.muted} numberOfLines={1} iosRenderer="label">
-            {`${props.archiveName} · ${formatAttachmentSize(entry.sizeBytes, m, locale)}`}
-          </Text>
+        <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <Button label={m(msg("Back"))} tone="text" compact onPress={props.onBack} />
+          <View layout={{ flex: 1 }}>
+            <Text
+              fontSize={14}
+              fontWeight="medium"
+              color={theme.foreground}
+              numberOfLines={1}
+              iosRenderer="label"
+            >
+              {entry.name}
+            </Text>
+            <Text fontSize={11} color={theme.muted} numberOfLines={1} iosRenderer="label">
+              {`${props.archiveName} · ${formatAttachmentSize(entry.sizeBytes, m, locale)}`}
+            </Text>
+          </View>
         </View>
-        {hasRenderedMode ? (
+        <View layout={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+          {hasRenderedMode ? (
+            <Button
+              label={
+                rendered
+                  ? m(msg({ context: "file view mode, raw source text" })`Source`)
+                  : m(msg({ context: "file view mode" })`Preview`)
+              }
+              tone="secondary"
+              compact
+              onPress={() => setRendered((current) => !current)}
+            />
+          ) : null}
+          {canAddToChat ? (
+            <Button
+              label={adding === "added" ? m(msg("Added")) : m(msg("Add to chat"))}
+              tone="secondary"
+              compact
+              disabled={adding !== "idle"}
+              onPress={addToChat}
+            />
+          ) : null}
           <Button
-            label={
-              rendered
-                ? m(msg({ context: "file view mode, raw source text" })`Source`)
-                : m(msg({ context: "file view mode" })`Preview`)
-            }
+            label={m(msg("Share"))}
             tone="secondary"
             compact
-            onPress={() => setRendered((current) => !current)}
+            onPress={() => void shareFile(entry.bytes, entry.name)}
           />
-        ) : null}
-        <Button
-          label={m(msg("Share"))}
-          tone="secondary"
-          compact
-          onPress={() => void shareFile(entry.bytes, entry.name)}
-        />
+        </View>
       </View>
       <View layout={{ height: 1 }} style={{ background: theme.border }} />
 

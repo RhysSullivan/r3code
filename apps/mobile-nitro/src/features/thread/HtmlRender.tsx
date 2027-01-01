@@ -37,7 +37,7 @@ import { type PostToPage, WebView } from "../../ui/WebView.tsx";
 import { useTimelineEmbedWidth } from "./embedWidth.ts";
 import { useHtmlRenderTheme } from "./htmlRenderTheme.ts";
 
-const ROW_BOTTOM_MARGIN = 8;
+const HTML_RENDER_ROW = { paddingLeft: 16, paddingRight: 16, marginBottom: 8 } as const;
 const ACTION_ROW_HEIGHT = 32;
 const FULL_SCREEN_GUTTER = 16;
 
@@ -312,6 +312,8 @@ export function TimelineHtmlRender(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly render: HtmlRenderReference;
+  /** Under a message's text, whose row already has the side padding. */
+  readonly inMessage?: boolean;
 }) {
   const theme = useTheme();
   const m = useMessages();
@@ -322,7 +324,7 @@ export function TimelineHtmlRender(props: {
   const resource = htmlRenderResource(attachmentId, title);
   const page = useHtmlRenderPage(props.environmentId, resource);
   return (
-    <View layout={{ paddingLeft: 16, paddingRight: 16, marginBottom: ROW_BOTTOM_MARGIN }}>
+    <View layout={props.inMessage ? {} : HTML_RENDER_ROW}>
       <View
         layout={{
           height: ACTION_ROW_HEIGHT,

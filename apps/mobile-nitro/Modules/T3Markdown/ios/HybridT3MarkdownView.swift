@@ -107,6 +107,47 @@ final class HybridT3MarkdownView: HybridT3MarkdownViewSpec {
     }
   }
 
+  var highlightsJson: String = "" {
+    didSet {
+      guard highlightsJson != oldValue else { return }
+      view.applyHighlightsJSON(highlightsJson)
+    }
+  }
+
+  var nestedCodeJson: String = "" {
+    didSet {
+      guard nestedCodeJson != oldValue else { return }
+      view.applyNestedCodeJSON(nestedCodeJson)
+    }
+  }
+
+  func renderedText() throws -> String {
+    view.renderedTextJSON
+  }
+
+  func setOnHighlightLayout(listener: (any Callback<(Double, Double), Void>)?) throws {
+    view.onHighlightLayout = listener.map { listener in
+      { y, height in listener.callAndForget(y, height) }
+    }
+  }
+
+  func setOnTextPress(listener: (any Callback<(Double, String), Void>)?) throws {
+    view.onTextPress = listener.map { listener in { text, index in listener.callAndForget(index, text) } }
+  }
+
+  func setOnReadFromSelection(label: String, listener: (any Callback<(Double, String), Void>)?) throws {
+    view.readFromSelectionLabel = label
+    view.onReadFromSelection = listener.map { listener in
+      { text, start in listener.callAndForget(start, text) }
+    }
+  }
+
+  func setOnSelectionCopy(listener: (any Callback<(String, String), Void>)?) throws {
+    view.onSelectionCopy = listener.map { listener in
+      { text, format in listener.callAndForget(text, format) }
+    }
+  }
+
   func setOnLayoutInvalidated(listener: (any Callback<(), Void>)?) throws {
     layoutListener = listener
   }

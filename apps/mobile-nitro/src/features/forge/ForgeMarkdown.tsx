@@ -36,7 +36,7 @@ import { Pressable } from "../../ui/Pressable.tsx";
 import { imageLoaderFor } from "../../ui/RemoteImage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import type { ImageGalleryItem } from "../files/FilePreviews.tsx";
-import { VideoFilePreview } from "../files/VideoFilePreview.tsx";
+import { InlineVideo } from "../files/InlineVideo.tsx";
 import { Markdown, type MarkdownImage } from "../markdown/Markdown.tsx";
 import { markdownReferenceDefinitions } from "../markdown/markdownDocument.ts";
 import { useTimelineEmbedWidth } from "../thread/embedWidth.ts";
@@ -228,7 +228,7 @@ function ForgeMediaAttachment(props: {
   if (kind === "video") {
     const mimeType =
       videoMimeType({ name: props.url.split(/[?#]/)[0] ?? props.url, mimeType: "" }) ?? "video/mp4";
-    return <VideoFilePreview url={media.uri} inline media={{ name, mimeType }} />;
+    return <InlineVideo identity={props.url} url={media.uri} media={{ name, mimeType }} />;
   }
 
   return (

@@ -43,6 +43,10 @@ final class HybridComposerEditorView: HybridComposerEditorViewSpec {
     didSet { view.textView.maxInputChars = maxInputChars > 0 ? Int(maxInputChars) : Int.max }
   }
 
+  var clipboardFragment = "" {
+    didSet { view.textView.clipboardFragment = clipboardFragment }
+  }
+
   func readDocument() throws -> ComposerEditorState {
     view.currentState()
   }
@@ -92,6 +96,12 @@ final class HybridComposerEditorView: HybridComposerEditorViewSpec {
 
   func setOnPasteText(listener: (any Callback<(String, ComposerEditorState), Void>)?) throws {
     view.onPasteText = listener
+  }
+
+  func setOnPasteContext(
+    listener: (any Callback<(String, String, String, ComposerEditorState), Void>)?
+  ) throws {
+    view.onPasteContext = listener
   }
 
   func setOnChipPress(listener: (any Callback<(String, Double, Double), Void>)?) throws {
@@ -225,8 +235,9 @@ final class ComposerTextView: UITextView {
   private static let stalePastedImageAge: TimeInterval = 60 * 60
 
   var onPasteImages: (([String], Bool, Bool) -> Void)?
-  private var pendingImageLoads = 0
   var onPasteText: ((String) -> Void)?
+  var onPasteContext: ((ContextClipboard.Contents) -> Void)?
+  var clipboardFragment = ""
   var onSubmit: ((Bool) -> Void)?
   var textPasteThresholdBytes = 0
   var maxInputChars = Int.max
@@ -308,7 +319,9 @@ final class ComposerTextView: UITextView {
     guard isEditable else { return false }
     // UIKit checks canPaste before forwarding a drag to UITextDropDelegate.
     if !itemProviders.isEmpty,
-      itemProviders.allSatisfy({ $0.canLoadObject(ofClass: UIImage.self) })
+      itemProviders.allSatisfy({
+        $0.canLoadObject(ofClass: UIImage.self) || ComposerFileDrop.fileType(of: $0) != nil
+      })
     {
       return true
     }
@@ -329,6 +342,11 @@ final class ComposerTextView: UITextView {
   override func paste(_ sender: Any?) {
     guard isEditable else { return }
     let pasteboard = UIPasteboard.general
+    let context = ContextClipboard.read()
+    if context.hasContext, let onPasteContext {
+      onPasteContext(context)
+      return
+    }
     let providers = pasteboard.itemProviders
     // A file copied beside separate text items pastes the text, so the text is never dropped.
     let pastesFiles = providers.allSatisfy {
@@ -346,7 +364,8 @@ final class ComposerTextView: UITextView {
       let urls = images.compactMap { $0.pngData() }.compactMap {
         Self.writeTemporaryImage($0, fileExtension: "png")
       }
-      onPasteImages?(urls, pendingImageLoads > 0, urls.count != images.count)
+      onPasteImages?([], true, false)
+      onPasteImages?(urls, false, urls.count != images.count)
       return
     }
     // pasteboard.string is only the first item; super.paste inserts every text item.
@@ -354,6 +373,13 @@ final class ComposerTextView: UITextView {
       shouldInterceptTextPaste(text)
     {
       onPasteText?(text)
+      return
+    }
+    // read() sees only the first item; the system's paste keeps every item of a longer pasteboard.
+    if !bypassTextPasteInterception, pasteboard.numberOfItems == 1, context.hasThreadLink,
+      let onPasteContext
+    {
+      onPasteContext(context)
       return
     }
     super.paste(sender)
@@ -400,7 +426,7 @@ final class ComposerTextView: UITextView {
 
   override func copy(_ sender: Any?) {
     guard selectedRange.length > 0 else { return super.copy(sender) }
-    UIPasteboard.general.string = serializedText(in: selectedRange)
+    ContextClipboard.write(text: serializedText(in: selectedRange), fragment: clipboardFragment)
   }
 
   override func cut(_ sender: Any?) {
@@ -409,10 +435,11 @@ final class ComposerTextView: UITextView {
     replaceDisplayRange(selectedRange)
   }
 
-  func loadAttachments(from providers: [NSItemProvider]) {
+  /// `fileTypes` names the type of each provider that is a file whatever else it offers.
+  func loadAttachments(from providers: [NSItemProvider], fileTypes: [UTType?]? = nil) {
     guard !providers.isEmpty else { return }
-    pendingImageLoads += 1
-    onPasteImages?([], true, false)
+    let deliver = onPasteImages
+    deliver?([], true, false)
     let group = DispatchGroup()
     let lock = NSLock()
     var images = [(data: Data, fileExtension: String)?](repeating: nil, count: providers.count)
@@ -420,9 +447,8 @@ final class ComposerTextView: UITextView {
     for (index, provider) in providers.enumerated() {
       group.enter()
       // An image that also offers a file representation stays one image.
-      if !provider.canLoadObject(ofClass: UIImage.self),
-        let type = Self.pastedFileType(of: provider)
-      {
+      let isImage = provider.canLoadObject(ofClass: UIImage.self)
+      if let type = fileTypes?[index] ?? (isImage ? nil : Self.pastedFileType(of: provider)) {
         let load = { (suggestedName: String?) in
           _ = provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, _ in
             // The provider deletes its file when this handler returns.
@@ -465,14 +491,12 @@ final class ComposerTextView: UITextView {
         loadPNG()
       }
     }
-    group.notify(queue: .main) { [weak self] in
-      guard let self else { return }
-      self.pendingImageLoads -= 1
+    group.notify(queue: .main) {
       // The editor may have locked for a queued send since it accepted this paste.
       let urls = zip(images, files).compactMap { image, file in
         file ?? image.flatMap { Self.writeTemporaryImage($0.data, fileExtension: $0.fileExtension) }
       }
-      self.onPasteImages?(urls, self.pendingImageLoads > 0, urls.count != providers.count)
+      deliver?(urls, false, urls.count != providers.count)
     }
   }
 
@@ -663,8 +687,28 @@ final class ComposerEditorHostView: UIView, UITextViewDelegate, UITextDropDelega
   var onSelectionChange: (any Callback<(ComposerEditorState), Void>)?
   var onFocusChange: (any Callback<(Bool), Void>)?
   var onSubmit: (any Callback<(Bool), Void>)?
-  var onPasteImages: (any Callback<([String], Bool, Bool), Void>)?
+  var onPasteImages: (any Callback<([String], Bool, Bool), Void>)? {
+    didSet {
+      let listener = onPasteImages
+      textView.onPasteImages = { urls, loading, providerFailed in
+        listener?.callAndForget(urls, loading, providerFailed)
+      }
+    }
+  }
   var onPasteText: (any Callback<(String, ComposerEditorState), Void>)?
+  /// Without a listener, copied context pastes as its text.
+  var onPasteContext: (any Callback<(String, String, String, ComposerEditorState), Void>)? {
+    didSet {
+      guard let listener = onPasteContext else {
+        textView.onPasteContext = nil
+        return
+      }
+      textView.onPasteContext = { [weak self] context in
+        guard let self else { return }
+        listener.callAndForget(context.text, context.fragment, context.html, self.currentState())
+      }
+    }
+  }
   var onChipPress: (any Callback<(String, Double, Double), Void>)?
   var onContentSizeChange: (any Callback<(Double, Double, Double), Void>)?
 
@@ -691,9 +735,6 @@ final class ComposerEditorHostView: UIView, UITextViewDelegate, UITextDropDelega
       ] {
         edge.isHidden = true
       }
-    }
-    textView.onPasteImages = { [weak self] urls, loading, providerFailed in
-      self?.onPasteImages?.callAndForget(urls, loading, providerFailed)
     }
     textView.onPasteText = { [weak self] text in
       guard let self else { return }
@@ -937,7 +978,7 @@ final class ComposerEditorHostView: UIView, UITextViewDelegate, UITextDropDelega
           ]))
     }
     // apps/mobile's chip artwork when bundled (release builds), else the SF Symbol stand-in.
-    let asset = chip.iconAsset.isEmpty ? nil : UIImage(named: chip.iconAsset)
+    let asset = chip.iconAsset.isEmpty ? nil : BundledAssets.image(named: chip.iconAsset)
     let icon =
       asset.map { chip.tintsIcon ? $0.withTintColor(color, renderingMode: .alwaysOriginal) : $0 }
       ?? (chip.systemImage.isEmpty
@@ -1123,8 +1164,10 @@ final class ComposerEditorHostView: UIView, UITextViewDelegate, UITextDropDelega
     _ textDroppableView: UIView & UITextDroppable, proposalForDrop drop: UITextDropRequest
   ) -> UITextDropProposal {
     guard textView.isEditable else { return UITextDropProposal(operation: .cancel) }
-    guard droppedImageProviders(in: drop) != nil else { return drop.suggestedProposal }
-    // The composer owns image drops so UIKit does not insert attachments the text can't carry.
+    let providers = drop.dropSession.items.map(\.itemProvider)
+    guard ComposerFileDrop.types(of: providers) != nil || droppedImageProviders(in: drop) != nil
+    else { return drop.suggestedProposal }
+    // The composer owns image and file drops so UIKit does not insert attachments the text can't carry.
     let proposal = UITextDropProposal(operation: .copy)
     proposal.dropAction = .insert
     proposal.dropPerformer = .delegate
@@ -1134,8 +1177,13 @@ final class ComposerEditorHostView: UIView, UITextViewDelegate, UITextDropDelega
   func textDroppableView(
     _ textDroppableView: UIView & UITextDroppable, willPerformDrop drop: UITextDropRequest
   ) {
-    guard textView.isEditable, let providers = droppedImageProviders(in: drop) else { return }
-    textView.loadAttachments(from: providers)
+    guard textView.isEditable else { return }
+    let providers = drop.dropSession.items.map(\.itemProvider)
+    if let types = ComposerFileDrop.types(of: providers) {
+      textView.loadAttachments(from: providers, fileTypes: types)
+    } else if let images = droppedImageProviders(in: drop) {
+      textView.loadAttachments(from: images)
+    }
   }
 
   private func droppedImageProviders(in drop: UITextDropRequest) -> [NSItemProvider]? {

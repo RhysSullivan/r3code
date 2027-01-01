@@ -70,6 +70,15 @@ clearWhenEnvironmentRemoved((environmentId) => {
 const isRegistered = (environmentId: EnvironmentId) =>
   appAtomRegistry.get(environmentCatalog.catalogValueAtom).entries.has(environmentId);
 
+/** Apart from the shared key, a picture's smaller copy is not taken for the original. */
+function imageKey(...args: Parameters<typeof assetImageCacheKey>) {
+  const key = assetImageCacheKey(...args);
+  const [, resource] = args;
+  return key !== undefined && resource._tag === "attachment" && resource.scaled
+    ? `${key}:scaled`
+    : key;
+}
+
 function assetImage(environmentId: EnvironmentId, key: string, url: string): AssetImage {
   const known = imageByKey.get(key);
   // As by URL, what is not here yet, or is no image, is asked for again with its next URL.
@@ -128,8 +137,7 @@ export function useAssetImageLoader(
   // renders them again when it comes back, which takes a loader before the view asks for one.
   useInspectorPane();
   const asset = state?._tag === "Success" ? state : null;
-  const key =
-    asset === null ? undefined : assetImageCacheKey(environmentId, resource, asset.fileRevision);
+  const key = asset === null ? undefined : imageKey(environmentId, resource, asset.fileRevision);
   const image =
     asset === null || key === undefined ? null : assetImage(environmentId, key, asset.url);
   // Before the next task, so an image that a view has just taken is never freed.

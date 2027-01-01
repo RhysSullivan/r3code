@@ -33,13 +33,17 @@ import {
   pullRequestWatchTaskId,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { formatDuration, formatLiveDuration } from "@t3tools/shared/orchestrationTimingCopy";
-import { terminalOutputPlainText } from "@t3tools/shared/terminalOutput";
 import * as DateTime from "effect/DateTime";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { msg, part, plural } from "gt-i18n";
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
-import { Text, View } from "nitro-ui-renderer";
+import {
+  GestureRecognizerState,
+  PanGestureRecognizer,
+  Text,
+  useRootContext,
+  View,
+} from "nitro-ui-renderer";
 
 import {
   m as mNow,
@@ -49,7 +53,6 @@ import {
 } from "../../i18n/messages.ts";
 import { useElapsedClock } from "../../lib/useSecondClock.ts";
 import type { DetailRoutes } from "../../routes.ts";
-import { orchestrationEnvironment } from "../../state/orchestration.ts";
 import { useReconciledThreadPullRequests } from "../../state/pullRequestObservations.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { environmentServerConfigsAtom } from "../../state/threadList.ts";
@@ -63,8 +66,10 @@ import { GlassSurface } from "../../ui/GlassSurface.tsx";
 import { Icon } from "../../ui/Icon.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
+import { useViewControllerSize } from "../../navigation/createSheetStackNavigator.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
-import { useTheme } from "../../ui/theme.ts";
+import { OutputText } from "../../ui/OutputText.tsx";
+import { colorWithAlpha, useTheme } from "../../ui/theme.ts";
 import { showAlert } from "../../ui/uikit.ts";
 import {
   pullRequestListChecks,
@@ -74,6 +79,8 @@ import {
 import { DiffStats } from "../pull-requests/PullRequestUI.tsx";
 import { resolveSubagentRowPresentation } from "./threadAgentsPresentation.ts";
 import { useLinkedThreadReach } from "./ThreadAgentsScreen.tsx";
+import { commandSpans, LiveCommandOutput } from "./WorkRowDetail.tsx";
+import { openForgePage } from "../../navigation/forgePages.ts";
 
 const REVIEW_LABELS = {
   "changes-requested": msg("Changes requested"),
@@ -82,11 +89,10 @@ const REVIEW_LABELS = {
 } as const;
 
 const NO_TASKS: ReadonlyArray<PendingBackgroundWorkTask> = [];
-const COLLAPSED_WATCHES = 3;
+/** Our fork: every watched pull request shows, so upstream's "Show less" never appears. */
+const COLLAPSED_WATCHES = Infinity;
 const COMMAND_LINES = 4;
 const COMMAND_CHARS = 160;
-const OUTPUT_LINES = 12;
-const OUTPUT_CHARS = 2000;
 
 function usePendingBackgroundWork(threadRef: ScopedThreadRef, resolve: MessageResolver) {
   const tasks = useAtomValue(
@@ -151,21 +157,6 @@ function backgroundWorkSections(input: {
 }
 
 type Sections = ReturnType<typeof backgroundWorkSections>;
-
-/**
- * The last `lines` lines as plain text, bounded so one endless line cannot fill the sheet. Only
- * those lines are stripped of escapes, so a chunk does not cost the whole buffer.
- */
-function commandOutputTail(text: string, lines: number) {
-  let end = text.length;
-  while (end > 0 && text[end - 1] === "\n") end -= 1;
-  let cut = end;
-  for (let line = 0; line < lines && cut >= 0; line += 1) {
-    cut = cut === 0 ? -1 : text.lastIndexOf("\n", cut - 1);
-  }
-  const plain = terminalOutputPlainText(text.slice(cut + 1, end)).replaceAll("\t", "    ");
-  return { text: plain.slice(-OUTPUT_CHARS), clipped: cut >= 0 || plain.length > OUTPUT_CHARS };
-}
 
 /** Ticks alone, so a running row's clock re-renders nothing around it. */
 function LiveElapsed(props: {
@@ -271,51 +262,68 @@ function AgentRow(props: {
   );
 }
 
-/**
- * A running command's output, live. It alone subscribes, so each chunk re-renders this one text
- * and nothing else in the sheet; unmounting ends the subscription.
- */
+const OUTPUT_LAYOUT = { paddingLeft: 12, paddingRight: 12, paddingTop: 6 } as const;
+const OUTPUT_GRIP_LAYOUT = { alignSelf: "center" } as const;
+const OUTPUT_HEIGHT = 64;
+const OUTPUT_MIN_HEIGHT = 32;
+const OUTPUT_STEP = 32;
+
+/** apps/mobile's ResizableOutput: three lines of a running command, and a grip that shows more. */
 function CommandOutput(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly itemId: TurnItemId;
+  readonly label: string;
 }) {
   const theme = useTheme();
   const m = useMessages();
-  const { monoFont } = useAppearanceTypography();
-  const result = useAtomValue(
-    orchestrationEnvironment.v2.commandOutput({
-      environmentId: props.environmentId,
-      input: { threadId: props.threadId, itemId: props.itemId },
-    }),
+  const { environmentId, threadId, itemId } = props;
+  const max = Math.max(
+    OUTPUT_HEIGHT,
+    Math.floor(useViewControllerSize(useRootContext()).height / 2),
   );
-  const view = AsyncResult.getOrElse(result, () => null);
-  const tail = commandOutputTail(view?.output.text ?? "", OUTPUT_LINES);
-  const text =
-    tail.text !== ""
-      ? view?.output.truncated || tail.clipped
-        ? `…\n${tail.text}`
-        : tail.text
-      : AsyncResult.isFailure(result)
-        ? m(msg("Couldn't load output."))
-        : view === null
-          ? m(msg("Loading output…"))
-          : view.running
-            ? null
-            : m(msg("No output."));
-  return text === null ? null : (
+  const [wanted, setWanted] = useState(OUTPUT_HEIGHT);
+  const height = Math.min(max, wanted);
+  const resize = (next: number) => setWanted(Math.max(OUTPUT_MIN_HEIGHT, Math.min(max, next)));
+  const latest = useRef({ height, resize, start: height });
+  useLayoutEffect(() => {
+    Object.assign(latest.current, { height, resize });
+  });
+  const gestureRecognizers = useMemo(() => {
+    const pan = new PanGestureRecognizer();
+    pan.onPan = (recognizer, view) => {
+      if (recognizer.state === GestureRecognizerState.Began) {
+        latest.current.start = latest.current.height;
+      } else if (recognizer.state === GestureRecognizerState.Changed) {
+        latest.current.resize(latest.current.start + recognizer.translation(view).y);
+      }
+    };
+    return [pan];
+  }, []);
+  return (
     <View>
       <View layout={{ height: 1 }} style={{ background: theme.borderSubtle }} />
-      <Text
-        fontSize={11}
-        lineHeight={16}
-        color={theme.muted}
-        numberOfLines={0}
-        layout={{ marginLeft: 12, marginRight: 12, marginTop: 8, marginBottom: 8 }}
-        {...(monoFont === undefined ? {} : { font: monoFont })}
-      >
-        {text}
-      </Text>
+      <View layout={OUTPUT_LAYOUT}>
+        <LiveCommandOutput
+          environmentId={environmentId}
+          threadId={threadId}
+          itemId={itemId}
+          boxHeight={height}
+        />
+      </View>
+      <View layout={OUTPUT_GRIP_LAYOUT} gestureRecognizers={gestureRecognizers}>
+        {/* Without a drag, as with VoiceOver, a tap makes room for a few more lines. */}
+        <Pressable
+          onPress={() => resize(height + OUTPUT_STEP)}
+          accessibilityTitle={[m(msg("Resize command output")), props.label].join(", ")}
+          layout={{ width: 96, height: 32, alignItems: "center", justifyContent: "center" }}
+        >
+          <View
+            layout={{ width: 36, height: 4 }}
+            style={{ background: colorWithAlpha(theme.muted, 0.4), cornerRadius: 2 }}
+          />
+        </Pressable>
+      </View>
     </View>
   );
 }
@@ -369,9 +377,7 @@ function WorkRow(props: {
           style={{ background: theme.subtle, borderColor: theme.border, cornerRadius: 12 }}
         >
           {command ? (
-            <Pressable
-              disabled={!clipped}
-              onPress={() => setExpanded(!expanded)}
+            <View
               layout={{
                 flexDirection: "row",
                 alignItems: "flex-start",
@@ -382,33 +388,31 @@ function WorkRow(props: {
                 paddingBottom: 8,
               }}
             >
-              <Text fontSize={12} lineHeight={17} color={theme.muted} {...mono}>
+              <Text fontSize={12} lineHeight={18} color={theme.muted} {...mono}>
                 $
               </Text>
               <View layout={{ flex: 1, gap: 4 }}>
-                <Text
-                  fontSize={12}
-                  lineHeight={17}
-                  color={theme.foreground}
-                  numberOfLines={clipped && !expanded ? COMMAND_LINES : 0}
-                  {...mono}
-                >
-                  {command}
-                </Text>
+                <OutputText
+                  spans={commandSpans(command, theme)}
+                  maxHeight={clipped && !expanded ? COMMAND_LINES * 18 : Number.MAX_SAFE_INTEGER}
+                />
                 {clipped ? (
-                  <Text fontSize={12} color={theme.muted}>
-                    {expanded ? m(msg("Show less")) : m(msg("Show more"))}
-                  </Text>
+                  <Pressable onPress={() => setExpanded(!expanded)}>
+                    <Text fontSize={12} color={theme.muted}>
+                      {expanded ? m(msg("Show less")) : m(msg("Show more"))}
+                    </Text>
+                  </Pressable>
                 ) : null}
               </View>
               {showHeader ? null : elapsed}
-            </Pressable>
+            </View>
           ) : null}
           {props.streams && execution?.status === "running" ? (
             <CommandOutput
               environmentId={props.environmentId}
               threadId={pending?.sourceThreadId ?? execution.threadId}
               itemId={execution.id}
+              label={title ?? command.slice(0, 100)}
             />
           ) : null}
         </View>
@@ -610,15 +614,20 @@ export function ThreadBackgroundWorkScreen() {
   const openPullRequest = useCallback(
     (link: ThreadPullRequestLink) => {
       if (projectId === undefined) return;
-      navigation.replace("PullRequest", {
-        environmentId,
-        projectId,
-        fromLinkedList: true,
-        host: link.host,
-        repository: link.repository,
-        number: link.number,
-        title: link.snapshot?.title ?? `#${link.number}`,
-      });
+      openForgePage(
+        navigation,
+        "PullRequest",
+        {
+          environmentId,
+          projectId,
+          fromLinkedList: true,
+          host: link.host,
+          repository: link.repository,
+          number: link.number,
+          title: link.snapshot?.title ?? `#${link.number}`,
+        },
+        "replace",
+      );
     },
     [environmentId, navigation, projectId],
   );

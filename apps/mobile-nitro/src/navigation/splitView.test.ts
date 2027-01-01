@@ -9,6 +9,8 @@ import {
   FILE_INSPECTOR_MIN_VIEWPORT_WIDTH,
   getTabSplitController,
   getTabSplitLayout,
+  INSPECTOR_MIN_DETAIL_WIDTH,
+  inspectorColumnWidth,
   openInspectorVisibility,
   reconcileInspectorVisibility,
   reconcileMountedInspectorPanes,
@@ -17,6 +19,7 @@ import {
   selectSplitDetail,
   shouldAutoRevealInspector,
   shouldHideComposeTabBar,
+  showsInspectorColumn,
   subscribeTabSplitLayout,
   supportsInspectorColumn,
   type TabSplitController,
@@ -498,5 +501,43 @@ describe("inspector visibility state machine", () => {
     const closed = closeInspectorVisibility(portraitSheet);
     expect(closed.showsColumn).toBe(false);
     expect(closed.sheetRouteKey).toBeNull();
+  });
+});
+
+describe("a project's list beside the chats", () => {
+  const phone = { isCollapsed: false, fallback: false, readsNarrow: true } as const;
+
+  it("has a column on the unfolded phone in both directions, where other panes have one only sideways", () => {
+    expect(supportsInspectorColumn({ ...phone, containerWidth: 669 })).toBe(true);
+    expect(supportsInspectorColumn({ ...phone, containerWidth: 951 })).toBe(true);
+    expect(supportsInspectorColumn({ ...phone, readsNarrow: false, containerWidth: 669 })).toBe(
+      false,
+    );
+    expect(supportsInspectorColumn({ ...phone, containerWidth: 599 })).toBe(false);
+    expect(supportsInspectorColumn({ ...phone, isCollapsed: true, containerWidth: 669 })).toBe(
+      false,
+    );
+  });
+
+  it("stays open by itself, and waits for a sidebar that leaves it no room", () => {
+    const kept = { isAskedFor: false, isKeptOpen: true, hasRoomForBoth: false } as const;
+    expect(showsInspectorColumn({ ...kept, displayMode: "detailOnly" })).toBe(true);
+    expect(showsInspectorColumn({ ...kept, displayMode: "sidebarBesideDetail" })).toBe(false);
+    expect(
+      showsInspectorColumn({ ...kept, displayMode: "sidebarBesideDetail", hasRoomForBoth: true }),
+    ).toBe(true);
+    expect(
+      showsInspectorColumn({ ...kept, displayMode: "sidebarBesideDetail", isAskedFor: true }),
+    ).toBe(true);
+  });
+
+  it("steps aside while the sidebar floats over the chat", () => {
+    const floats = { displayMode: "sidebarOverDetail", hasRoomForBoth: false } as const;
+    expect(showsInspectorColumn({ ...floats, isAskedFor: true, isKeptOpen: true })).toBe(false);
+  });
+
+  it("leaves the chat beside it enough room", () => {
+    expect(669 - inspectorColumnWidth(669)).toBeGreaterThanOrEqual(INSPECTOR_MIN_DETAIL_WIDTH);
+    expect(inspectorColumnWidth(951)).toBe(380);
   });
 });

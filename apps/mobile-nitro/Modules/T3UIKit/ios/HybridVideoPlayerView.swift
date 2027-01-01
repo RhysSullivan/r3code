@@ -86,6 +86,8 @@ final class VideoPlayerHostView: UIView {
   private var playbackObservation: NSKeyValueObservation?
   private var endObserver: NSObjectProtocol?
   private var attachedToParent = false
+  /// Where each video was left. A list hands its cells on, and the player goes with them.
+  private static var positions: [URL: CMTime] = [:]
 
   var isMuted = false { didSet { player?.isMuted = isMuted } }
   var isLooping = false
@@ -174,6 +176,8 @@ final class VideoPlayerHostView: UIView {
 
     if autoplay {
       play()
+    } else if let position = Self.positions[url] {
+      newPlayer.seek(to: position)
     }
   }
 
@@ -189,7 +193,16 @@ final class VideoPlayerHostView: UIView {
     player?.pause()
   }
 
+  private func rememberPosition() {
+    guard let item = currentItem, let url = (item.asset as? AVURLAsset)?.url else { return }
+    let position = item.currentTime()
+    let isAtEnd = item.duration.isNumeric && position >= item.duration
+    if Self.positions.count >= 50 { Self.positions.removeAll() }
+    Self.positions[url] = position.isNumeric && position > .zero && !isAtEnd ? position : nil
+  }
+
   private func teardownPlayer() {
+    rememberPosition()
     statusObservation?.invalidate()
     statusObservation = nil
     playbackObservation?.invalidate()

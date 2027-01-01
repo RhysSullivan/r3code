@@ -5,8 +5,10 @@
 #import "ENRMBlockSlotSegmentView.h"
 #import "ENRMBlockquoteContainerView.h"
 #import "ENRMCodeBlockContainerView.h"
+#import "ENRMCodeBlockWrapState.h"
 #import "ENRMDynamicBlockProps.h"
 #import "ENRMFeatureFlags.h"
+#import "ENRMHighlightCoordinator.h"
 #import "ENRMImageAttachment.h"
 #import "ENRMLinkContextMenus.h"
 #import "ENRMLinkPillText.h"
@@ -91,14 +93,14 @@ static id _Nullable T3ParseJSON(NSString *json)
   return data != nil ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
 }
 
-/** The renderer loads signed app icons over HTTP and bundled icons from disk. */
+/** The renderer loads signed icons over HTTP, drawn ones from their data and bundled ones from disk. */
 static NSString *T3IconPath(id name)
 {
   NSString *relative = T3String(name);
   if (relative.length == 0) {
     return @"";
   }
-  if ([relative hasPrefix:@"https://"] || [relative hasPrefix:@"http://"]) {
+  if ([relative hasPrefix:@"https://"] || [relative hasPrefix:@"http://"] || [relative hasPrefix:@"data:"]) {
     return relative;
   }
   static NSString *root;
@@ -519,6 +521,7 @@ static const NSUInteger kT3BlockViewPoolLimit = 3;
   NSMutableArray<UIView *> *_segmentViews;
   NSMutableArray<NSNumber *> *_segmentSignatures;
   ENRMCodeBlockSegment *_pendingCodeBlockSegment;
+  ENRMCodeBlockWrapState *_codeBlockWrapState;
   ENRMStreamingPacer *_pacer;
   NSString *_pacedMarkdown;
   BOOL _streamEnding;
@@ -543,6 +546,11 @@ static const NSUInteger kT3BlockViewPoolLimit = 3;
   CGFloat _lastViewportScrollY;
   BOOL _viewportSettled;
   BOOL _needsSegmentViewportSync;
+  // Only made once something in this view is highlighted or its shown text is asked for.
+  ENRMHighlightCoordinator *_highlightCoordinator;
+  NSString *_highlightsJSON;
+  NSString *_nestedCodeJSON;
+  NSDictionary<NSString *, NSArray<NSDictionary *> *> *_nestedCodeTokens;
 }
 
 static void *kT3MarkdownGeometryContext = &kT3MarkdownGeometryContext;
@@ -574,6 +582,8 @@ static ENRMAccessibilityLabels *T3MarkdownAccessibilityLabels()
   dispatch_once(&once, ^{
     labels = [[ENRMAccessibilityLabels alloc] init];
     labels.tableRow = @"{content}";
+    labels.codeBlockWrap = @"Wrap lines";
+    labels.codeBlockUnwrap = @"Disable line wrap";
   });
   return labels;
 }
@@ -679,6 +689,9 @@ static void T3UpdateNestedViewports(UIView *view, ENRMVisibleArea *area, BOOL fo
     _linksJSON = @"";
     _linkMenusJSON = @"";
     _linkMenuItemIds = @{};
+    _highlightsJSON = @"";
+    _nestedCodeJSON = @"";
+    _nestedCodeTokens = @{};
     _blockSlotsJSON = @"";
     _parser = [[ENRMMarkdownParser alloc] init];
     _flags = [ENRMMd4cFlags defaultFlags];
@@ -699,6 +712,27 @@ static void T3UpdateNestedViewports(UIView *view, ENRMVisibleArea *area, BOOL fo
     _visibleArea = [[ENRMVisibleArea alloc] initWithView:self onChange:^{ [weakSelf updateDrawnSegmentsFromScroll]; }];
     _segmentViews = [NSMutableArray array];
     _segmentSignatures = [NSMutableArray array];
+    _codeBlockWrapState = [[ENRMCodeBlockWrapState alloc]
+        initWithCodeBlockViews:^{
+          NSMutableArray<ENRMCodeBlockContainerView *> *views = [NSMutableArray array];
+          T3NitroMarkdownView *strongSelf = weakSelf;
+          if (strongSelf != nil) {
+            ENRMCollectCodeBlockViews(strongSelf->_segmentViews, views);
+          }
+          return views;
+        }
+        onHeightChanged:^{
+          T3NitroMarkdownView *strongSelf = weakSelf;
+          if (strongSelf == nil) {
+            return;
+          }
+          strongSelf->_segmentLayoutWidth = 0;
+          strongSelf->_needsSegmentViewportSync = YES;
+          [strongSelf setNeedsLayout];
+          if (strongSelf.onContentSizeInvalidated) {
+            strongSelf.onContentSizeInvalidated();
+          }
+        }];
     _layoutDirection = UIApplication.sharedApplication.userInterfaceLayoutDirection ==
                                UIUserInterfaceLayoutDirectionRightToLeft
                            ? NSWritingDirectionRightToLeft
@@ -826,6 +860,9 @@ static void T3VisitQuoteText(NSArray<UIView *> *views, id<UITextViewDelegate> de
     }
     text.visibleArea = _visibleArea;
     text.textView.delegate = self;
+    text.onSelectionCopy = ^(NSString *copied, NSString *format, NSRange range, NSString *markdown) {
+      [weakSelf emitSelectionCopy:copied format:format];
+    };
     T3BindTextTapRecognizer(text, self, @selector(textTapped:));
     [self configureStreamingEffectsOfTextSegment:text];
   } else if ([view isKindOfClass:[TableContainerView class]]) {
@@ -842,6 +879,7 @@ static void T3VisitQuoteText(NSArray<UIView *> *views, id<UITextViewDelegate> de
     if (codeBlock.config != _config) {
       codeBlock.config = _config;
     }
+    codeBlock.accessibilityLabels = T3MarkdownAccessibilityLabels();
     codeBlock.dynamicProps = _dynamicBlockProps;
     codeBlock.onCopyPress = ^(NSString *code, NSString *language) {
       T3CopyText(code);
@@ -853,6 +891,10 @@ static void T3VisitQuoteText(NSArray<UIView *> *views, id<UITextViewDelegate> de
       quote.config = _config;
     }
     quote.accessibilityLabels = T3MarkdownAccessibilityLabels();
+    quote.onSelectionCopy = ^(NSString *copied, NSString *format, NSRange range, NSString *markdown) {
+      [weakSelf emitSelectionCopy:copied format:format];
+    };
+    quote.onTextPress = ^(NSInteger index, NSString *text) { [weakSelf emitTextPress:text index:index]; };
     T3VisitQuoteText(quote.segmentViews, self);
     quote.dynamicProps = _dynamicBlockProps;
     quote.onLinkPress = ^(NSString *url) { [weakSelf emitLinkPress:url]; };
@@ -888,6 +930,7 @@ static void T3VisitQuoteText(NSArray<UIView *> *views, id<UITextViewDelegate> de
     EnrichedMarkdownInternalText *text = (EnrichedMarkdownInternalText *)view;
     text.visibleArea = nil;
     text.textView.delegate = nil;
+    text.onSelectionCopy = nil;
     T3BindTextTapRecognizer(text, nil, NULL);
     ENRMMarkdownTextView *textView = (ENRMMarkdownTextView *)text.textView;
     [textView.streamingEffects reset];
@@ -899,12 +942,15 @@ static void T3VisitQuoteText(NSArray<UIView *> *views, id<UITextViewDelegate> de
   } else if ([view isKindOfClass:[ENRMCodeBlockContainerView class]]) {
     ENRMCodeBlockContainerView *codeBlock = (ENRMCodeBlockContainerView *)view;
     codeBlock.onCopyPress = nil;
+    codeBlock.onWrapToggle = nil;
   } else if ([view isKindOfClass:[ENRMBlockquoteContainerView class]]) {
     ENRMBlockquoteContainerView *quote = (ENRMBlockquoteContainerView *)view;
     T3VisitQuoteText(quote.segmentViews, nil);
     quote.onLinkPress = nil;
     quote.onImagePress = nil;
     quote.onCopyPress = nil;
+    quote.onSelectionCopy = nil;
+    quote.onTextPress = nil;
   }
 #if ENRICHED_MARKDOWN_MATH
   else if ([view isKindOfClass:[ENRMMathContainerView class]]) {
@@ -916,6 +962,10 @@ static void T3VisitQuoteText(NSArray<UIView *> *views, id<UITextViewDelegate> de
 
 - (void)stashCurrentSegmentsInWarmCache
 {
+  // Wrapped blocks are laid out for this view's user only.
+  if (_codeBlockWrapState.indices.count > 0) {
+    return;
+  }
   if (_style == nil || _renderedWasStreaming || _activeBlockSlotIds.count > 0 || _renderedDocKey.length == 0 ||
       _segmentViews.count == 0 || _segmentLayoutWidth <= 0) {
     return;
@@ -1218,6 +1268,20 @@ static void T3VisitQuoteText(NSArray<UIView *> *views, id<UITextViewDelegate> de
   }
 }
 
+- (void)emitTextPress:(NSString *)text index:(NSUInteger)index
+{
+  if (_onTextPress) {
+    _onTextPress(text, index);
+  }
+}
+
+- (void)emitSelectionCopy:(NSString *)text format:(NSString *)format
+{
+  if (_onSelectionCopy) {
+    _onSelectionCopy(text, format);
+  }
+}
+
 - (void)emitTaskListItemPress:(NSInteger)index checked:(BOOL)checked text:(NSString *)text
 {
   if (_onTaskListItemPress) {
@@ -1228,6 +1292,8 @@ static void T3VisitQuoteText(NSArray<UIView *> *views, id<UITextViewDelegate> de
 - (void)textTapped:(ENRMTapRecognizer *)recognizer
 {
   UITextView *textView = (UITextView *)recognizer.view;
+  // Read before the link check below clears the selection.
+  const BOOL hadSelection = textView.selectedRange.length > 0;
   if (!_streaming &&
       handleTaskListTapWithSharedLogic(
           textView, recognizer, &self->_markdown, self->_config,
@@ -1260,6 +1326,13 @@ static void T3VisitQuoteText(NSArray<UIView *> *views, id<UITextViewDelegate> de
     NSDictionary<NSString *, NSString *> *image = imageAtTapLocation(textView, recognizer);
     if (image) {
       [self emitImagePress:image[@"url"]];
+      return;
+    }
+  }
+  if (_onTextPress && !hadSelection) {
+    NSUInteger index = textPressIndexAtTapLocation(textView, recognizer);
+    if (index != NSNotFound) {
+      [self emitTextPress:textView.attributedText.string index:index];
     }
   }
 }
@@ -1440,12 +1513,16 @@ static void T3AppendCitationText(NSArray<UIView *> *views, NSMutableString *text
       .copyImageUrlPluralTemplates = nil,
   };
   NSString *markdown = extractMarkdownFromAttributedString(textView.attributedText, range);
-  UIMenu *menu = buildEditMenuForSelection(textView.attributedText, range, markdown, _config, suggestedActions, nil,
-                                            menuConfig, nil);
+  __weak UITextView *selected = textView;
+  __weak T3NitroMarkdownView *weakSelf = self;
+  UIMenu *menu = buildEditMenuForSelection(
+      textView.attributedText, range, markdown, _config, suggestedActions, nil, menuConfig,
+      ^(NSString *copied, NSString *format, NSRange copiedRange, NSString *copiedMarkdown) {
+        [weakSelf emitSelectionCopy:copied format:format];
+      });
+  NSMutableArray<UIAction *> *added = [NSMutableArray array];
   if (_onCite && range.length > 0) {
-    __weak UITextView *selected = textView;
-    __weak T3NitroMarkdownView *weakSelf = self;
-    UIAction *cite = [UIAction actionWithTitle:_citeLabel image:[UIImage systemImageNamed:@"quote.bubble"]
+    [added addObject: [UIAction actionWithTitle:_citeLabel image:[UIImage systemImageNamed:@"quote.bubble"]
                                     identifier:nil handler:^(__unused UIAction *action) {
       T3NitroMarkdownView *owner = weakSelf;
       UITextView *leaf = selected;
@@ -1454,7 +1531,21 @@ static void T3AppendCitationText(NSArray<UIView *> *views, NSMutableString *text
       NSRange selection = NSMakeRange(NSNotFound, 0);
       T3AppendCitationText(owner->_segmentViews, text, leaf, &selection);
       if (selection.length > 0) owner.onCite(text, selection.location, NSMaxRange(selection));
-    }];
+    }]];
+  }
+  if (_onReadFromSelection && range.length > 0) {
+    [added addObject:[UIAction actionWithTitle:_readFromSelectionLabel
+                                         image:[UIImage systemImageNamed:@"speaker.wave.2"]
+                                    identifier:nil
+                                       handler:^(__unused UIAction *action) {
+      T3NitroMarkdownView *owner = weakSelf;
+      UITextView *leaf = selected;
+      if (!owner.onReadFromSelection || !leaf || NSMaxRange(range) > leaf.textStorage.length) return;
+      owner.onReadFromSelection([leaf.attributedText.string substringWithRange:range], range.location);
+      leaf.selectedTextRange = nil;
+    }]];
+  }
+  if (added.count > 0) {
     // Enriched Markdown puts Copy in the standard edit group, or first at the root without that group.
     NSMutableArray<UIMenuElement *> *items = [menu.children mutableCopy];
     for (NSUInteger i = 0; i < items.count; i++) {
@@ -1466,11 +1557,12 @@ static void T3AppendCitationText(NSArray<UIView *> *views, NSMutableString *text
           ^BOOL(UIMenuElement *item, __unused NSUInteger idx, __unused BOOL *stop) {
             return [item isKindOfClass:UIAction.class] && [item.title isEqualToString:copyLabel];
           }];
-      [children insertObject:cite atIndex:copyIndex == NSNotFound ? children.count : copyIndex + 1];
+      const NSUInteger at = copyIndex == NSNotFound ? children.count : copyIndex + 1;
+      [children insertObjects:added atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(at, added.count)]];
       items[i] = [group menuByReplacingChildren:children];
       return [menu menuByReplacingChildren:items];
     }
-    [items insertObject:cite atIndex:1];
+    [items insertObjects:added atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(1, added.count)]];
     return [menu menuByReplacingChildren:items];
   }
   return menu;
@@ -1520,6 +1612,14 @@ static void T3AppendCitationText(NSArray<UIView *> *views, NSMutableString *text
     return;
   }
   BOOL wasStreaming = _streaming;
+  if (_codeBlockWrapState.indices.count > 0 &&
+      [_codeBlockWrapState markdownPropDidChangeFrom:std::string(_markdown.UTF8String ?: "")
+                                                  to:std::string(markdown.UTF8String ?: "")
+                                            rendered:nil]) {
+    // The layout still counts the wrapped heights, so it must not be stashed or reused.
+    [_codeBlockWrapState sync];
+    _segmentLayoutWidth = 0;
+  }
   _markdown = [markdown copy];
   if (wasStreaming) {
     ENRMStreamingPacer *pacer = [self ensurePacer];
@@ -1693,6 +1793,194 @@ static void T3AppendCitationText(NSArray<UIView *> *views, NSMutableString *text
   }
   _needsRender = NO;
   [self render];
+  [self colorNestedCode];
+  if (_highlightsJSON.length > 0) {
+    [self syncHighlightBlocks];
+  }
+}
+
+#pragma mark - Highlights
+
+/// The views that hold the shown text, in document order; the coordinator skips the others.
+static void T3CollectHighlightBlocks(NSArray<UIView *> *views, NSMutableArray<UIView *> *blocks)
+{
+  for (UIView *view in views) {
+    if ([view isKindOfClass:[EnrichedMarkdownInternalText class]]) {
+      [blocks addObject:((EnrichedMarkdownInternalText *)view).textView];
+    } else if ([view isKindOfClass:[ENRMBlockquoteContainerView class]]) {
+      T3CollectHighlightBlocks(((ENRMBlockquoteContainerView *)view).segmentViews, blocks);
+    } else if ([view conformsToProtocol:@protocol(ENRMRenderedTextProviding)]) {
+      [blocks addObject:view];
+    }
+  }
+}
+
+- (void)syncHighlightBlocks
+{
+  if (_highlightCoordinator == nil) {
+    _highlightCoordinator = [[ENRMHighlightCoordinator alloc] initWithHost:self];
+    __weak T3NitroMarkdownView *weakSelf = self;
+    _highlightCoordinator.onLayout = ^(NSArray<ENRMHighlightRect *> *rects) {
+      [weakSelf emitHighlightLayout:rects.lastObject];
+    };
+  }
+  NSMutableArray<UIView *> *blocks = [NSMutableArray array];
+  T3CollectHighlightBlocks(_segmentViews, blocks);
+  [_highlightCoordinator setBlockViews:blocks];
+}
+
+/// Before segment views go to a pool, the warm cache or another document: they keep no tint.
+- (void)clearHighlightBlocks
+{
+  [_highlightCoordinator setBlockViews:@[]];
+}
+
+- (void)emitHighlightLayout:(ENRMHighlightRect *)highlight
+{
+  if (highlight == nil || !_onHighlightLayout || self.window == nil) {
+    return;
+  }
+  UIScrollView *outermost = nil;
+  for (UIView *view = self.superview; view != nil; view = view.superview) {
+    if ([view isKindOfClass:[UIScrollView class]]) {
+      outermost = (UIScrollView *)view;
+    }
+  }
+  if (outermost != nil) {
+    CGRect rect = [self convertRect:highlight.rect toView:outermost];
+    _onHighlightLayout(rect.origin.y, rect.size.height);
+  }
+}
+
+- (void)applyHighlightsJSON:(NSString *)json
+{
+  if ([_highlightsJSON isEqualToString:json]) {
+    return;
+  }
+  _highlightsJSON = [json copy];
+  NSMutableArray<ENRMTextHighlight *> *highlights = [NSMutableArray array];
+  NSArray *entries = T3ParseJSON(json);
+  for (NSDictionary *entry in [entries isKindOfClass:[NSArray class]] ? entries : @[]) {
+    UIColor *color = T3ColorFromHex(entry[@"color"]);
+    NSInteger start = [entry[@"start"] integerValue];
+    NSInteger end = [entry[@"end"] integerValue];
+    if (color != nil && start >= 0 && end > start) {
+      [highlights addObject:[[ENRMTextHighlight alloc] initWithRange:NSMakeRange(start, end - start)
+                                                               color:color
+                                                        borderRadius:[entry[@"borderRadius"] doubleValue]
+                                                             padding:[entry[@"padding"] doubleValue]]];
+    }
+  }
+  if (highlights.count > 0 && !_needsRender) {
+    [self syncHighlightBlocks];
+  }
+  _highlightCoordinator.highlights = highlights;
+}
+
+- (NSString *)renderedTextJSON
+{
+  [self renderIfNeeded];
+  [self syncHighlightBlocks];
+  NSMutableArray<NSDictionary *> *blocks = [NSMutableArray array];
+  for (ENRMRenderedTextBlock *block in _highlightCoordinator.renderedBlocks) {
+    [blocks addObject:@{@"start" : @(block.start), @"end" : @(block.end), @"kind" : block.kind}];
+  }
+  NSData *data = [NSJSONSerialization dataWithJSONObject:@{
+    @"text" : _highlightCoordinator.renderedText,
+    @"blocks" : blocks
+  }
+                                                 options:0
+                                                   error:NULL];
+  return data == nil ? @"" : [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+
+#pragma mark - Nested code
+
+- (void)applyNestedCodeJSON:(NSString *)json
+{
+  if ([_nestedCodeJSON isEqualToString:json]) {
+    return;
+  }
+  _nestedCodeJSON = [json copy];
+  NSMutableDictionary<NSString *, NSArray<NSDictionary *> *> *tokens = [NSMutableDictionary dictionary];
+  NSArray *entries = T3ParseJSON(json);
+  for (NSDictionary *entry in [entries isKindOfClass:[NSArray class]] ? entries : @[]) {
+    NSString *code = T3String(entry[@"code"]);
+    if (code.length > 0 && [entry[@"tokens"] isKindOfClass:[NSArray class]]) {
+      tokens[code] = entry[@"tokens"];
+    }
+  }
+  _nestedCodeTokens = tokens;
+  if (!_needsRender) {
+    [self colorNestedCode];
+  }
+}
+
+static void T3ColorCode(NSMutableAttributedString *text, NSUInteger codeStart, NSUInteger codeLength,
+                        NSArray<NSDictionary *> *tokens)
+{
+  for (NSDictionary *token in tokens) {
+    UIColor *color = T3ColorFromHex(token[@"color"]);
+    NSInteger start = [token[@"start"] integerValue];
+    NSInteger end = [token[@"end"] integerValue];
+    if (color != nil && start >= 0 && end > start && (NSUInteger)end <= codeLength) {
+      [text addAttribute:NSForegroundColorAttributeName value:color range:NSMakeRange(codeStart + start, end - start)];
+    }
+  }
+}
+
+/// Colours only change the foreground, so the measured layout stays valid.
+- (void)colorNestedCode
+{
+  if (_nestedCodeTokens.count == 0) {
+    return;
+  }
+  NSMutableArray<UIView *> *blocks = [NSMutableArray array];
+  T3CollectHighlightBlocks(_segmentViews, blocks);
+  for (UIView *block in blocks) {
+    if ([block isKindOfClass:[UITextView class]]) {
+      NSTextStorage *storage = ((UITextView *)block).textStorage;
+      NSString *shown = storage.string;
+      __block BOOL edited = NO;
+      [storage enumerateAttribute:@"codeBlockText"
+                          inRange:NSMakeRange(0, storage.length)
+                          options:0
+                       usingBlock:^(NSString *code, NSRange range, __unused BOOL *stop) {
+                         NSArray<NSDictionary *> *tokens = code == nil ? nil : self->_nestedCodeTokens[code];
+                         // The block's own padding sits in front of the code, as a line of its own.
+                         NSRange found = tokens == nil ? NSMakeRange(NSNotFound, 0)
+                                                       : [shown rangeOfString:code options:NSLiteralSearch range:range];
+                         if (found.location == NSNotFound) {
+                           return;
+                         }
+                         if (!edited) {
+                           edited = YES;
+                           [storage beginEditing];
+                         }
+                         T3ColorCode(storage, found.location, found.length, tokens);
+                       }];
+      if (edited) {
+        [storage endEditing];
+      }
+    } else if ([block isKindOfClass:[ENRMCodeBlockContainerView class]]) {
+      NSString *code = ((ENRMCodeBlockContainerView *)block).renderedText;
+      NSArray<NSDictionary *> *tokens = _nestedCodeTokens[code];
+      if (tokens == nil) {
+        continue;
+      }
+      // The block has no setter for its colours; its code pane is the one that draws them.
+      @try {
+        id pane = [block valueForKey:@"codeContentView"];
+        NSMutableAttributedString *colored = [[pane valueForKey:@"attributedCode"] mutableCopy];
+        if ([colored.string isEqualToString:code]) {
+          T3ColorCode(colored, 0, code.length, tokens);
+          [pane setValue:colored forKey:@"attributedCode"];
+        }
+      } @catch (NSException *exception) {
+        os_log_error(T3MarkdownPerformanceLog(), "nested code keeps one colour: %{public}@", exception.name);
+      }
+    }
+  }
 }
 
 - (void)render
@@ -1729,6 +2017,8 @@ static void T3AppendCitationText(NSArray<UIView *> *views, NSMutableString *text
     return;
   }
 
+  [self clearHighlightBlocks];
+
   // Fast path 2: warm segment-view tree for this exact non-streaming document (scrollback).
   if (docKey != nil && !_recreateSegments) {
     T3MarkdownWarmEntry *warm = [_style takeWarmEntryForKey:docKey];
@@ -1752,6 +2042,7 @@ static void T3AppendCitationText(NSArray<UIView *> *views, NSMutableString *text
         [self addSubview:view];
         [view setNeedsLayout];
       }
+      [_codeBlockWrapState sync];
       _needsSegmentViewportSync = YES;
       [self setNeedsLayout];
       return;
@@ -1842,6 +2133,7 @@ static void T3AppendCitationText(NSArray<UIView *> *views, NSMutableString *text
   _renderedDocKey = docKey;
   _renderedWasStreaming = _streaming || _pacedMarkdown != nil;
   _streamEnding = NO;
+  [_codeBlockWrapState sync];
 
   if (_blockSlotHeights.count > 0) {
     ENRMApplyBlockSlotHeights(_segmentViews, _blockSlotHeights);
@@ -2036,6 +2328,9 @@ static void T3AppendCitationText(NSArray<UIView *> *views, NSMutableString *text
       }
     }
   }
+  if (_highlightsJSON.length > 0) {
+    [_highlightCoordinator reportLayout];
+  }
 }
 
 - (void)didMoveToWindow
@@ -2061,6 +2356,7 @@ static void T3AppendCitationText(NSArray<UIView *> *views, NSMutableString *text
     [layer removeObserver:self forKeyPath:@"hidden" context:kT3MarkdownGeometryContext];
   }
   if (NSThread.isMainThread) {
+    [self clearHighlightBlocks];
     [self stashCurrentSegmentsInWarmCache];
   }
 }

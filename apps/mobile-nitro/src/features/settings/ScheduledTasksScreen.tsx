@@ -1,6 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import {
+  describeScheduledTaskError,
+  describeScriptUse,
+} from "@t3tools/client-runtime/scheduled-task-script-use";
+import {
   DEFAULT_WEBHOOK_PROMPT,
   emptyWebhookFilterDraft,
   parseMaxDeliveryAge,
@@ -11,6 +15,18 @@ import {
   type WebhookFilterDraft,
   cannotInheritWebhookSettings,
 } from "@t3tools/client-runtime/scheduled-task-webhook";
+import {
+  changeDraftProject,
+  createDraft,
+  editDraft,
+  parseIntervalMinutes,
+  scheduleDraftForTask,
+  scheduleFromDraft,
+  timedScheduleOptions,
+  unbindDraftFromThread,
+  type ScheduledTaskDraft,
+  type ScheduleDraft,
+} from "@t3tools/client-runtime/scheduled-task-draft";
 import { nextLocalHour } from "@t3tools/client-runtime/scheduled-task-time-zone";
 import { weekdayShortLabel } from "@t3tools/client-runtime/weekday-label";
 import { scheduledTaskDefaultModel } from "@t3tools/client-runtime/scheduled-task-model";
@@ -45,6 +61,7 @@ import {
   type ScheduledTask,
   type ScheduledTaskThreadMode,
   type ScheduledTaskUpsertInput,
+  scheduledTaskThreadMode,
 } from "@t3tools/contracts/scheduledTask";
 import {
   resolveProjectProviderInstanceEnabled,
@@ -61,6 +78,7 @@ import { Text, TextInput, View } from "nitro-ui-renderer";
 
 import { m as mNow, type MessageResolver, useLocale, useMessages } from "../../i18n/messages.ts";
 import { useEnvironmentSymbol } from "../../state/environmentSymbol.ts";
+import { openAppLink } from "../../navigation/rootNavigation.ts";
 import type { SettingsRoutes } from "../../routes.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { environmentSession, serverEnvironment, useEnvironmentScope } from "../../state/server.ts";
@@ -78,20 +96,20 @@ import { openModelPickerForDraft, RUNTIME_MODE_CHOICES } from "../modelPicker/Mo
 import { buildModelOptions, findModelOption } from "../modelPicker/modelOptions.ts";
 import { ActionRow, Note, SettingsPage, TextBlock, ValueRow } from "./controls.tsx";
 import { EllipsisMenu } from "./EllipsisMenu.tsx";
-import { type SettingsTarget, settingsTargetsAtom } from "./EnvironmentPicker.tsx";
 import {
-  changeDraftProject,
-  createDraft,
-  editDraft,
+  SettingsFilterBar,
+  type SettingsTarget,
+  settingsTargetsAtom,
+  useSettingsScopeFilter,
+} from "./EnvironmentPicker.tsx";
+import {
   readScheduledTaskEditorSession,
   rebaseScheduledTaskEditorSession,
   resolveWorktreeBranchLabel,
   scheduledTaskEditorAtom,
   setScheduledTaskEditorSession,
-  unbindDraftFromThread,
   updateScheduledTaskEditorDraft,
   withImplicitFastModeSelection,
-  type ScheduledTaskDraft,
 } from "./scheduledTaskDraft.ts";
 import {
   DAYS,
@@ -99,10 +117,6 @@ import {
   formatNextScheduledTaskRun,
   formatRunAtDate,
   formatRunAtTime,
-  parseIntervalMinutes,
-  scheduleDraftForTask,
-  scheduleFromDraft,
-  type ScheduleDraft,
   toggleWeekday,
 } from "./scheduledTaskForm.ts";
 import {
@@ -131,24 +145,47 @@ function alertFailure(title: string, result: AtomCommandResult<unknown, unknown>
 
 export function ScheduledTasksScreen() {
   const m = useMessages();
-  const targets = useAtomValue(settingsTargetsAtom);
+  const { availableTargets, selectedTargets, selectedProjectKey, projectGroups } =
+    useSettingsScopeFilter();
+  const group =
+    selectedProjectKey === null
+      ? null
+      : (projectGroups.find((entry) => entry.key === selectedProjectKey) ?? null);
+  const targets = selectedTargets
+    .map((target) => ({
+      target,
+      projectIds:
+        selectedProjectKey === null
+          ? null
+          : (group?.members ?? [])
+              .filter((member) => member.project.environmentId === target.environmentId)
+              .map((member) => member.project.id),
+    }))
+    .filter(({ projectIds }) => projectIds === null || projectIds.length > 0);
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 60_000);
     return () => clearInterval(timer);
   }, []);
   return (
-    <SettingsPage lazy>
-      {targets.length === 0 ? (
-        <Note>{m(msg("Connect an environment to view and create scheduled tasks."))}</Note>
-      ) : null}
-      {targets.map((target) => (
-        <Fragment key={target.environmentId}>
-          <EnvironmentTasks target={target} now={now} />
-          <EnvironmentTaskTemplates target={target} />
-        </Fragment>
-      ))}
-    </SettingsPage>
+    <View layout={{ flex: 1 }}>
+      <SettingsFilterBar title={m(msg("Automations"))} />
+      <SettingsPage lazy>
+        {targets.length === 0 ? (
+          <Note>
+            {availableTargets.length === 0
+              ? m(msg("Connect an environment to view and create scheduled tasks."))
+              : m(msg("No environments match these filters. Change the filter above."))}
+          </Note>
+        ) : null}
+        {targets.map(({ target, projectIds }) => (
+          <Fragment key={target.environmentId}>
+            <EnvironmentTasks target={target} projectIds={projectIds} now={now} />
+            <EnvironmentTaskTemplates target={target} />
+          </Fragment>
+        ))}
+      </SettingsPage>
+    </View>
   );
 }
 
@@ -168,7 +205,12 @@ function taskSummary(
     : schedule;
 }
 
-function EnvironmentTasks(props: { readonly target: SettingsTarget; readonly now: number }) {
+function EnvironmentTasks(props: {
+  readonly target: SettingsTarget;
+  /** The picked project here, or null for every task. */
+  readonly projectIds: ReadonlyArray<string> | null;
+  readonly now: number;
+}) {
   const m = useMessages();
   const locale = useLocale();
   const theme = useTheme();
@@ -177,7 +219,10 @@ function EnvironmentTasks(props: { readonly target: SettingsTarget; readonly now
   const result = useAtomValue(tasksAtom(environmentId));
   const canOperate = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const data = AsyncResult.getOrElse(result, () => null);
-  const tasks = data?.tasks ?? [];
+  const { projectIds } = props;
+  const tasks = (data?.tasks ?? []).filter(
+    (task) => projectIds === null || projectIds.includes(task.projectId),
+  );
   const status =
     result._tag === "Failure"
       ? Cause.hasInterruptsOnly(result.cause)
@@ -186,7 +231,9 @@ function EnvironmentTasks(props: { readonly target: SettingsTarget; readonly now
       : data === null
         ? m(msg("Loading tasks…"))
         : tasks.length === 0
-          ? m(msg("No scheduled tasks yet."))
+          ? data.tasks.length > 0
+            ? m(msg("No tasks in this project."))
+            : m(msg("No scheduled tasks yet."))
           : null;
 
   const act = async (task: ScheduledTask, action: "run" | "toggle" | "delete") => {
@@ -252,16 +299,20 @@ function EnvironmentTasks(props: { readonly target: SettingsTarget; readonly now
                 {task.blockedByPolicy}
               </Text>
             ) : null}
-            {task.lastRunError ? (
-              <Text fontSize={14} color={theme.danger} numberOfLines={2}>
-                {m(msg`Last run failed: ${{ error: task.lastRunError }}`)}
+            {task.scriptUse ? (
+              <Text fontSize={14} color={theme.secondary} numberOfLines={3}>
+                {describeScriptUse(task.scriptUse, { now: props.now }, m)}
               </Text>
             ) : null}
+            <TaskError task={task} now={props.now} />
           </Pressable>
           <EllipsisMenu
             accessibilityTitle={m(msg`Actions for ${{ title: task.title }}`)}
             items={[
               { id: "edit", title: m(msg("Edit")) },
+              ...(task.threadId !== null && scheduledTaskThreadMode(task) !== "new_thread"
+                ? [{ id: "thread", title: m(msg("Open thread")) }]
+                : []),
               {
                 id: "toggle",
                 title: task.enabled ? m(msg("Pause")) : m(msg("Resume")),
@@ -274,6 +325,8 @@ function EnvironmentTasks(props: { readonly target: SettingsTarget; readonly now
             ]}
             onSelect={(id) => {
               if (id === "edit") edit(task);
+              else if (id === "thread" && task.threadId !== null)
+                openAppLink({ kind: "thread", environmentId, threadId: task.threadId });
               else if (id === "delete") {
                 void showAlert(m(msg("Delete task?")), task.title, [
                   { title: m(msg("Cancel")), style: "cancel" },
@@ -295,6 +348,18 @@ function EnvironmentTasks(props: { readonly target: SettingsTarget; readonly now
         />
       ) : null}
     </GroupedSection>
+  );
+}
+
+function TaskError(props: { readonly task: ScheduledTask; readonly now: number }) {
+  const theme = useTheme();
+  const m = useMessages();
+  const error = describeScheduledTaskError(props.task, { now: props.now }, m);
+  if (error === null) return null;
+  return (
+    <Text fontSize={14} color={theme.danger} numberOfLines={3}>
+      {error}
+    </Text>
   );
 }
 
@@ -592,6 +657,8 @@ function ScheduledTaskEditor(props: {
     config?.environment.capabilities.oneTimeSchedules === true || task?.schedule.type === "once";
   const offersThreadModes = config?.environment.capabilities.scheduledTaskThreadModes === true;
   const offersGateScripts = config?.environment.capabilities.scheduledTaskGateScripts === true;
+
+  const timed = task === null ? draft.schedule.timed : timedScheduleOptions(task.schedule);
 
   const updateDraft = (update: (current: ScheduledTaskDraft) => ScheduledTaskDraft) =>
     updateScheduledTaskEditorDraft(update);
@@ -1323,12 +1390,27 @@ function ScheduledTaskEditor(props: {
             </View>
           </>
         )}
+        {draft.schedule.mode !== "webhook" && (timed.promptFromScript || timed.triageModel) ? (
+          <View key="timed">
+            <Hairline />
+            <View layout={{ paddingTop: 12 }}>
+              {timed.promptFromScript ? (
+                <Caption>{m(msg("Script output added to prompt"))}</Caption>
+              ) : null}
+              {timed.triageModel ? (
+                <Caption>{m(msg`Triage model · ${{ model: timed.triageModel.model }}`)}</Caption>
+              ) : null}
+            </View>
+          </View>
+        ) : null}
         {offersGateScripts && draft.schedule.mode !== "webhook" ? (
           <View key="gate">
             <Hairline />
             <FormField
               key={base.gateScript}
-              label={m(msg("Gate script (optional)"))}
+              label={
+                timed.promptFromScript ? m(msg("Gate script")) : m(msg("Gate script (optional)"))
+              }
               placeholder={scheduledTaskGateScriptExample(config.environment.platform.os)}
               defaultValue={draft.gateScript}
               disabled={disabled}

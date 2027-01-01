@@ -17,6 +17,7 @@ import { appAtomRegistry } from "../../../state/registry.ts";
 import { vcsEnvironment } from "../../../state/vcs.ts";
 import { Button } from "../../../ui/Button.tsx";
 import { GroupedSection } from "../../../ui/Grouped.tsx";
+import { LoadOnMount } from "../../../ui/LoadOnMount.tsx";
 import { NavigationBar } from "../../../ui/NavigationBar.tsx";
 import { ScrollPage } from "../../../ui/ScrollPage.tsx";
 import { useTheme } from "../../../ui/theme.ts";
@@ -99,6 +100,16 @@ export function GitBranchesScreen() {
   const nextCursor = pages.data?.nextCursor ?? null;
   const loading = pages.loadingInitial;
   const loadingMore = pages.loadingMore;
+  const loadMore = (cursor: number) => {
+    if (targetKey === null) return;
+    setPagination((current) => ({
+      targetKey,
+      cursors: appendBranchPageCursor(
+        current.targetKey === targetKey ? current.cursors : FIRST_PAGE,
+        cursor,
+      ),
+    }));
+  };
 
   const currentBranch = resolveCheckoutBranch(
     git.status,
@@ -210,24 +221,15 @@ export function GitBranchesScreen() {
           })}
         </GroupedSection>
         {nextCursor === null ? null : (
-          <Button
-            key="more"
-            label={m(msg("Load more"))}
-            icon="arrow.down.circle"
-            fullWidth
-            disabled={loadingMore}
-            onPress={() => {
-              if (targetKey === null) return;
-              setPagination((current) => {
-                const currentCursors =
-                  current.targetKey === targetKey ? current.cursors : FIRST_PAGE;
-                return {
-                  targetKey,
-                  cursors: appendBranchPageCursor(currentCursors, nextCursor),
-                };
-              });
-            }}
-          />
+          <LoadOnMount key={`more:${nextCursor}`} onLoad={() => loadMore(nextCursor)}>
+            <Button
+              label={m(msg("Load more"))}
+              icon="arrow.down.circle"
+              fullWidth
+              disabled={loadingMore}
+              onPress={() => loadMore(nextCursor)}
+            />
+          </LoadOnMount>
         )}
       </ScrollPage>
     </View>

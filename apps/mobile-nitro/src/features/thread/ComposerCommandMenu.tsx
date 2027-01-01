@@ -1,3 +1,8 @@
+import { isAgentGroupThread } from "@t3tools/contracts/agentGroups";
+import { TopicProjectIcon } from "../topicProjects/TopicProjectIcon.tsx";
+import { topicProjectsAtom } from "../../state/topicProjects.ts";
+import { groupMentionItems } from "../agentGroups/groupMentionItems.ts";
+import { useAgentGroup } from "../agentGroups/useAgentGroups.ts";
 import {
   composerSearchQuery,
   settleComposerSearch,
@@ -8,8 +13,9 @@ import { appThreadOpens } from "@t3tools/client-runtime/state/thread-search";
 import {
   type ComposerEnvironmentCandidate,
   matchComposerEnvironmentItems,
+  type ComposerTopicProjectItem,
+  matchComposerProjectAndThreadItems,
   matchComposerProjectItems,
-  matchComposerThreadItems,
 } from "@t3tools/client-runtime/composerThreadItems";
 import { offersLinkedEnvironments } from "@t3tools/client-runtime/link-request";
 import { projectPanelPath } from "@t3tools/client-runtime/project-entry-path";
@@ -55,6 +61,7 @@ import {
 } from "@t3tools/shared/composerPullRequestMatches";
 import {
   formatComposerContextReference,
+  projectContextRecord,
   threadContextRecord,
 } from "@t3tools/shared/composerContextReferences";
 import {
@@ -110,7 +117,7 @@ import { peerLinkEnvironment } from "../../state/peerLinks.ts";
 import { projectEnvironment } from "../../state/projects.ts";
 import { providerWorkspaceSnapshotRefresh } from "../../state/providerWorkspace.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
-import { useEnvironmentScope } from "../../state/server.ts";
+import { serverEnvironment, useEnvironmentScope } from "../../state/server.ts";
 import {
   environmentProjects,
   environmentThreadDetails,
@@ -142,7 +149,15 @@ type CommandItem =
       readonly id: string;
       /** T3's own commands, which the composer runs rather than sends. */
       readonly type: "command";
-      readonly command: "side" | "btw" | "clear" | "fork" | "usage-limits" | "secret" | "wrapped";
+      readonly command:
+        | "side"
+        | "btw"
+        | "clear"
+        | "fork"
+        | "captain"
+        | "usage-limits"
+        | "secret"
+        | "wrapped";
       readonly label: string;
       readonly description: string;
     }
@@ -183,6 +198,7 @@ type CommandItem =
       readonly label: string;
       readonly description: string;
     }
+  | ComposerTopicProjectItem
   | {
       readonly id: string;
       readonly type: "environment";
@@ -216,6 +232,7 @@ const NO_ENTRIES = Atom.make(AsyncResult.initial<ProjectSearchEntriesResult, nev
 const NO_PULL_REQUESTS = Atom.make(AsyncResult.initial<PullRequestListResult, never>(false));
 const NO_SHELLS = Atom.make([]);
 const NO_PROJECTS = Atom.make([]);
+const NO_TOPIC_PROJECTS = Atom.make([]);
 const NO_PRESENTATIONS = Atom.make(new Map());
 const NO_PEER_LINK_NAMES = Atom.make(
   AsyncResult.initial<{
@@ -321,7 +338,7 @@ function slashItems(input: {
   const skills = input.provider ? resolveProviderSkillsForCwd(input.provider, input.cwd) : [];
   const visibleSkills = getProviderSkillsForSlashMenu(skills, true);
   const local = (
-    command: "side" | "btw" | "clear" | "fork" | "usage-limits" | "secret" | "wrapped",
+    command: "side" | "btw" | "clear" | "fork" | "captain" | "usage-limits" | "secret" | "wrapped",
     description: string,
   ) => {
     if (command.includes(query)) {
@@ -347,6 +364,9 @@ function slashItems(input: {
   }
   if (input.atPromptStart && input.local.offersFreshSession) {
     local("clear", resolve(msg("Start a fresh session")));
+  }
+  if (input.atPromptStart && input.local.becomeCaptain) {
+    local("captain", resolve(msg("Make this thread a captain that runs other threads")));
   }
   if (input.atPromptStart && input.provider) {
     const commands = getProviderSlashCommandsForSlashMenu(
@@ -502,6 +522,7 @@ function replacementFor(item: CommandItem): string {
     case "command":
       return item.command === "side" || item.command === "btw" ? `/${item.command} ` : "";
     case "thread":
+    case "project":
     case "environment":
     case "pull-request":
       return "";
@@ -682,6 +703,16 @@ function ItemIcon(props: { readonly item: CommandItem; readonly theme: Theme }) 
     return <Icon name={status.icon} size={14} color={toneColor(theme, status.tone)} />;
   }
   if (item.type === "thread") return <Icon name="text.bubble" size={14} color={theme.iconSubtle} />;
+  if (item.type === "project") {
+    return (
+      <TopicProjectIcon
+        icon={item.icon}
+        fallback="square.stack.3d.up"
+        size={14}
+        color={theme.iconSubtle}
+      />
+    );
+  }
   if (item.type === "environment") {
     return <Icon name={MACHINE_SYMBOLS[item.machine]} size={14} color={theme.iconSubtle} />;
   }
@@ -764,7 +795,11 @@ function Row(props: {
           color={theme.foreground}
           numberOfLines={1}
           iosRenderer="core-text"
-          layout={{ flexShrink: item.type === "thread" ? 1 : 0 }}
+          layout={
+            item.type === "thread" || item.type === "project"
+              ? { flexShrink: 1, maxWidth: "45%" }
+              : { flexShrink: 0 }
+          }
         >
           {item.label}
         </Text>
@@ -864,10 +899,14 @@ function MenuPopover(props: {
   const { trigger } = props;
   const environmentId = props.threadRef.environmentId;
   const pathQuery = trigger.kind === "path" ? composerSearchQuery(trigger) : "";
+  // Nothing runs in a group chat: `@` names agents there, not files, models or machines.
+  const isGroupChat = isAgentGroupThread(props.threadRef.threadId);
+  const group = useAgentGroup(props.threadRef);
+  const searchesPaths = trigger.kind === "path" && !isGroupChat;
   const pathSearch = usePathSearch(
     environmentId,
-    trigger.kind === "path" ? props.cwd : null,
-    trigger.kind === "path" ? pathQuery : null,
+    searchesPaths ? props.cwd : null,
+    searchesPaths ? pathQuery : null,
   );
   const threadShell = useAtomValue(
     trigger.kind === "pull-request"
@@ -885,7 +924,7 @@ function MenuPopover(props: {
   // Thread mentions rank by recency as of when the menu opened.
   const [now] = useState(() => Date.now());
   const shells = useAtomValue(
-    trigger.kind === "path" && trigger.query.trim() !== ""
+    trigger.kind === "path" && (isGroupChat || trigger.query.trim() !== "")
       ? environmentThreadShells.visibleThreadShellsAtom
       : NO_SHELLS,
   );
@@ -894,8 +933,17 @@ function MenuPopover(props: {
       ? environmentProjects.projectsAtom
       : NO_PROJECTS,
   );
+  const canMentionProjects = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    (config) => config?.environment.capabilities.topicProjectMentions === true,
+  );
+  const topicProjects = useAtomValue(
+    searchesPaths && trigger.query.trim() !== "" && canMentionProjects
+      ? topicProjectsAtom
+      : NO_TOPIC_PROJECTS,
+  );
   const presentations = useAtomValue(
-    trigger.kind === "path" && props.mentionsEnvironments
+    searchesPaths && props.mentionsEnvironments
       ? environmentPresentations.presentationsAtom
       : NO_PRESENTATIONS,
   );
@@ -907,7 +955,7 @@ function MenuPopover(props: {
     }),
   );
   const peerLinkNamesResult = useAtomValue(
-    trigger.kind === "path" && props.mentionsEnvironments
+    searchesPaths && props.mentionsEnvironments
       ? peerLinkEnvironment.names({ environmentId, input: {} })
       : NO_PEER_LINK_NAMES,
   );
@@ -951,46 +999,60 @@ function MenuPopover(props: {
                   : `${entry.repository} · `
               }${entry.title}`,
             }))
-          : [
-              ...matchComposerThreadItems(
+          : isGroupChat
+            ? groupMentionItems(
+                group?.members ?? [],
                 {
                   shells,
                   environmentId,
-                  linkedEnvironments,
-                  excludeThreadId: props.hasThread ? props.threadRef.threadId : null,
+                  excludeThreadId: props.threadRef.threadId,
                   threadOpens: appThreadOpens,
                   query: pathQuery,
                   now,
+                  workspaces: projects,
                 },
                 m,
-              ),
-              ...matchComposerEnvironmentItems(
-                {
-                  environments,
-                  linkedEnvironments,
-                  environmentId,
-                  query: pathQuery,
-                },
-                m,
-              ),
-              ...modelItems(props.options, props.providers, pathQuery),
-              ...matchComposerProjectItems({
-                projects,
-                environmentId,
-                query: pathQuery,
-              }).map((item): CommandItem => ({ ...item, kind: "directory" })),
-              ...pathSearch.entries.map((entry): CommandItem => {
-                const parts = entry.path.normalize("NFC").split("/");
-                return {
-                  id: `path:${entry.path}`,
-                  type: "path",
-                  path: projectPanelPath(entry.path),
-                  kind: entry.kind,
-                  label: parts[parts.length - 1] ?? entry.path,
-                  description: parts.length > 1 ? parts.slice(0, -1).join("/") : "",
-                };
-              }),
-            ];
+              )
+            : [
+                ...matchComposerProjectAndThreadItems(
+                  {
+                    shells,
+                    environmentId,
+                    linkedEnvironments,
+                    excludeThreadId: props.hasThread ? props.threadRef.threadId : null,
+                    threadOpens: appThreadOpens,
+                    query: pathQuery,
+                    now,
+                    workspaces: projects,
+                    projects: topicProjects,
+                  },
+                  m,
+                ),
+                ...matchComposerEnvironmentItems(
+                  {
+                    environments,
+                    linkedEnvironments,
+                    environmentId,
+                    query: pathQuery,
+                  },
+                  m,
+                ),
+                ...modelItems(props.options, props.providers, pathQuery),
+                ...matchComposerProjectItems({ projects, environmentId, query: pathQuery }, m).map(
+                  (item): CommandItem => ({ ...item, kind: "directory" }),
+                ),
+                ...pathSearch.entries.map((entry): CommandItem => {
+                  const parts = entry.path.normalize("NFC").split("/");
+                  return {
+                    id: `path:${entry.path}`,
+                    type: "path",
+                    path: projectPanelPath(entry.path),
+                    kind: entry.kind,
+                    label: parts[parts.length - 1] ?? entry.path,
+                    description: parts.length > 1 ? parts.slice(0, -1).join("/") : "",
+                  };
+                }),
+              ];
   const { items, trigger: settledTrigger } = settleComposerSearch({
     trigger,
     results,
@@ -1030,9 +1092,12 @@ function MenuPopover(props: {
             candidate.environmentId === item.thread.environmentId &&
             candidate.id === item.thread.threadId,
         );
-        if (shell) attach(threadContextRecord(item.thread, shell.title));
+        attach(threadContextRecord(item.thread, shell?.title ?? item.label));
         return;
       }
+      case "project":
+        attach(projectContextRecord(item.project));
+        return;
       case "environment":
         attach({
           version: 1,
@@ -1068,6 +1133,10 @@ function MenuPopover(props: {
     }
     if (item.type === "command" && item.command === "secret") {
       if (props.onEdit(trigger, "")) props.onAddSecret?.();
+      return;
+    }
+    if (item.type === "command" && item.command === "captain") {
+      if (props.onEdit(trigger, "")) void props.local.becomeCaptain?.();
       return;
     }
     props.onEdit(trigger, replacementFor(item));
@@ -1117,7 +1186,10 @@ function MenuPopover(props: {
           {rows.length > MAX_PLAIN_ROWS ? (
             <VirtualizedRows rows={rows} />
           ) : (
-            <ScrollView layout={{ flex: undefined, maxHeight: MAX_LIST_HEIGHT }}>
+            <ScrollView
+              contentInsetAdjustmentBehavior="never"
+              layout={{ flex: undefined, maxHeight: MAX_LIST_HEIGHT }}
+            >
               <ScrollViewContent>
                 {rows.map((row) => (
                   <MenuRow key={row.item.id} {...row} />

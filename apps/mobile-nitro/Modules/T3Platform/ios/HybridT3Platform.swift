@@ -1,14 +1,20 @@
 internal import CoreMotion
 internal import CoreText
 internal import CryptoKit
-internal import Foundation
+public import Foundation
 internal import Network
 internal import NitroModules
 internal import os
 internal import Security
 internal import StoreKit
 internal import UIKit
+internal import UIKit.UIGestureRecognizerSubclass
 internal import UserNotifications
+
+public enum T3FontAssets {
+  /// Finds a font by its asset name. The app also looks into an update of its JavaScript.
+  nonisolated(unsafe) public static var data: (String) -> Data? = { NSDataAsset(name: $0)?.data }
+}
 
 final class HybridT3Platform: HybridT3PlatformSpec {
   private static let launchLog = OSLog(subsystem: "com.t3tools.nitrotrial", category: .pointsOfInterest)
@@ -346,20 +352,37 @@ final class HybridT3Platform: HybridT3PlatformSpec {
 
   func getAppBuild() throws -> AppBuild {
     let info = Bundle.main.infoDictionary ?? [:]
-    #if DEBUG
-    let apsEnvironment = "sandbox"
-    #else
-    let apsEnvironment = "production"
-    #endif
+    let apsEnvironment = Self.apsEnvironment
     return MainActor.assumeIsolated {
       AppBuild(
         bundleId: Bundle.main.bundleIdentifier ?? "",
         version: info["CFBundleShortVersionString"] as? String ?? "",
         systemVersion: UIDevice.current.systemVersion,
         deviceName: UIDevice.current.name,
-        apsEnvironment: apsEnvironment)
+        apsEnvironment: apsEnvironment,
+        vendorId: UIDevice.current.identifierForVendor?.uuidString ?? "")
     }
   }
+
+  /// The profile the app was signed with decides which service its token is for, not the build
+  /// configuration. An app from the App Store has no profile.
+  private static let apsEnvironment: String = {
+    #if targetEnvironment(simulator)
+    return "sandbox"
+    #else
+    guard
+      let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+      let data = try? Data(contentsOf: url),
+      let start = data.range(of: Data("<?xml".utf8)),
+      let end = data.range(of: Data("</plist>".utf8), in: start.lowerBound..<data.endIndex),
+      let profile = try? PropertyListSerialization.propertyList(
+        from: data.subdata(in: start.lowerBound..<end.upperBound), options: 0, format: nil) as? [String: Any],
+      let entitlements = profile["Entitlements"] as? [String: Any],
+      let environment = entitlements["aps-environment"] as? String
+    else { return "production" }
+    return environment == "development" ? "sandbox" : "production"
+    #endif
+  }()
 
   func setOpenURLListener(listener: (any Callback<(String), Void>)?) throws {
     T3AppEvents.shared.setOpenURLListener(listener)
@@ -389,6 +412,37 @@ final class HybridT3Platform: HybridT3PlatformSpec {
     T3AppEvents.shared.setNotificationResponseListener(listener)
   }
 
+  func offerNotificationReply(
+    category: String, action: String, title: String, sendTitle: String
+  ) throws {
+    let reply = UNTextInputNotificationAction(
+      identifier: action, title: title, options: [.foreground],
+      textInputButtonTitle: sendTitle, textInputPlaceholder: "")
+    // The app has no other category.
+    UNUserNotificationCenter.current().setNotificationCategories([
+      UNNotificationCategory(
+        identifier: category, actions: [reply], intentIdentifiers: [], options: [])
+    ])
+  }
+
+  func getShownNotifications() throws -> any Promise<String> {
+    return .async { await T3AppEvents.shownNotifications() }
+  }
+
+  func dismissNotifications(identifiers: [String]) throws -> any Promise<Void> {
+    return .async {
+      UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: identifiers)
+    }
+  }
+
+  func clearBadge() throws -> any Promise<Void> {
+    return .async { try await UNUserNotificationCenter.current().setBadgeCount(0) }
+  }
+
+  func setTouchListener(listener: (any Callback<(), Void>)?) throws {
+    MainActor.assumeIsolated { TouchWatch.shared.listener = listener }
+  }
+
   func setForegroundSuppressedDeepLink(deepLink: String?) throws {
     T3AppEvents.shared.setForegroundSuppressedDeepLink(deepLink)
   }
@@ -414,8 +468,8 @@ final class HybridT3Platform: HybridT3PlatformSpec {
       Self.registeredFontAssets.contains(assetName)
     }
     if alreadyRegistered { return true }
-    guard let asset = NSDataAsset(name: assetName),
-      let provider = CGDataProvider(data: asset.data as CFData),
+    guard let data = T3FontAssets.data(assetName),
+      let provider = CGDataProvider(data: data as CFData),
       let font = CGFont(provider)
     else { return false }
     var error: Unmanaged<CFError>?
@@ -564,7 +618,7 @@ final class HybridT3Platform: HybridT3PlatformSpec {
   }
 
   /// The kept copy of an attachment, or the cache file.
-  private static func cacheURL(_ path: String) throws -> URL {
+  static func cacheURL(_ path: String) throws -> URL {
     let cached = try cachedURL(path)
     guard let kept = try keptURL(path), FileManager.default.fileExists(atPath: kept.path) else {
       return cached
@@ -590,6 +644,45 @@ final class HybridT3Platform: HybridT3PlatformSpec {
       kSecAttrService as String: keychainService,
       kSecAttrAccount as String: key,
     ]
+  }
+}
+
+/// Sees each touch in its window first and leaves it to the views.
+private final class TouchDownRecognizer: UIGestureRecognizer {
+  var onTouch: (() -> Void)?
+
+  override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+    onTouch?()
+    state = .failed
+  }
+}
+
+/// Tells JavaScript that a finger went down, in whichever window has the keyboard focus.
+@MainActor
+private final class TouchWatch {
+  static let shared = TouchWatch()
+
+  var listener: (any Callback<(), Void>)?
+  private let recognizer = TouchDownRecognizer(target: nil, action: nil)
+
+  private init() {
+    recognizer.cancelsTouchesInView = false
+    recognizer.delaysTouchesEnded = false
+    recognizer.onTouch = { [weak self] in self?.listener?.callAndForget() }
+    attach()
+    NotificationCenter.default.addObserver(
+      forName: UIWindow.didBecomeKeyNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      MainActor.assumeIsolated { self?.attach() }
+    }
+  }
+
+  private func attach() {
+    let window = UIApplication.shared.connectedScenes
+      .compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+    guard let window, recognizer.view !== window else { return }
+    recognizer.view?.removeGestureRecognizer(recognizer)
+    window.addGestureRecognizer(recognizer)
   }
 }
 

@@ -8,11 +8,9 @@ import { Text, View } from "nitro-ui-renderer";
 
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
 import { openNewChatWithDraft } from "../../navigation/rootNavigation.ts";
-import { clearDraftAttachments } from "../../state/composerAttachments.ts";
-import { clearComposerDraft, forgetNewChatTarget } from "../../state/composerDrafts.ts";
 import { newChatDraftAtom, type PendingTask } from "../../state/newChat.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
-import { clearReviewComments } from "../../state/reviewComments.ts";
+import { clearThreadDrafts } from "../../state/threadDrafts.ts";
 import {
   holdQueuedChat,
   queuedChatDelivery,
@@ -45,10 +43,7 @@ async function confirmDelete(task: PendingTask): Promise<boolean> {
     });
     if (!confirmed) return false;
     globalVoiceSession.cancel(task.draftKey);
-    clearComposerDraft(task.draftKey);
-    forgetNewChatTarget(task.draftKey);
-    clearDraftAttachments(task.draftKey, task.environmentId);
-    clearReviewComments({ environmentId: task.environmentId, threadId: task.draft.threadId });
+    await clearThreadDrafts({ environmentId: task.environmentId, threadId: task.draft.threadId });
     return true;
   }
   const release = holdQueuedChat(task.messageId);

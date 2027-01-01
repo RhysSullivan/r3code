@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { offersLinkedEnvironments } from "@t3tools/client-runtime/link-request";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { createThreadLinksAtom } from "@t3tools/client-runtime/state/thread-links";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { threadLinkRefs } from "@t3tools/shared/threadLinks";
 import * as Schema from "effect/Schema";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -11,6 +12,7 @@ import { useMemo } from "react";
 import { useMessages } from "../../i18n/messages.ts";
 import { orchestrationEnvironment } from "../../state/orchestration.ts";
 import { peerLinkEnvironment } from "../../state/peerLinks.ts";
+import { appAtomRegistry } from "../../state/registry.ts";
 import { serverEnvironment } from "../../state/server.ts";
 import { environmentThreadShells } from "../../state/threads.ts";
 import { useAppearanceTypography } from "../../ui/fonts.ts";
@@ -18,6 +20,7 @@ import type { MarkdownStyleVariant } from "../markdown/markdownStyle.ts";
 import { useTheme } from "../../ui/theme.ts";
 import {
   FALLBACK_THREAD_TITLE,
+  linkedThreadChips,
   liveThreadLinkMarkdown,
   messageChipColor,
   messageTextColor,
@@ -26,6 +29,7 @@ import {
   threadLinkKey,
   type ThreadLinkTitle,
 } from "./threadLinkChips.logic.ts";
+import { threadChipIconsAtom, threadChipIconsKey } from "./threadChipIcons.ts";
 
 export { hasThreadLinks } from "@t3tools/shared/threadLinks";
 
@@ -84,6 +88,12 @@ const threadLinkTitlesAtom = Atom.family((key: string) => {
   }).pipe(Atom.withLabel(`nitro:thread-link-titles:${key}`));
 });
 
+const readKnownThread = {
+  has: (ref: ScopedThreadRef) =>
+    appAtomRegistry.get(environmentThreadShells.threadShellAtom(ref)) !== null,
+  refs: () => appAtomRegistry.get(environmentThreadShells.threadRefsAtom),
+};
+
 /**
  * A message's markdown with its thread links as apps/mobile's chips: each written with its
  * thread's live title, plus their `linksJson` entries. It subscribes to those titles, so call it
@@ -108,12 +118,24 @@ export function useThreadLinkChips(
   );
   const titles = useAtomValue(threadLinkTitlesAtom(key));
   const { regular, medium } = typography.nativeUiFonts;
+  const live = useMemo(
+    () => (parsed ? liveThreadLinkMarkdown(parsed, environmentId, titles, m) : text),
+    [parsed, text, environmentId, titles, m],
+  );
+  const icons = useAtomValue(
+    threadChipIconsAtom(
+      threadChipIconsKey(theme.appearance, linkedThreadChips(live, environmentId, readKnownThread)),
+    ),
+  );
   return useMemo(() => {
-    const live = parsed ? liveThreadLinkMarkdown(parsed, environmentId, titles, m) : text;
-    const entries = threadLinkEntries(live, {
-      color: messageChipColor(theme, THREAD_CHIP_ACCENT, messageTextColor(theme, variant)),
-      fontFamily: medium === regular ? "" : medium,
-    });
+    const entries = threadLinkEntries(
+      live,
+      {
+        color: messageChipColor(theme, THREAD_CHIP_ACCENT, messageTextColor(theme, variant)),
+        fontFamily: medium === regular ? "" : medium,
+      },
+      icons,
+    );
     return { text: live, linksJson: entries.length === 0 ? "" : JSON.stringify(entries) };
-  }, [parsed, text, environmentId, titles, m, theme, variant, regular, medium]);
+  }, [live, icons, theme, variant, regular, medium]);
 }

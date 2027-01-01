@@ -177,7 +177,6 @@ export function UsageAccountScreen() {
     .params as UsageRoutes["UsageAccount"];
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
   const now = useNowMinuteMs();
-  const [revealed, setRevealed] = useState(false);
   const selected = selectPresentations(
     presentations,
     environmentIds === null ? null : new Set(environmentIds.map((id) => EnvironmentId.make(id))),
@@ -209,16 +208,6 @@ export function UsageAccountScreen() {
             <Text fontSize={20} fontWeight="bold" color={theme.foreground}>
               {account.displayName ?? providerClients.get(account.driver)?.label ?? account.driver}
             </Text>
-            {account.email ? (
-              <Pressable
-                onPress={() => setRevealed((value) => !value)}
-                layout={{ minHeight: 44, justifyContent: "center" }}
-              >
-                <Text fontSize={14} color={theme.secondary}>
-                  {revealed ? account.email : "••••••@••••••"}
-                </Text>
-              </Pressable>
-            ) : null}
             {account.plan ? (
               <Text fontSize={14} color={theme.secondary}>
                 {account.plan}

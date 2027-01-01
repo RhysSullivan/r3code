@@ -9,10 +9,10 @@ import {
   moveNavigationTab,
   NAVIGATION_TAB_ORDER,
   NAVIGATION_TAB_SETTINGS_LABELS,
+  NAVIGATION_TAB_SYMBOLS,
   resolveHiddenNavigationTabs,
   resolveNavigationTabOrder,
   toggleNavigationTabVisibility,
-  type NavigationTab,
 } from "../../navigation/navigationTabs.ts";
 import { preferencesAtom, savePreferences } from "../../state/preferences.ts";
 import { Button } from "../../ui/Button.tsx";
@@ -21,13 +21,6 @@ import { Icon } from "../../ui/Icon.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { Note, SettingsPage } from "./controls.tsx";
-
-export const NAVIGATION_TAB_ICONS: Readonly<Record<NavigationTab, string>> = {
-  threads: "text.bubble",
-  pullRequests: "arrow.triangle.branch",
-  usage: "chart.bar.xaxis",
-  issues: "smallcircle.filled.circle",
-};
 
 function IconActionButton(props: {
   readonly icon: string;
@@ -76,7 +69,7 @@ export function NavigationTabsScreen() {
       <Note>
         {m(
           msg(
-            "The bottom bar shows the first three enabled sections alongside Settings. Remaining sections appear at the top of Settings. Hidden sections appear only here. Settings always stays last. Saved on this device.",
+            "The bottom bar shows the first four enabled sections alongside Settings. Remaining sections appear at the top of Settings. Hidden sections appear only here. Settings always stays last. Saved on this device.",
           ),
         )}
       </Note>
@@ -104,7 +97,7 @@ export function NavigationTabsScreen() {
               }}
             >
               <Icon
-                name={NAVIGATION_TAB_ICONS[tab]}
+                name={NAVIGATION_TAB_SYMBOLS[tab].icon}
                 size={20}
                 color={isHidden ? theme.tertiary : theme.icon}
               />

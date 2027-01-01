@@ -1,9 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
+import { HOME_SECTIONS } from "@t3tools/client-runtime/home-sections";
 
 import {
-  DEFAULT_NAVIGATION_TAB_CAPACITY,
   enabledNavigationTabs,
-  NAVIGATION_TAB_ORDER,
+  launchNavigationTab,
+  moveNavigationTab,
   overflowNavigationTabs,
   resolveHiddenNavigationTabs,
   resolveNavigationTabOrder,
@@ -12,41 +13,47 @@ import {
 } from "./navigationTabs.ts";
 
 describe("navigationTabs", () => {
-  it("defaults to Chats, PRs, Usage in the bar and Issues in Settings overflow", () => {
-    expect(resolveNavigationTabOrder(undefined)).toEqual(NAVIGATION_TAB_ORDER);
-    expect(visibleNavigationTabs(undefined, undefined, DEFAULT_NAVIGATION_TAB_CAPACITY)).toEqual([
-      "threads",
-      "pullRequests",
-      "usage",
-    ]);
-    expect(overflowNavigationTabs(undefined, undefined, DEFAULT_NAVIGATION_TAB_CAPACITY)).toEqual([
-      "issues",
-    ]);
+  it("gives the bar to the pages of Home, and Usage the first place in Settings", () => {
+    expect(visibleNavigationTabs()).toEqual([...HOME_SECTIONS]);
+    expect(overflowNavigationTabs()).toEqual(["usage"]);
   });
 
-  it("completes partial or unknown saved orders without duplicates", () => {
-    expect(resolveNavigationTabOrder(["issues", "unknown", "threads", "issues"])).toEqual([
-      "issues",
+  it("puts the pages first in an order that was saved before them", () => {
+    expect(resolveNavigationTabOrder(["threads", "pullRequests", "usage", "issues"])).toEqual([
+      "projects",
+      "notifications",
       "threads",
-      "pullRequests",
+      "groupChats",
       "usage",
     ]);
   });
 
-  it("toggles visibility and promotes overflow tabs into the bar", () => {
-    const hidden = toggleNavigationTabVisibility([], "usage");
-    expect(resolveHiddenNavigationTabs(hidden)).toEqual(["usage"]);
-    expect(enabledNavigationTabs(NAVIGATION_TAB_ORDER, hidden)).toEqual([
+  it("keeps the order the user gave the pages", () => {
+    const order = moveNavigationTab(undefined, "usage", 1);
+    expect(order).toEqual(["projects", "usage", "notifications", "threads", "groupChats"]);
+    expect(resolveNavigationTabOrder(["unknown", ...order, "usage"])).toEqual(order);
+    expect(overflowNavigationTabs(order)).toEqual(["groupChats"]);
+  });
+
+  it("shows the next one in the bar when one is hidden", () => {
+    const hidden = toggleNavigationTabVisibility([], "groupChats");
+    expect(resolveHiddenNavigationTabs(["bots", ...hidden])).toEqual(["groupChats"]);
+    expect(visibleNavigationTabs(undefined, hidden)).toEqual([
+      "projects",
+      "notifications",
       "threads",
-      "pullRequests",
-      "issues",
+      "usage",
     ]);
-    expect(visibleNavigationTabs(NAVIGATION_TAB_ORDER, hidden)).toEqual([
-      "threads",
-      "pullRequests",
-      "issues",
-    ]);
-    expect(overflowNavigationTabs(NAVIGATION_TAB_ORDER, hidden)).toEqual([]);
-    expect(toggleNavigationTabVisibility(hidden, "usage")).toEqual([]);
+    expect(
+      enabledNavigationTabs(undefined, toggleNavigationTabVisibility(hidden, "groupChats")),
+    ).toEqual(resolveNavigationTabOrder());
+  });
+
+  it("opens on the tab the app was left on, unless that one is gone from the bar", () => {
+    const visible = visibleNavigationTabs();
+    expect(launchNavigationTab(visible, undefined)).toBe("projects");
+    expect(launchNavigationTab(visible, "notifications")).toBe("notifications");
+    expect(launchNavigationTab(visible, "usage")).toBe("projects");
+    expect(launchNavigationTab([], "threads")).toBeNull();
   });
 });

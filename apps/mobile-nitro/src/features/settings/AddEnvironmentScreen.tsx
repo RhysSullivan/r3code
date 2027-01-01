@@ -4,10 +4,16 @@ import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
 import { msg } from "gt-i18n";
 import { useEffect, useRef, useState } from "react";
+import {
+  buildPairingUrl,
+  extractPairingUrlFromQrPayload,
+  parsePairingUrl,
+} from "@t3tools/client-runtime/pairing-links";
 import { useNavigation, useRoute } from "nitro-ui-navigation";
 import type { StackNavigationProp } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
 
+import { CLOUD_ENABLED } from "../../cloud/config.ts";
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
 import { t3Platform } from "../../platform/native.ts";
 import type { SettingsRoutes } from "../../routes.ts";
@@ -27,9 +33,9 @@ import { cameraPermission, QrScanner, requestCameraPermission } from "../../ui/Q
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { dismissKeyboard, showAlert } from "../../ui/uikit.ts";
+import { PersonalPairingCard } from "../connection/PersonalPairingCard.tsx";
 import { FieldRow } from "./controls.tsx";
 import { CloudEnvironmentRows } from "./EnvironmentRows.tsx";
-import { buildPairingUrl, extractPairingUrlFromQrPayload, parsePairingUrl } from "./pairing.ts";
 import { openAccount } from "./T3ConnectProfilePage.tsx";
 
 const SCAN_CARD_HEIGHT = 250;
@@ -67,7 +73,8 @@ export function AddEnvironmentScreen() {
   const signedIn = useAtomValue(cloudAccountAtom) !== null;
   const loaded = useAtomValue(cloudAccountLoadedAtom);
   const routeFor = params?.routeFor;
-  const showSignIn = !signedIn && params?.mode !== "direct" && routeFor === undefined;
+  const showSignIn =
+    CLOUD_ENABLED && !signedIn && params?.mode !== "direct" && routeFor === undefined;
   const signInFirst = showSignIn && !linkedPairingUrl;
   // Wait for a tap when sign-in comes first, and park the camera after a good scan.
   const [scannerPaused, setScannerPaused] = useState(signInFirst);
@@ -86,6 +93,10 @@ export function AddEnvironmentScreen() {
       setError(null);
     }
   }
+
+  const close = () => {
+    if (navigation.isFocused()) navigation.goBack();
+  };
 
   // A pasted pairing link fills both fields, whichever one it lands in. Split a pasted link only:
   // refilling remounts the fields, which would end typing mid-link.
@@ -159,8 +170,7 @@ export function AddEnvironmentScreen() {
         setError(firstError(result.cause));
         return;
       }
-      if (!navigation.isFocused()) return;
-      navigation.goBack();
+      close();
     });
   };
 
@@ -218,6 +228,9 @@ export function AddEnvironmentScreen() {
         paddingHorizontal={16}
         background={theme.screen}
       >
+        {routeFor === undefined && linkedPairingUrl === "" ? (
+          <PersonalPairingCard key="personal" onComplete={close} />
+        ) : null}
         {signInFirst ? signIn : null}
         {signInFirst && !cameraActive ? (
           <GroupedSection key="scan">

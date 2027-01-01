@@ -1,3 +1,4 @@
+import { isAgentGroupThread } from "@t3tools/contracts/agentGroups";
 import { useAtomValue } from "@effect/atom-react";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import {
@@ -129,18 +130,23 @@ export function ThreadLifecycleRow(props: {
     setPending(false);
   };
 
+  const isGroupChat = isAgentGroupThread(threadRef.threadId);
   const label =
     lifecycle === "snoozed"
       ? (snoozeRemainingLabel(snoozedUntil, { now }, m) ??
         m(msg({ context: "thread state" })`Snoozed`))
       : lifecycle === "settled"
-        ? m(msg({ context: "thread state" })`Settled`)
+        ? isGroupChat
+          ? m(msg({ context: "a group chat that is over" })`Closed`)
+          : m(msg({ context: "thread state" })`Settled`)
         : m(msg("Woke from snooze"));
   const actionLabel =
     lifecycle === "snoozed"
       ? m(msg("Wake now"))
       : lifecycle === "settled"
-        ? m(msg({ context: "verb, thread action" })`Un-settle`)
+        ? isGroupChat
+          ? m(msg("Reopen"))
+          : m(msg({ context: "verb, thread action" })`Un-settle`)
         : m(msg("Dismiss"));
   const pendingLabel =
     lifecycle === "snoozed"

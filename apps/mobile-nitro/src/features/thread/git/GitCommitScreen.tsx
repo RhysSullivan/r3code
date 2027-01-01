@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
+import { gitRepositoryTargetFromRoute } from "@t3tools/client-runtime/state/thread-repositories";
 import { msg } from "gt-i18n";
 import { useState } from "react";
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
@@ -47,7 +48,8 @@ export function GitCommitScreen() {
     environmentId: params.environmentId,
     threadId: params.threadId,
   }));
-  const git = useThreadGit(threadRef);
+  const [repository] = useState(() => gitRepositoryTargetFromRoute(params));
+  const git = useThreadGit(threadRef, repository);
   const { status: slimStatus, target } = git;
   const fullStatusAtom =
     target === null
@@ -193,7 +195,9 @@ export function GitCommitScreen() {
       <NavigationBar
         title={{
           text: m(msg("Commit changes")),
-          subtitle: status?.refName ?? m(msg("(detached HEAD)")),
+          subtitle: [repository?.name, status?.refName ?? m(msg("(detached HEAD)"))]
+            .filter(Boolean)
+            .join(" · "),
         }}
       />
       <ScrollPage lazy gap={20} paddingTop={16} paddingBottom={24} paddingHorizontal={16}>

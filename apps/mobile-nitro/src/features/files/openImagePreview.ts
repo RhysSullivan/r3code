@@ -4,7 +4,11 @@ import type { View } from "nitro-ui-renderer/hybrids";
 
 import type { DetailRoutes } from "../../routes.ts";
 import { watchAssetUrlState } from "../../state/assets.ts";
-import { presentImageViewer, updateImageViewer } from "../../ui/uikit.ts";
+import {
+  presentImageViewer,
+  updateImageViewer,
+  updateImageViewerOriginal,
+} from "../../ui/uikit.ts";
 
 type ImagePreviewParams = DetailRoutes["ImagePreview"];
 
@@ -40,6 +44,7 @@ export function openImagePreview(
         url: "url" in item ? item.url : "",
         title: item.title,
         ...(source === undefined ? {} : { source }),
+        ...("resource" in item && item.smallerCopy ? { isSmallerCopy: true } : {}),
       };
     }),
     Math.max(0, Math.min(items.length - 1, selectedIndex)),
@@ -53,13 +58,20 @@ export function openImagePreview(
   // first URL, and a newly minted one after its download fails.
   items.forEach((item, index) => {
     if (!("resource" in item)) return;
-    stops.push(
-      watchAssetUrlState(params.environmentId, item.resource, (state) => {
-        if (presentation !== token || state._tag === "Loading") return;
-        // A cached URL can outlive its signature; the refresh after mount brings a live one.
-        if (state._tag === "Success" && state.expiresAt <= Date.now()) return;
-        updateImageViewer(index, state._tag === "Success" ? state.url : "");
-      }),
-    );
+    const deliver = (
+      resource: typeof item.resource,
+      update: (index: number, url: string) => void,
+    ) => {
+      stops.push(
+        watchAssetUrlState(params.environmentId, resource, (state) => {
+          if (presentation !== token || state._tag === "Loading") return;
+          // A cached URL can outlive its signature; the refresh after mount brings a live one.
+          if (state._tag === "Success" && state.expiresAt <= Date.now()) return;
+          update(index, state._tag === "Success" ? state.url : "");
+        }),
+      );
+    };
+    deliver(item.smallerCopy ?? item.resource, updateImageViewer);
+    if (item.smallerCopy) deliver(item.resource, updateImageViewerOriginal);
   });
 }

@@ -3,6 +3,7 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { msg } from "gt-i18n";
+import type { ReactNode } from "react";
 import { Image, ScrollView, ScrollViewContent, Text, View } from "nitro-ui-renderer";
 import { ImageLoader } from "nitro-ui-renderer/hybrids";
 
@@ -16,10 +17,13 @@ import {
 } from "../../state/composerAttachments.ts";
 import { useAssetImageLoader } from "../../ui/assetImages.ts";
 import { Icon } from "../../ui/Icon.tsx";
-import { MenuOverlay } from "../../ui/MenuButton.tsx";
+import { type MenuItem, MenuOverlay } from "../../ui/MenuButton.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
+import { useMediaDragRef } from "../../ui/mediaDrag.ts";
 import { useTheme } from "../../ui/theme.ts";
-import { formatVoiceElapsed } from "../voice/voiceInputPresentation.ts";
+import { shownPictureResource } from "../files/openAttachment.ts";
+import { VOICE_HEIGHT, VoiceMessage } from "./VoiceMessage.tsx";
+import type { ComposerStash } from "./useComposerStash.ts";
 
 // apps/mobile's ComposerAttachmentStrip: 72 pt tiles, 16 pt corners, a 22 pt remove button.
 const TILE = 72;
@@ -48,7 +52,15 @@ const SECRET_MENU_ITEM = {
   systemImage: "lock",
 } as const;
 
-/** apps/mobile's ComposerAttachmentButton: Camera / Photo Library / Choose Files / Add Secret. */
+const STASH_MENU_ITEM = { id: "stash", group: "", on: false, systemImage: "archivebox" } as const;
+const PROMPTS_MENU_ITEM = {
+  id: "prompts",
+  group: "",
+  on: false,
+  systemImage: "tray.full",
+} as const;
+
+/** apps/mobile's ComposerAttachmentButton, prompt stash included: Camera / Photo Library / Choose Files / Add Secret. */
 export function AttachButton(props: {
   readonly size: number;
   readonly enabled: boolean;
@@ -57,14 +69,35 @@ export function AttachButton(props: {
   readonly onPick: (source: "media" | "camera" | "files") => void;
   /** Present when the environment can keep a key out of chat. */
   readonly onAddSecret?: () => void;
+  readonly stash?: ComposerStash | undefined;
 }) {
   const theme = useTheme();
   const m = useMessages();
+  const { stash } = props;
   const items = [
     ...MEDIA_MENU,
     ...(props.supportsFiles ? [FILES_MENU_ITEM] : []),
     ...(props.onAddSecret ? [SECRET_MENU_ITEM] : []),
   ];
+  const stashItems: MenuItem[] = [];
+  if (stash?.hasContent) {
+    stashItems.push({ ...STASH_MENU_ITEM, title: m(msg("Stash prompt")) });
+  }
+  if (stash && stash.prompts.length > 0) {
+    stashItems.push(
+      {
+        ...PROMPTS_MENU_ITEM,
+        title: m(msg`Stashed prompts (${{ count: stash.prompts.length }})`),
+      },
+      ...stash.prompts.map(({ id, title }) => ({
+        id,
+        title,
+        group: "",
+        on: false,
+        parent: PROMPTS_MENU_ITEM.id,
+      })),
+    );
+  }
   return (
     <View
       layout={{
@@ -77,16 +110,28 @@ export function AttachButton(props: {
       <Icon name="plus" size={20} color={props.enabled ? theme.foreground : theme.tertiary} />
       {props.enabled ? (
         <MenuOverlay
-          accessibilityTitle={m(msg("Add attachment"))}
-          items={items.map((item) => ({
-            ...item,
-            title: m(
-              item.id === "camera" && props.supportsFiles ? msg("Take Photo or Video") : item.title,
-            ),
-          }))}
+          accessibilityTitle={
+            stashItems.length > 0
+              ? m(msg("Attachments and prompt stash"))
+              : m(msg("Add attachment"))
+          }
+          items={[
+            ...items.map((item) => ({
+              ...item,
+              title: m(
+                item.id === "camera" && props.supportsFiles
+                  ? msg("Take Photo or Video")
+                  : item.title,
+              ),
+            })),
+            ...stashItems,
+          ]}
           onSelect={(id) => {
             const item = items.find((candidate) => candidate.id === id);
-            if (item?.id === "secret") props.onAddSecret?.();
+            const prompt = stash?.prompts.find((candidate) => candidate.id === id);
+            if (prompt) stash?.onOpen(prompt);
+            else if (id === STASH_MENU_ITEM.id) stash?.onStash();
+            else if (item?.id === "secret") props.onAddSecret?.();
             else if (item !== undefined) props.onPick(item.id);
           }}
         />
@@ -97,7 +142,7 @@ export function AttachButton(props: {
 
 // One loader per cached file, so a tile that re-renders keeps its decoded image.
 const localLoaders = new Map<string, ImageLoader>();
-function localImageLoader(path: string): ImageLoader {
+export function localImageLoader(path: string): ImageLoader {
   const cached = localLoaders.get(path);
   if (cached !== undefined) return cached;
   if (localLoaders.size >= 200) localLoaders.delete(localLoaders.keys().next().value!);
@@ -131,41 +176,6 @@ function RemoveButton(props: { readonly name: string; readonly onPress: () => vo
         <Icon name="xmark" size={9} color={ON_OVERLAY} />
       </View>
     </Pressable>
-  );
-}
-
-const VOICE_BLUE = "#087AFF";
-const VOICE_HEIGHT = 48;
-
-export function VoiceMessage(props: { readonly duration: number }) {
-  return (
-    <View
-      layout={{
-        flexDirection: "row",
-        alignSelf: "flex-start",
-        alignItems: "center",
-        gap: 8,
-        height: VOICE_HEIGHT,
-        paddingLeft: 8,
-        paddingRight: 16,
-      }}
-      style={{ background: VOICE_BLUE, cornerRadius: VOICE_HEIGHT / 2 }}
-    >
-      <View
-        layout={{ width: 32, height: 32, alignItems: "center", justifyContent: "center" }}
-        style={{ background: ON_OVERLAY, cornerRadius: 16 }}
-      >
-        <Icon name="play.fill" size={16} color={VOICE_BLUE} />
-      </View>
-      <View layout={{ flexDirection: "row" }}>
-        <Icon name="waveform" size={22} color={ON_OVERLAY} />
-        <Icon name="waveform" size={22} color={ON_OVERLAY} />
-        <Icon name="waveform" size={22} color={ON_OVERLAY} />
-      </View>
-      <Text fontSize={14} fontWeight="medium" color={ON_OVERLAY} iosRenderer="label">
-        {formatVoiceElapsed(props.duration)}
-      </Text>
-    </View>
   );
 }
 
@@ -253,10 +263,16 @@ function DraftTile(props: {
   const { attachment } = props;
   const preview = attachment.thumbnailPath || (attachment.kind === "image" ? attachment.path : "");
   const duration = voiceMessageDuration(attachment);
+  const dragRef = useMediaDragRef({
+    source: attachment.path,
+    name: attachment.name,
+    mimeType: attachment.mimeType,
+  });
   if (duration !== null) return <VoiceMessage duration={duration} />;
   if (preview === "") return <FileTile name={attachment.name} />;
   return (
     <View
+      ref={dragRef}
       layout={{ width: TILE, height: TILE }}
       style={{ background: theme.subtle, cornerRadius: RADIUS }}
     >
@@ -299,13 +315,7 @@ function QueuedTile(props: {
   const theme = useTheme();
   const { attachment } = props;
   const isImage = attachment.type === "image" || attachment.mimeType.startsWith("image/");
-  const resource = {
-    _tag: "attachment",
-    attachmentId: attachment.id,
-    fileName: attachment.name,
-    mimeType: attachment.mimeType,
-    disposition: "inline",
-  } as const;
+  const resource = shownPictureResource(attachment);
   const state = useAssetUrlState(props.environmentId, resource);
   // By the file's own key, so a URL minted again after a reconnect downloads nothing.
   const loader = useAssetImageLoader(props.environmentId, resource, isImage ? state : null);
@@ -418,9 +428,38 @@ function CompactUploadBadge(props: {
   );
 }
 
+/** `limit` thumbnails fit, with a sliver of the next one; the rest scroll sideways. */
+function CompactStrip(props: { readonly children: ReactNode; readonly limit: number }) {
+  return (
+    <ScrollView
+      showsHorizontalScrollIndicator={false}
+      layout={{
+        flex: undefined,
+        flexDirection: "row",
+        height: 44,
+        maxWidth: props.limit * (COMPACT_TILE + 4) + 16,
+      }}
+    >
+      <ScrollViewContent
+        // The right padding holds the last thumbnail's remove button.
+        layout={{
+          height: 44,
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 4,
+          paddingLeft: 4,
+          paddingRight: 7,
+        }}
+      >
+        {props.children}
+      </ScrollViewContent>
+    </ScrollView>
+  );
+}
+
 /**
- * apps/mobile's compact attachments: while the draft is one line, its first attachments ride the
- * bar as small thumbnails, with a count for the rest.
+ * apps/mobile's compact attachments: while the draft is one line, its attachments ride the bar as
+ * small thumbnails.
  */
 export function CompactAttachments(props: {
   readonly environmentId: EnvironmentId;
@@ -431,12 +470,9 @@ export function CompactAttachments(props: {
 }) {
   const theme = useTheme();
   const m = useMessages();
-  const rest = props.attachments.length - props.limit;
   return (
-    <View
-      layout={{ height: 44, flexDirection: "row", alignItems: "center", gap: 4, paddingLeft: 4 }}
-    >
-      {props.attachments.slice(0, props.limit).map((attachment) => {
+    <CompactStrip limit={props.limit}>
+      {props.attachments.map((attachment) => {
         const preview =
           attachment.thumbnailPath || (attachment.kind === "image" ? attachment.path : "");
         return (
@@ -489,21 +525,6 @@ export function CompactAttachments(props: {
           </View>
         );
       })}
-      {rest > 0 ? (
-        <View
-          layout={{
-            width: COMPACT_TILE,
-            height: COMPACT_TILE,
-            justifyContent: "center",
-            alignItems: "center",
-          }}
-          style={{ background: theme.subtle, cornerRadius: 8 }}
-        >
-          <Text fontSize={11} fontWeight="bold" color={theme.muted}>
-            {`+${rest}`}
-          </Text>
-        </View>
-      ) : null}
-    </View>
+    </CompactStrip>
   );
 }

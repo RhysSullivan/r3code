@@ -35,11 +35,12 @@ import {
   respondingRequestsAtom,
   respondToApproval,
   selectUserInputOption,
-  setUserInputCustomAnswer,
   submitUserInput,
   userInputDrafts,
   userInputDraftsAtom,
 } from "../../state/threadRequests.ts";
+import { useAnswerDrafts } from "../../state/questionAttachments.ts";
+import { QuestionAttachments } from "./QuestionAttachments.tsx";
 import { Button } from "../../ui/Button.tsx";
 import { ContextMenu } from "../../ui/ContextMenu.tsx";
 import { GlassSurface } from "../../ui/GlassSurface.tsx";
@@ -377,7 +378,6 @@ export function PendingUserInputCard(props: {
   readonly request: ThreadPendingUserInput;
   readonly canOperate: boolean;
   readonly onStop: (() => void) | null;
-  readonly composerShowsStop: boolean;
 }) {
   const theme = useTheme();
   const m = useMessages();
@@ -386,9 +386,15 @@ export function PendingUserInputCard(props: {
   const footer = useRef<ViewRef>(null);
   const drafts = userInputDrafts(useAtomValue(userInputDraftsAtom), props.threadRef, request);
   const responding = useAtomValue(respondingRequestsAtom)[request.requestId] === true;
-  const answers = buildPendingUserInputAnswers(request.questions, drafts);
+  const answers = buildPendingUserInputAnswers(
+    request.questions,
+    useAnswerDrafts(props.threadRef, request, drafts),
+  );
   const canRespond = request.responseCapability !== "not_resumable";
   const disabled = !canRespond || responding;
+  const submit = () => {
+    if (props.canOperate) void submitUserInput(props.threadRef, request);
+  };
   const stop = props.onStop ? (
     <View
       layout={{ width: 44, height: 44, alignItems: "center", justifyContent: "center" }}
@@ -444,7 +450,7 @@ export function PendingUserInputCard(props: {
             onPress={() => setCollapsed(false)}
           />
         </View>
-        {props.composerShowsStop ? null : stop}
+        {stop}
       </View>
     );
   }
@@ -483,7 +489,7 @@ export function PendingUserInputCard(props: {
                   </Text>
                 ) : null}
                 <GroupedSection>
-                  {question.options.map((option) => {
+                  {question.options.map((option, optionIndex) => {
                     const value = option.value ?? option.label.trim();
                     const selected = isPendingUserInputOptionSelected(question, draft, value);
                     const description =
@@ -494,6 +500,9 @@ export function PendingUserInputCard(props: {
                       : m(msg`${{ title }} (not selected)`);
                     return (
                       <View key={value}>
+                        {optionIndex === 0 ? null : (
+                          <View layout={{ height: 1 }} style={{ background: theme.borderSubtle }} />
+                        )}
                         <View
                           layout={{
                             flexDirection: "row",
@@ -548,32 +557,13 @@ export function PendingUserInputCard(props: {
                   })}
                 </GroupedSection>
                 {question.allowCustomAnswer !== false ? (
-                  <TextInput
-                    multiline
-                    defaultValue={draft?.customAnswer ?? ""}
-                    placeholder={
-                      question.options.length === 0
-                        ? m(msg("Type your answer"))
-                        : m(msg("Or type a custom answer"))
-                    }
-                    onTextChanged={(change) =>
-                      setUserInputCustomAnswer(props.threadRef, request, question, change.text)
-                    }
-                    layout={{
-                      minHeight: 48,
-                      maxHeight: 140,
-                      height: undefined,
-                      paddingLeft: 14,
-                      paddingRight: 14,
-                      paddingTop: 12,
-                      paddingBottom: 12,
-                      borderWidth: 1,
-                    }}
-                    style={{
-                      background: theme.inputBackground,
-                      cornerRadius: 16,
-                      borderColor: theme.inputBorder,
-                    }}
+                  <QuestionAttachments
+                    threadRef={props.threadRef}
+                    request={request}
+                    question={question}
+                    enabled={!disabled}
+                    onSubmit={submit}
+                    value={draft?.customAnswer ?? ""}
                   />
                 ) : null}
               </QuestionLayout>
@@ -603,19 +593,20 @@ export function PendingUserInputCard(props: {
               fullWidth
               tone={answers ? "primary" : "secondary"}
               disabled={!props.canOperate || disabled || answers === null}
-              onPress={() => void submitUserInput(props.threadRef, request)}
+              onPress={submit}
             />
           </View>
           {stop}
         </View>
         {request.dismissible ? (
-          <Button
-            label={m(msg("Dismiss without answering"))}
-            tone="text"
-            fullWidth
-            disabled={responding}
-            onPress={() => void dismissUserInput(props.threadRef, request)}
-          />
+          <View layout={{ alignSelf: "flex-start" }}>
+            <Button
+              label={m(msg("Dismiss without answering"))}
+              tone="text"
+              disabled={responding}
+              onPress={() => void dismissUserInput(props.threadRef, request)}
+            />
+          </View>
         ) : null}
         {props.canOperate ? null : (
           <Text fontSize={12} color={theme.tertiary}>
@@ -627,8 +618,8 @@ export function PendingUserInputCard(props: {
   );
 }
 
-// The composer pill at its largest, its bottom gutter, and the gaps around the card.
-const COMPOSER_RESERVE = 96;
+// The gutter below the card, which stands in for the composer, and the gap above it.
+const COMPOSER_RESERVE = 34;
 const MIN_CARD_HEIGHT = 200;
 // Card padding, border and the gaps around the question text and the footer.
 const QUESTION_CARD_SPACING = 56;

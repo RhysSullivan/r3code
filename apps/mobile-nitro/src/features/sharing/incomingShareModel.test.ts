@@ -58,15 +58,16 @@ describe("incomingShareModel", () => {
       },
       {
         shareType: "file",
-        value: "file:///tmp/spec.pdf",
+        value: "file:///tmp/1-the%20spec.pdf",
         mimeType: "application/pdf",
-        originalName: "spec.pdf",
+        originalName: "the spec.pdf",
         sizeBytes: 99,
       },
     ]);
     expect(parsed).not.toBeNull();
     expect(parsed?.text).toBe("Screenshot");
-    expect(parsed?.fileURLs).toEqual(["file:///tmp/1.png", "file:///tmp/spec.pdf"]);
+    expect(parsed?.fileURLs).toEqual(["file:///tmp/1.png", "file:///tmp/1-the%20spec.pdf"]);
+    expect(parsed?.originalNames.get("1-the spec.pdf")).toBe("the spec.pdf");
     expect(parsed?.fingerprint).toBeTruthy();
   });
 

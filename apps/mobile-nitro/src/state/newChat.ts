@@ -81,6 +81,8 @@ import {
 export type NewChatDraft = {
   readonly threadId: ThreadId;
   readonly environmentId: EnvironmentId | null;
+  /** The user picked the machine by hand, so another project keeps it. */
+  readonly environmentPicked?: boolean;
   readonly projectId: ProjectId | null;
   /** null follows the project's default (`defaultThreadEnvMode`). */
   readonly workspaceMode: "local" | "worktree" | null;
@@ -92,6 +94,8 @@ export type NewChatDraft = {
   readonly repositories: ReadonlyArray<string> | null;
   /** A pull request the thread starts from, in its own worktree at the PR's head. */
   readonly pullRequestReference?: string;
+  /** `/captain` armed this draft: its thread starts as a captain. */
+  readonly captain?: boolean;
   /** The group the thread joins; it stays when the draft moves to another project. */
   readonly group?: ThreadGroup;
 };
@@ -124,7 +128,7 @@ export const newChatDraftAtom = Atom.make<NewChatDraft | null>(null).pipe(
   Atom.withLabel("nitro:new-chat-draft"),
 );
 
-function newChatTitle(text: string, attachments: ReadonlyArray<DraftAttachment>) {
+export function newChatTitle(text: string, attachments: ReadonlyArray<DraftAttachment>) {
   return deriveThreadTitleSeed(
     {
       text,
@@ -190,25 +194,11 @@ export const pendingTasksAtom = Atom.family((activeDraftKey: string | undefined)
 
 export type PendingTask = Atom.Type<ReturnType<typeof pendingTasksAtom>>[number];
 
-let threadFilesRestored = false;
-
-// An existing thread's unsent files, once: a later pass would bring back files a send has taken.
-function restoreThreadDraftFiles() {
-  if (threadFilesRestored) return;
-  threadFilesRestored = true;
-  for (const [key, { files, newChat }] of Object.entries(appAtomRegistry.get(composerDraftsAtom))) {
-    if (files && !newChat && readDraftAttachments(key).length === 0) {
-      restoreDraftAttachments(key, files.environmentId, files.attachments);
-    }
-  }
-}
-
 /** Gives each unsent new chat back the model, permissions and files it was saved with. */
 export async function restoreUnsentNewChats(): Promise<void> {
   const [outboxReady] = await Promise.all([
     startThreadOutbox(),
-    // With the drafts' text, so a thread's draft is never shown without its files.
-    waitForComposerDraftsLoaded().then(restoreThreadDraftFiles),
+    waitForComposerDraftsLoaded(),
     waitForReviewCommentsLoaded(),
   ]);
   if (!outboxReady || appAtomRegistry.get(unsentNewChatsReadyAtom)) return;
@@ -500,6 +490,9 @@ export async function startNewChat(input: {
     return { failure: mNow(msg("Choose a project first.")) };
   }
   const environmentId = draft.environmentId;
+  // Read live: a `/captain` in this same send armed it after the last render.
+  const current = appAtomRegistry.get(newChatDraftAtom);
+  const captain = (current?.threadId === draft.threadId ? current : draft).captain === true;
   const project = appAtomRegistry.get(
     environmentProjects.projectAtom({ environmentId, projectId: draft.projectId }),
   );
@@ -563,6 +556,7 @@ export async function startNewChat(input: {
     ...(workspaceMode === "worktree" && draft.repositories !== null
       ? { repositories: draft.repositories }
       : {}),
+    ...(captain && config?.settings.captainsEnabled !== false ? { captain: true } : {}),
     createdAt: new Date().toISOString(),
   }).catch((error: unknown) => {
     chips.restore();

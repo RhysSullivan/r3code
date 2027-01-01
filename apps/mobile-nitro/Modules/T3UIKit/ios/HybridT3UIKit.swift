@@ -18,6 +18,16 @@ final class HybridT3UIKit: HybridT3UIKitSpec {
     }
   }
 
+  func copyWithContext(text: String, fragment: String) throws {
+    DispatchQueue.main.async { ContextClipboard.write(text: text, fragment: fragment) }
+  }
+
+  func attachContextToCopy(text: String, fragment: String, expectedText: String) throws {
+    DispatchQueue.main.async {
+      ContextClipboard.attach(text: text, fragment: fragment, expectedText: expectedText)
+    }
+  }
+
   func presentSheet(
     content: any HybridViewControllerSpec, title: String, searchPlaceholder: String,
     fitsContent _: Bool, onSearchTextChanged: any Callback<(String), Void>,
@@ -72,6 +82,12 @@ final class HybridT3UIKit: HybridT3UIKitSpec {
   func setComposeTabHidden(hidden: Bool) throws {
     DispatchQueue.main.async {
       MainActor.assumeIsolated { ComposeTab.setPushed(hidden) }
+    }
+  }
+
+  func setTabBarReplaced(replaced: Bool) throws {
+    DispatchQueue.main.async {
+      MainActor.assumeIsolated { ComposeTab.setReplaced(replaced) }
     }
   }
 
@@ -195,9 +211,18 @@ final class HybridT3UIKit: HybridT3UIKitSpec {
   }
 
   func shareURL(url: String) throws {
+    guard let target = URL(string: url) else { return }
+    share(target)
+  }
+
+  func shareText(text: String) throws {
+    share(text)
+  }
+
+  private func share(_ item: Any) {
     DispatchQueue.main.async {
-      guard let target = URL(string: url), let presenter = topViewController() else { return }
-      let share = UIActivityViewController(activityItems: [target], applicationActivities: nil)
+      guard let presenter = topViewController() else { return }
+      let share = UIActivityViewController(activityItems: [item], applicationActivities: nil)
       // iPad and the iPhone Duo's wide layout present it as a popover.
       share.popoverPresentationController?.sourceView = presenter.view
       share.popoverPresentationController?.sourceRect = CGRect(
@@ -468,6 +493,14 @@ final class HybridT3UIKit: HybridT3UIKitSpec {
     MainActor.assumeIsolated { HitchMonitor.shared.clear() }
   }
 
+  func announceStatus(message: String) throws {
+    DispatchQueue.main.async {
+      guard UIAccessibility.isVoiceOverRunning, UIApplication.shared.applicationState == .active else { return }
+      let text = NSAttributedString(string: message, attributes: [.accessibilitySpeechQueueAnnouncement: true])
+      UIAccessibility.post(notification: .announcement, argument: text)
+    }
+  }
+
   func impactHaptic() throws {
     DispatchQueue.main.async {
       UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -481,6 +514,16 @@ final class HybridT3UIKit: HybridT3UIKitSpec {
   func rasterizeSvg(svg: String, pixelSize: Double) throws -> any Promise<ArrayBuffer> {
     return .async {
       try ArrayBuffer.copy(data: try SvgRasterizer.png(Data(svg.utf8), pixelSize: pixelSize))
+    }
+  }
+  func rasterizeGlyph(text: String, foreground: String, background: String, pixelSize: Double)
+    throws -> any Promise<ArrayBuffer>
+  {
+    return .async {
+      try ArrayBuffer.copy(
+        data: GlyphRasterizer.png(
+          text, foreground: cssColor(foreground), background: cssColor(background),
+          pixelSize: pixelSize))
     }
   }
   func setFocusedTextSelection(start: Double, end: Double) throws {
@@ -948,8 +991,11 @@ final class ComposeTab: UIView, UITabBarDelegate {
   private let composeButton = UIButton(type: .system)
   private var tabItems: [UITabBarItem] = []
   private var observation: NSKeyValueObservation?
-  /// Tab icons that load asynchronously (bundled images) arrive after the items are built.
-  private var imageObservations: [NSKeyValueObservation] = []
+  /// Tab icons that load asynchronously (bundled images) arrive after the items are built, and a
+  /// tab's dot comes and goes.
+  private var itemObservations: [NSKeyValueObservation] = []
+  /// The tabs that the items were built for. Their order can change in Settings.
+  private var builtTabs: [ObjectIdentifier] = []
 
   static func setPostureListener(_ listener: (any Callback<(String), Void>)?) {
     postureListener = listener
@@ -1158,6 +1204,15 @@ final class ComposeTab: UIView, UITabBarDelegate {
     current?.applyPlacement(animated: changed)
   }
 
+  /// A sidebar has the tabs' place, so there is no bar in any form.
+  private static var replaced = false
+
+  static func setReplaced(_ next: Bool) {
+    guard replaced != next else { return }
+    replaced = next
+    current?.applyPlacement()
+  }
+
   /// The top of the visible floating tab bar's glass (8 pt above its tab row, as in
   /// `extraTabRootBottomInset`) in `view`'s coordinates; nil on the rail, while the bar is hidden
   /// (a pushed screen, a hidden sidebar) or outside `view`.
@@ -1214,7 +1269,7 @@ final class ComposeTab: UIView, UITabBarDelegate {
   /// screens (like ThreadScreen) or a split view's secondary detail column.
   private func syncTabRootInsets() {
     guard let controller else { return }
-    let extra = usesRail ? 0 : extraTabRootBottomInset(for: controller)
+    let extra = usesRail || Self.replaced ? 0 : extraTabRootBottomInset(for: controller)
     for tabChild in controller.viewControllers ?? [] {
       if let split = Self.firstSplitViewController(in: tabChild) {
         let primary = split.viewController(for: .primary) as? UINavigationController
@@ -1340,13 +1395,14 @@ final class ComposeTab: UIView, UITabBarDelegate {
     attach(to: column ?? controller.view)
     // Inside the sidebar column the bar leaves with the sidebar; only the window-level bar fades.
     let hidden =
-      rail || (column == nil && (Self.pushed || isActiveSplitSidebarHidden(in: controller)))
+      rail || Self.replaced || (column == nil && (Self.pushed || isActiveSplitSidebarHidden(in: controller)))
+    let showsSystemBar = rail && !Self.replaced
     if #available(iOS 18.0, *) {
-      if controller.isTabBarHidden != !rail {
-        controller.setTabBarHidden(!rail, animated: false)
+      if controller.isTabBarHidden != !showsSystemBar {
+        controller.setTabBarHidden(!showsSystemBar, animated: false)
       }
     } else {
-      controller.tabBar.isHidden = !rail
+      controller.tabBar.isHidden = !showsSystemBar
     }
     if controller.additionalSafeAreaInsets.bottom != 0 {
       controller.additionalSafeAreaInsets.bottom = 0
@@ -1453,10 +1509,19 @@ final class ComposeTab: UIView, UITabBarDelegate {
 
   private func rebuildItems() {
     let children = controller?.viewControllers ?? []
-    imageObservations = children.map { child in
-      child.tabBarItem.observe(\.image) { [weak self] _, _ in
-        DispatchQueue.main.async { self?.rebuildItems() }
-      }
+    builtTabs = children.map { ObjectIdentifier($0) }
+    itemObservations = children.enumerated().flatMap { index, child in
+      [
+        child.tabBarItem.observe(\.image) { [weak self] _, _ in
+          DispatchQueue.main.async { self?.rebuildItems() }
+        },
+        child.tabBarItem.observe(\.badgeValue) { [weak self] item, _ in
+          MainActor.assumeIsolated {
+            guard let self, self.tabItems.indices.contains(index) else { return }
+            self.tabItems[index].badgeValue = item.badgeValue
+          }
+        },
+      ]
     }
     tabItems = children.enumerated().map { index, child in
       let item = UITabBarItem(title: nil, image: Self.tabIcon(child.tabBarItem.image), tag: index)
@@ -1465,6 +1530,7 @@ final class ComposeTab: UIView, UITabBarDelegate {
       if let selectedImage = child.tabBarItem.selectedImage {
         item.selectedImage = Self.tabIcon(selectedImage)
       }
+      item.badgeValue = child.tabBarItem.badgeValue
       return item
     }
     tabBar.items = tabItems
@@ -1537,7 +1603,9 @@ final class ComposeTab: UIView, UITabBarDelegate {
       syncTabRootInsets()
     }
     guard !rail else { return }
-    if tabItems.count != (controller?.viewControllers?.count ?? 0) { rebuildItems() }
+    if builtTabs != (controller?.viewControllers ?? []).map({ ObjectIdentifier($0) }) {
+      rebuildItems()
+    }
     updateSelection()
   }
 

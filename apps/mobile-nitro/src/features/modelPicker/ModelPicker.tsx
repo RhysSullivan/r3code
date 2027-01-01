@@ -5,12 +5,16 @@ import {
 } from "@t3tools/client-runtime/model-option-memory";
 import { rankModelPickerSearch } from "@t3tools/client-runtime/model-search";
 import {
-  isReasoningSelect,
+  buildTraitsTriggerDisplay,
+  getPromptControlledTraits,
+  getTraitSelectChange,
   selectableProviderOptionChoices,
 } from "@t3tools/client-runtime/model-traits";
 import { textGenerationConfig } from "@t3tools/client-runtime/settings-models";
 import { pinnedQueuedEditModel } from "@t3tools/client-runtime/queued-run-edit";
+import type { EnvironmentThreadOutline } from "@t3tools/client-runtime/state/models";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { deriveReportedModelSelection } from "@t3tools/client-runtime/state/thread-execution";
 import { resolveUnstartedThreadModelSelection } from "@t3tools/client-runtime/state/unstarted-thread-model";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { managedRuntimeModeDenial } from "@t3tools/contracts/managedPolicy";
@@ -22,6 +26,7 @@ import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import {
   getProviderOptionCurrentLabel,
   getProviderOptionCurrentValue,
+  isClaudeUltrathinkPrompt,
   normalizeSelectionOptions,
 } from "@t3tools/shared/model";
 import { themeColorWithAlpha } from "@t3tools/shared/mobileTheme";
@@ -57,8 +62,10 @@ import {
 
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
 import { useViewControllerSize } from "../../navigation/createSheetStackNavigator.tsx";
+import { composerDraftsAtom, setComposerDraftText } from "../../state/composerDrafts.ts";
 import type { Preferences } from "../../state/preferences.logic.ts";
 import { preferencesAtom, readPreferences } from "../../state/preferences.ts";
+import { projectChatDraftAtom } from "../../state/projectChatDraft.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import {
   defaultNewThreadModel,
@@ -68,6 +75,7 @@ import {
 } from "../../state/newChat.ts";
 import { serverEnvironment } from "../../state/server.ts";
 import {
+  composerDraftKey,
   isQueuedRunEditSaving,
   selectComposerModel,
   useQueuedRunEdit,
@@ -76,6 +84,7 @@ import {
   type ComposerSettings,
   composerSettingsAtom,
   environmentProjects,
+  environmentThreadDetails,
   environmentThreadShells,
   setComposerRuntimeMode,
 } from "../../state/threads.ts";
@@ -86,6 +95,7 @@ import { useBottomInset } from "../../ui/bottomInsets.ts";
 import { useSafeArea } from "../../ui/safeArea.ts";
 import { Switch } from "../../ui/Switch.tsx";
 import { useTheme } from "../../ui/theme.ts";
+import { alert, impactHaptic } from "../../ui/uikit.ts";
 import {
   buildModelOptions,
   findModelOption,
@@ -94,7 +104,9 @@ import {
   optionDescriptors,
   withOption,
 } from "./modelOptions.ts";
+import { ChatGptSharingStatus } from "./ChatGptSharingStatus.tsx";
 import { ProviderIcon, ProviderInstanceIcon } from "./ProviderIcon.tsx";
+import { SHOWS_OLDER_MODELS } from "@t3tools/client-runtime/provider-models";
 
 type ThreadRef = { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
 export type DraftModelPickerTarget = {
@@ -142,12 +154,34 @@ const queryAtom = Atom.make("").pipe(Atom.keepAlive);
 const expandedLegacyAtom = Atom.make<ReadonlySet<string>>(new Set<string>()).pipe(Atom.keepAlive);
 const railAtom = Atom.make<Rail | null>(null).pipe(Atom.keepAlive);
 
+/** Switches the thread's composer to `option`, with the options last used for it. */
+export function pickThreadModel(
+  ref: ThreadRef,
+  { selection: pick, driver, capabilities }: ModelOption,
+  stored: ModelSelection | null,
+  current: ModelSelection | null,
+) {
+  const remembered = withRememberedModelOptions(readPreferences().modelOptionMemory, pick);
+  const next = normalizeSelectionOptions(
+    stored ? withStoredModelOptions(remembered, stored) : remembered,
+    driver,
+    capabilities,
+    current,
+  );
+  rememberModelPick(ref.threadId, next);
+  selectComposerModel(ref, next);
+}
+
 /**
  * The model and permissions the composer's text runs with: an edited queued message's own model,
  * else the composer's picks, else the thread's.
  */
 export function useThreadPicks(ref: ThreadRef | null) {
   const shell = useAtomValue(ref ? environmentThreadShells.threadShellAtom(ref) : NO_SHELL);
+  const reported = useAtomValue(
+    ref ? environmentThreadDetails.threadOutlineAtom(ref) : NO_SHELL,
+    reportedModelSelectionOf,
+  );
   const settings = useAtomValue(ref ? composerSettingsAtom(ref) : NO_SETTINGS);
   const queuedEdit = useQueuedRunEdit(ref);
   const config = useAtomValue(serverEnvironment.configValueAtom(ref?.environmentId ?? null));
@@ -156,7 +190,10 @@ export function useThreadPicks(ref: ThreadRef | null) {
   const lastModel = useAtomValue(preferencesAtom, lastModelSelectionOf);
   const draftProjectId =
     shell === null && draft !== null && draft.threadId === ref?.threadId ? draft.projectId : null;
-  const projectId = shell?.projectId ?? draftProjectId;
+  const projectChat = useAtomValue(projectChatDraftAtom, (chat) =>
+    chat?.threadId === ref?.threadId ? chat : null,
+  );
+  const projectId = shell?.projectId ?? projectChat?.projectId ?? draftProjectId;
   const project = useAtomValue(
     ref && projectId
       ? environmentProjects.projectAtom({ environmentId: ref.environmentId, projectId })
@@ -171,6 +208,7 @@ export function useThreadPicks(ref: ThreadRef | null) {
           defaultNewThreadModel(config, project, null),
         )
       : null) ??
+    projectChat?.modelSelection ??
     (draftProjectId ? defaultNewThreadModel(config, project, lastModel) : null);
   const options = buildModelOptions(config, selection, projectId);
   const current = findModelOption(config, options, selection);
@@ -181,28 +219,51 @@ export function useThreadPicks(ref: ThreadRef | null) {
     selection,
     /** The model saved on the thread, whatever the composer has picked since. */
     stored: shell?.modelSelection ?? null,
+    /** What the agent says it runs with, for options nobody picked. */
+    reported,
     current,
     runtimeMode:
       settings.runtimeMode ??
       shell?.runtimeMode ??
-      (draftProjectId ? defaultNewThreadRuntimeMode(config, project) : "full-access"),
+      (draftProjectId || projectChat
+        ? defaultNewThreadRuntimeMode(config, project)
+        : "full-access"),
   };
 }
 const lastModelSelectionOf = (preferences: Preferences) => preferences.lastModelSelection;
+const reportedModelSelectionOf = (thread: EnvironmentThreadOutline | null) =>
+  thread === null ? null : deriveReportedModelSelection(thread.projection);
 const NO_SHELL = Atom.make(null);
 const NO_PROJECT = Atom.make(null);
 const NO_SETTINGS = Atom.make<ComposerSettings>({});
 
-/** What the composer chip shows: the model's short name and its reasoning effort. */
-export function useModelSummary(current: ModelOption | null, selection: ModelSelection | null) {
+/** What the composer chip shows: the model's short name and its effort, speed and other options. */
+export function useModelSummary(
+  {
+    current,
+    selection,
+    reported,
+  }: Pick<ReturnType<typeof useThreadPicks>, "current" | "selection" | "reported">,
+  prompt: string,
+) {
   const m = useMessages();
-  const effort = optionDescriptors(current, selection).find(isReasoningSelect);
+  const descriptors = optionDescriptors(current, selection);
+  const traits = getPromptControlledTraits(descriptors, prompt);
   return {
     driver: current?.driver ?? null,
     iconUrl: current?.providerIconUrl ?? null,
     badge: current?.providerBadge,
     label: current?.shortName ?? selection?.model ?? m(msg("Model")),
-    effortLabel: getProviderOptionCurrentLabel(effort, selection),
+    traits: buildTraitsTriggerDisplay(
+      {
+        descriptors,
+        primarySelectDescriptorId: traits.primarySelectDescriptor?.id ?? null,
+        ultrathinkPromptControlled: traits.ultrathinkPromptControlled,
+        modelSelection: selection,
+        reportedModelSelection: reported,
+      },
+      m,
+    ).label,
   };
 }
 
@@ -265,11 +326,15 @@ type PickerActions = {
 
 type OptionsState = {
   readonly descriptors: ReadonlyArray<ProviderOptionDescriptor>;
+  /** The option that the word "Ultrathink" in the message decides now. */
+  readonly ultrathinkOption: string | null;
   readonly selection: ModelSelection | null;
+  readonly reported: ModelSelection | null;
   readonly runtimeMode: RuntimeMode | undefined;
   readonly runtimeModes: ReadonlyArray<{ readonly mode: RuntimeMode; readonly label: string }>;
   readonly currentModelLabel: string | null;
   readonly showModelSubtitle: boolean;
+  readonly provider: ServerProvider | null;
 };
 
 const ActionsContext = createContext<React.RefObject<PickerActions> | null>(null);
@@ -654,11 +719,12 @@ function OptionsCardView(props: { readonly state: OptionsState; readonly bottomI
   const rows: Array<{ readonly key: string; readonly node: ReactNode }> = [];
   for (const item of state.descriptors) {
     if (item.type === "select" && item.options.length > 0) {
-      const selectedValue = getProviderOptionCurrentValue(item, state.selection) as
-        | string
-        | undefined;
-      const valueLabel =
-        item.options.find((option) => option.id === selectedValue)?.label ?? selectedValue ?? "";
+      const selectedValue = getProviderOptionCurrentValue(item, state.selection, state.reported);
+      const ultrathink = item.id === state.ultrathinkOption;
+      const valueLabel = ultrathink
+        ? "Ultrathink"
+        : (getProviderOptionCurrentLabel(item, state.selection, state.reported) ??
+          String(selectedValue ?? ""));
       rows.push({
         key: `select:${item.id}`,
         node: (
@@ -668,7 +734,7 @@ function OptionsCardView(props: { readonly state: OptionsState; readonly bottomI
             items={selectableProviderOptionChoices(item).map((option) => ({
               id: option.id,
               title: option.label,
-              on: option.id === selectedValue,
+              on: !ultrathink && option.id === selectedValue,
             }))}
             onSelect={(id) => actions?.current.setOption(item.id, id)}
           />
@@ -719,6 +785,7 @@ function OptionsCardView(props: { readonly state: OptionsState; readonly bottomI
         gap: 6,
       }}
     >
+      <ChatGptSharingStatus provider={state.provider} />
       <View layout={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 6 }}>
         <Text fontSize={13} fontWeight="semibold" color={theme.secondary}>
           {m(msg("Options"))}
@@ -814,6 +881,7 @@ function ModelPickerContent() {
   const options = draftTarget ? draftOptions : threadPicks.options;
   const selection = draftTarget ? draftTarget.selection : threadPicks.selection;
   const current = draftTarget ? draftCurrent : threadPicks.current;
+  const reported = draftTarget ? null : threadPicks.reported;
   const runtimeMode = draftTarget ? draftTarget.runtimeMode : threadPicks.runtimeMode;
 
   const favorites = resolveModelPreferences(config?.settings ?? DEFAULT_SERVER_SETTINGS).favorites;
@@ -846,8 +914,9 @@ function ModelPickerContent() {
   const isOlder = (option: ModelOption) =>
     !searching && option.isLegacy && !favoriteKeys.has(option.key);
   const older = inRail.filter(isOlder);
-  const legacyExpanded = expandedLegacy.has(rail);
-  const hasFoldedModels = older.some((option) => option.key !== current?.key);
+  const legacyExpanded = SHOWS_OLDER_MODELS || expandedLegacy.has(rail);
+  const hasFoldedModels =
+    !SHOWS_OLDER_MODELS && older.some((option) => option.key !== current?.key);
   const filtered = [
     ...inRail.filter((option) => !isOlder(option)),
     ...older.filter((option) => legacyExpanded || option.key === current?.key),
@@ -864,6 +933,16 @@ function ModelPickerContent() {
     : filtered;
 
   const descriptors = optionDescriptors(current, selection);
+  const draftKey = threadTarget ? composerDraftKey(threadTarget) : null;
+  // This sheet stays mounted while it is closed, so it follows the text only when it has the word.
+  const prompt = useAtomValue(composerDraftsAtom, (drafts) => {
+    const text = (draftKey === null ? undefined : drafts[draftKey]?.text) ?? "";
+    return isClaudeUltrathinkPrompt(text) ? text : "";
+  });
+  const traits = getPromptControlledTraits(descriptors, prompt);
+  const ultrathinkOption = traits.ultrathinkPromptControlled
+    ? (traits.primarySelectDescriptor?.id ?? null)
+    : null;
   const runtimeModes = RUNTIME_MODE_CHOICES.filter(
     (choice) =>
       (current?.supportedRuntimeModes === undefined ||
@@ -892,31 +971,29 @@ function ModelPickerContent() {
         selectComposerModel(target, next);
       }
     };
-    const restoreOptions = ({ selection: pick, driver, capabilities }: ModelOption) => {
-      const { stored } = threadPicks;
-      const remembered =
-        draftTarget === null
-          ? withRememberedModelOptions(readPreferences().modelOptionMemory, pick)
-          : pick;
-      return normalizeSelectionOptions(
-        stored ? withStoredModelOptions(remembered, stored) : remembered,
-        driver,
-        capabilities,
-        selection,
-      );
-    };
     actionsRef.current = {
       selectRail: (id) => appAtomRegistry.set(railAtom, id),
       selectModel: (key) => {
         const option = options.find((candidate) => candidate.key === key);
         if (!option || target === null) return;
         if (!isDraftTarget(target) && isQueuedRunEditSaving(target)) return;
+        impactHaptic();
         if (key !== current?.key) {
-          applySelection(restoreOptions(option));
+          if (isDraftTarget(target)) {
+            applySelection(
+              normalizeSelectionOptions(
+                option.selection,
+                option.driver,
+                option.capabilities,
+                selection,
+              ),
+            );
+          } else pickThreadModel(target, option, threadPicks.stored, selection);
         }
         uikit().dismissSheet();
       },
       selectNoModel: () => {
+        impactHaptic();
         draftTarget?.noModel?.onSelect();
         uikit().dismissSheet();
       },
@@ -928,6 +1005,7 @@ function ModelPickerContent() {
       toggleFavorite: (option) => {
         const settings = config?.settings;
         if (target === null || !settings) return;
+        impactHaptic();
         void runAtomCommand(appAtomRegistry, serverEnvironment.updateSettings, {
           environmentId: target.environmentId,
           input: {
@@ -945,10 +1023,34 @@ function ModelPickerContent() {
         });
       },
       setOption: (id, value) => {
-        if (selection) applySelection(withOption(current, selection, id, value));
+        if (!selection) return;
+        const descriptor = descriptors.find((item) => item.id === id);
+        if (draftKey !== null && id === ultrathinkOption && descriptor?.type === "select") {
+          const change = getTraitSelectChange(
+            { ...traits, descriptors },
+            descriptor,
+            prompt,
+            String(value),
+          );
+          if (change === null) {
+            alert(
+              m(msg("Reasoning controlled by prompt")),
+              m(
+                msg(
+                  'Your prompt contains "ultrathink" in the text. Remove it to change this option.',
+                ),
+              ),
+            );
+            return;
+          }
+          setComposerDraftText(draftKey, change.prompt);
+        }
+        impactHaptic();
+        applySelection(withOption(current, selection, id, value));
       },
       setRuntimeMode: (mode) => {
         if (target === null) return;
+        impactHaptic();
         if (isDraftTarget(target)) {
           appAtomRegistry.set(targetAtom, { ...target, runtimeMode: mode });
           target.onUpdateRuntimeMode?.(mode);
@@ -1015,10 +1117,14 @@ function ModelPickerContent() {
   const optionsSignature = [
     current?.key ?? "",
     currentInVisibleRail ? "1" : "0",
+    ultrathinkOption,
     runtimeMode,
     runtimeModes.map((choice) => choice.mode).join(","),
     descriptors
-      .map((item) => `${item.id}=${String(getProviderOptionCurrentValue(item, selection) ?? "")}`)
+      .map(
+        (item) =>
+          `${item.id}=${String(getProviderOptionCurrentValue(item, selection, reported) ?? "")}`,
+      )
       .join("|"),
   ].join("\0");
   const hasOptions = runtimeMode !== undefined || descriptors.length > 0;
@@ -1029,11 +1135,14 @@ function ModelPickerContent() {
 
   const optionsState: OptionsState = {
     descriptors,
+    ultrathinkOption,
     selection,
+    reported,
     runtimeMode,
     runtimeModes,
     currentModelLabel: current?.shortName ?? selection?.model ?? null,
     showModelSubtitle: !currentInVisibleRail,
+    provider: providers.find(({ instanceId }) => instanceId === selection?.instanceId) ?? null,
   };
 
   const railItems = [

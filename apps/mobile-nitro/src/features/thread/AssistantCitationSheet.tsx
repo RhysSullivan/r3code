@@ -24,7 +24,8 @@ import { MaskedView, renderRoot, Text, TextInput, View, ViewController } from "n
 import monoFont from "../../assets/fonts/MesloLGS-NF-Regular.ttf";
 import { currentFormattingLocale, m as mNow, useMessages } from "../../i18n/messages.ts";
 import { resolveHighlightLanguage } from "../../lib/highlightLanguage.ts";
-import { tokenizeCode, type HighlightedToken } from "../../lib/highlights.ts";
+import type { HighlightedToken } from "@t3tools/client-runtime/work-log/code-highlighter";
+import { tokenizeCode } from "../../lib/highlights.ts";
 import type { DetailRoutes } from "../../routes.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { Button } from "../../ui/Button.tsx";
@@ -39,6 +40,7 @@ import {
   extractQuotablePassages,
   selectedCitationPassage,
 } from "./assistantCitationHelpers.ts";
+import { ContextSheet, type ContextSheetProps, contextSheetTitle } from "./ContextSheet.tsx";
 
 export { assistantCitationDraftWithinLimit, extractQuotablePassages };
 
@@ -63,6 +65,7 @@ function contextAfter(suffix: string) {
 
 type CitationSheetTarget =
   | { readonly kind: "file"; readonly session: number; readonly record: ReviewCommentContextRecord }
+  | ({ readonly kind: "context"; readonly session: number } & Omit<ContextSheetProps, "onClose">)
   | {
       readonly kind: "view";
       readonly session: number;
@@ -138,7 +141,7 @@ export function openAssistantCitationSheet(input: {
 export function goToCitedMessage(
   navigation: Pick<StackNavigationProp<DetailRoutes>, "push">,
   current: ScopedThreadRef,
-  citation: AssistantCitation,
+  citation: ScopedThreadRef & { readonly messageId: MessageId },
 ): void {
   const key = scopedThreadKey(citation);
   requestThreadMessageJump(key, citation.messageId);
@@ -161,6 +164,14 @@ export function openQuoteAssistantMessageSheet(input: {
 }): void {
   const session = ++sessions;
   presentCitationSheet({ kind: "pick", session, ...input }, mNow(msg("Quote message")));
+}
+
+/** What a sent message's context chip holds, where no viewer or thread shows it. */
+export function openContextSheet(input: Omit<ContextSheetProps, "onClose">): void {
+  presentCitationSheet(
+    { kind: "context", session: ++sessions, ...input },
+    contextSheetTitle(input),
+  );
 }
 
 function FileQuoteLine({
@@ -282,6 +293,9 @@ function CitationSheetHost() {
         </Text>
       </ScrollPage>
     );
+  }
+  if (target.kind === "context") {
+    return <ContextSheet {...target} onClose={() => dismissCitationSheet(target.session)} />;
   }
   if (target.kind === "view") {
     return (

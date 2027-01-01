@@ -1,4 +1,5 @@
 import type { VideoPlayerView as NativeVideoPlayerView } from "app-t3uikit";
+import { downloadFileName } from "@t3tools/client-runtime/media-actions";
 import type { AssetResource } from "@t3tools/contracts/assets";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { imageMimeType } from "@t3tools/shared/image";
@@ -26,6 +27,7 @@ import { ImageGalleryView } from "../../ui/ImageGalleryView.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { useBottomInset } from "../../ui/bottomInsets.ts";
 import { useSafeArea } from "../../ui/safeArea.ts";
+import { useMediaDragRef } from "../../ui/mediaDrag.ts";
 import { useTheme } from "../../ui/theme.ts";
 import {
   alert,
@@ -39,10 +41,14 @@ import {
   showToast,
 } from "../../ui/uikit.ts";
 import { ListMessage } from "../forge/ForgeUI.tsx";
+import { discardDownload, downloadsToFile, downloadToFile } from "./fileDownloads.ts";
 
 export type ImageGalleryItem = {
   readonly title: string;
-} & ({ readonly url: string } | { readonly resource: AssetResource });
+} & (
+  | { readonly url: string }
+  | { readonly resource: AssetResource; readonly smallerCopy?: AssetResource }
+);
 
 /** A pinch-to-zoom image fitted to the screen below the navigation bar. */
 export function FittedImage(props: { readonly url: string | null }) {
@@ -69,6 +75,8 @@ export function ExternalFilePreview(props: {
   readonly icon: string;
   readonly title: string;
   readonly detail: string;
+  /** The file's own name, to share it under. */
+  readonly name: string;
   /** Replaces Open in Safari with the caller's own way to open the file. */
   readonly onOpen?: () => void;
 }) {
@@ -109,7 +117,7 @@ export function ExternalFilePreview(props: {
           <Button
             label={m(msg("Share"))}
             icon="square.and.arrow.up"
-            onPress={() => shareUrl(url)}
+            onPress={() => void shareMediaUrl(url, { name: props.name }, m)}
           />
         </View>
       )}
@@ -126,6 +134,23 @@ export function openElsewhereHint(resolve: MessageResolver): string {
 
 const SYSTEM_VIEWER_MAX_BYTES = 50 * 1024 * 1024;
 
+/** Android's way for {@linkcode SystemFilePreview}: through memory, so only up to a limit. */
+async function fetchToCache(
+  url: string,
+  name: string,
+  signal: AbortSignal,
+  m: MessageResolver,
+): Promise<string> {
+  const response = await platformFetch(url, { signal });
+  if (!response.ok)
+    throw new Error(m(msg("The file could not be loaded. Reconnect and try again.")));
+  const bytes = await readBoundedResponseBytes(response, SYSTEM_VIEWER_MAX_BYTES, () => {});
+  if (bytes === null) throw new Error(m(msg("This file is too large to preview.")));
+  const path = `attachment-previews/${randomUUID()}/${downloadFileName(name)}`;
+  await t3Platform().writeCacheFileBytes(path, bytes.buffer);
+  return path;
+}
+
 /**
  * apps/mobile's native document viewer: a file this app cannot draw is downloaded and handed to
  * Quick Look or another app. The native call reports no dismissal, so the screen stays behind it.
@@ -133,66 +158,59 @@ const SYSTEM_VIEWER_MAX_BYTES = 50 * 1024 * 1024;
 export function SystemFilePreview(props: { readonly url: string | null; readonly name: string }) {
   const { url, name } = props;
   const m = useMessages();
-  const [directory] = useState(() => `attachment-previews/${randomUUID()}`);
   const [state, setState] = useState<"opening" | "opened" | { readonly error: string | null }>(
     "opening",
   );
   const opening = state === "opening";
-  const cached = useRef<string | null>(null);
-  const path = `${directory}/${name.split(/[\\/]/).at(-1)?.trim() || "file"}`;
+  // Open pressed again: the first download stays cached until this screen unmounts.
+  const cached = useRef<{ readonly path: string; readonly name: string } | null>(null);
   useEffect(() => {
     if (!opening || url === null) return;
     const controller = new AbortController();
+    const { signal } = controller;
     void (async () => {
       try {
-        // Open pressed again: the first download stays cached until this screen unmounts.
-        // The directory holds only that file; its size is 0 once the system has evicted it.
-        if (cached.current === path) {
+        let file = cached.current?.name === name ? cached.current : null;
+        // Its size is 0 once the system has evicted it.
+        if (file !== null) {
           const size = await t3Platform()
-            .cacheFilesSize(directory)
+            .cacheFilesSize(file.path.slice(0, file.path.lastIndexOf("/")))
             .catch(() => 0);
-          if (controller.signal.aborted) return;
-          if (size > 0) {
-            previewCacheFile(path, name);
-            setState("opened");
+          if (size === 0) file = null;
+        }
+        if (file === null && !signal.aborted) {
+          const path = downloadsToFile(url)
+            ? (await downloadToFile(url, { name }, signal)).path
+            : await fetchToCache(url, name, signal, m);
+          if (signal.aborted) {
+            discardDownload({ path });
             return;
           }
-          cached.current = null;
+          if (cached.current !== null) discardDownload(cached.current);
+          file = cached.current = { path, name };
         }
-        const response = await platformFetch(url, { signal: controller.signal });
-        if (!response.ok)
-          throw new Error(m(msg("The file could not be loaded. Reconnect and try again.")));
-        const bytes = await readBoundedResponseBytes(response, SYSTEM_VIEWER_MAX_BYTES, () =>
-          controller.abort(),
-        );
-        if (bytes === null) {
-          setState({ error: m(msg("This file is too large to preview.")) });
-          return;
-        }
-        await t3Platform().writeCacheFileBytes(path, bytes.buffer);
-        cached.current = path;
-        if (controller.signal.aborted) return;
-        previewCacheFile(path, name);
+        if (file === null || signal.aborted) return;
+        previewCacheFile(file.path, name);
         setState("opened");
       } catch (error: unknown) {
-        if (controller.signal.aborted) return;
+        if (signal.aborted) return;
         setState({ error: error instanceof Error ? error.message : null });
       }
     })();
     return () => controller.abort();
-  }, [opening, url, directory, path, name, m]);
+  }, [opening, url, name, m]);
   useEffect(
-    () => () =>
-      void t3Platform()
-        .removeCacheFiles(directory)
-        .catch(() => undefined),
-    [directory],
+    () => () => {
+      if (cached.current !== null) discardDownload(cached.current);
+    },
+    [],
   );
   if (opening) return <ListMessage icon="ellipsis" title={m(msg("Opening in file viewer..."))} />;
   if (state !== "opened") {
     return (
       <ExternalFilePreview
         url={url}
+        name={name}
         icon="exclamationmark.triangle"
         title={m(msg("Could not open document"))}
         detail={
@@ -209,6 +227,7 @@ export function SystemFilePreview(props: { readonly url: string | null; readonly
   return (
     <ExternalFilePreview
       url={url}
+      name={name}
       icon="doc"
       title={name}
       detail={m(msg("This file opens in the file viewer."))}
@@ -226,21 +245,6 @@ const SHARE_FILE_MAX_BYTES = 50 * 1024 * 1024;
 const SAVED_TOAST_MS = 2_500;
 let androidShareSequence = 0;
 
-const SHARE_EXTENSION_BY_MIME_TYPE: Readonly<Record<string, string>> = {
-  "video/mp4": ".mp4",
-  "video/quicktime": ".mov",
-  "video/x-m4v": ".m4v",
-  "video/webm": ".webm",
-  "video/x-matroska": ".mkv",
-  "video/3gpp": ".3gp",
-  "image/png": ".png",
-  "image/jpeg": ".jpg",
-  "image/gif": ".gif",
-  "image/webp": ".webp",
-  "image/heic": ".heic",
-  "image/heif": ".heif",
-};
-
 export function inferMediaMimeType(name: string, url: string, mimeType?: string): string | null {
   const trimmed = mimeType?.trim() ?? "";
   if (/^(image|video)\//i.test(trimmed)) return trimmed;
@@ -253,14 +257,6 @@ export function inferMediaMimeType(name: string, url: string, mimeType?: string)
     if (fromUrl !== null) return fromUrl;
   } catch {}
   return trimmed.length > 0 ? trimmed : null;
-}
-
-function fileNameWithExtension(name: string, mimeType: string | null): string {
-  const base = name.split(/[\\/]/).at(-1)?.trim() || "media";
-  if (/\.[a-z0-9]{1,16}$/i.test(base) && !base.startsWith(".")) return base;
-  const baseMime = mimeType?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-  const ext = SHARE_EXTENSION_BY_MIME_TYPE[baseMime] ?? "";
-  return `${base}${ext}`;
 }
 
 function shareFileNameForPlatform(fileName: string): string {
@@ -286,7 +282,7 @@ export async function saveMediaUrlToLibrary(
     await saveToMediaLibrary(
       url,
       mimeType,
-      fileNameWithExtension(media.name, mimeType),
+      downloadFileName(media.name, mimeType ?? undefined),
       toastMessage,
     );
     impactHaptic();
@@ -311,23 +307,23 @@ export async function saveMediaUrlToLibrary(
   }
 }
 
-async function confirmShareLinkForLargeVideo(url: string, resolve: MessageResolver): Promise<void> {
-  const confirmed = await confirmAlert({
-    title: resolve(msg("Video is too large to share as a file")),
-    message:
-      Platform.OS === "ios"
-        ? resolve(
-            msg(
-              "Videos over 50 MB cannot be shared directly. Save it to Photos instead, or share a temporary link (recipients must be able to reach this server).",
-            ),
-          )
-        : resolve(
-            msg(
-              "Videos over 50 MB cannot be shared directly. Save it to your device instead, or share a temporary link (recipients must be able to reach this server).",
-            ),
-          ),
-    confirmTitle: resolve(msg("Share link")),
-  });
+/** Android shares a file through memory, so a larger one goes as its link. */
+async function shareLinkForLargeFile(
+  url: string,
+  isVideo: boolean,
+  resolve: MessageResolver,
+): Promise<void> {
+  const confirmed =
+    !isVideo ||
+    (await confirmAlert({
+      title: resolve(msg("Video is too large to share as a file")),
+      message: resolve(
+        msg(
+          "Videos over 50 MB cannot be shared directly. Save it to your device instead, or share a temporary link (recipients must be able to reach this server).",
+        ),
+      ),
+      confirmTitle: resolve(msg("Share link")),
+    }));
   if (confirmed) shareUrl(url);
 }
 
@@ -371,6 +367,7 @@ async function readBoundedResponseBytes(
   return bytes.byteLength > maxBytes ? null : bytes;
 }
 
+/** The system share sheet for the file itself that `url` serves, whatever its size. */
 export async function shareMediaUrl(
   url: string,
   media: UrlMediaInfo | undefined,
@@ -381,9 +378,18 @@ export async function shareMediaUrl(
     return;
   }
   const mimeType = inferMediaMimeType(media.name, url, media.mimeType);
-  const fileName = fileNameWithExtension(media.name, mimeType);
   const controller = new AbortController();
   try {
+    if (downloadsToFile(url)) {
+      const file = await downloadToFile(url, {
+        name: media.name,
+        mimeType: mimeType ?? undefined,
+      });
+      shareUrl(file.fileUrl);
+      return;
+    }
+    const fileName = downloadFileName(media.name, mimeType ?? undefined);
+    const isVideo = mimeType?.toLowerCase().startsWith("video/") === true;
     const response = await platformFetch(url, { signal: controller.signal });
     if (!response.ok)
       throw new Error(resolve(msg("The file could not be loaded. Reconnect and try again.")));
@@ -391,14 +397,14 @@ export async function shareMediaUrl(
     if (Number.isFinite(contentLength) && contentLength > SHARE_FILE_MAX_BYTES) {
       controller.abort();
       void response.body?.cancel?.().catch(() => {});
-      await confirmShareLinkForLargeVideo(url, resolve);
+      await shareLinkForLargeFile(url, isVideo, resolve);
       return;
     }
     const bytes = await readBoundedResponseBytes(response, SHARE_FILE_MAX_BYTES, () =>
       controller.abort(),
     );
     if (bytes === null) {
-      await confirmShareLinkForLargeVideo(url, resolve);
+      await shareLinkForLargeFile(url, isVideo, resolve);
       return;
     }
     const shared = await shareFile(bytes, shareFileNameForPlatform(fileName));
@@ -442,7 +448,6 @@ export function urlMenuItems(
   if (url === null) return [];
   const mimeType = media ? inferMediaMimeType(media.name, url, media.mimeType) : null;
   const libraryKind = mimeType ? mediaLibraryKind(mimeType) : null;
-  const isVideo = mimeType !== null && mimeType.toLowerCase().startsWith("video/");
   const saveItem =
     libraryKind !== null && mimeType !== null && media !== undefined
       ? [
@@ -478,10 +483,7 @@ export function urlMenuItems(
           ? resolve(msg({ context: "verb, opens the system share sheet" })`Share`)
           : resolve(msg("Save or share")),
       icon: "square.and.arrow.up",
-      onPress: () => {
-        if (isVideo && media !== undefined) void shareMediaUrl(url, media, resolve);
-        else shareUrl(url);
-      },
+      onPress: () => void shareMediaUrl(url, media, resolve),
     },
     {
       id: "open",
@@ -540,7 +542,8 @@ function inferredImageMimeType(title: string, url: string | null): string {
 
 /** Long press offers `urlMenuItems` for media in a feed, which shows no buttons of its own. */
 export function MediaMenu(props: {
-  readonly url: string;
+  /** Null while it is minted: then there is nothing to save, share or drag. */
+  readonly url: string | null;
   readonly media: UrlMediaInfo;
   readonly children: ReactNode;
   readonly player?: NativeVideoPlayerView | null;
@@ -548,8 +551,14 @@ export function MediaMenu(props: {
 }) {
   const m = useMessages();
   const actions = () => urlMenuItems(props.url, m, props.media, props.player);
+  const dragRef = useMediaDragRef({
+    source: props.url,
+    name: props.media.name,
+    mimeType: inferMediaMimeType(props.media.name, props.url ?? "", props.media.mimeType),
+  });
   return (
     <ContextMenu
+      viewRef={dragRef}
       layout={props.fill ? { flex: 1 } : undefined}
       items={() =>
         actions().map((action) => ({

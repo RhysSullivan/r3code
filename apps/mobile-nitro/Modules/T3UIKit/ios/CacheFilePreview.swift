@@ -11,6 +11,20 @@ extension HybridT3UIKit {
   }
 }
 
+/// A file in Caches/t3code, the root T3Platform's cache APIs use, or in Documents once
+/// `keepCacheFiles` copied it there.
+func cacheFileURL(_ path: String) -> URL? {
+  let files = FileManager.default
+  if path.hasPrefix("composer-attachments/"),
+    let kept = files.urls(for: .documentDirectory, in: .userDomainMask).first?
+      .appendingPathComponent(path), files.fileExists(atPath: kept.path)
+  {
+    return kept
+  }
+  return files.urls(for: .cachesDirectory, in: .userDomainMask).first?
+    .appendingPathComponent("t3code", isDirectory: true).appendingPathComponent(path)
+}
+
 private final class PreviewItem: NSObject, QLPreviewItem {
   let previewItemURL: URL?
   let previewItemTitle: String?
@@ -21,8 +35,7 @@ private final class PreviewItem: NSObject, QLPreviewItem {
   }
 }
 
-/// Quick Look over draft attachments in Caches/t3code, the root T3Platform's cache APIs use, or in
-/// Documents once `keepCacheFiles` copied them there.
+/// Quick Look over draft attachments and downloads.
 private final class CacheFilePreview: NSObject, QLPreviewControllerDataSource,
   QLPreviewControllerDelegate
 {
@@ -36,20 +49,13 @@ private final class CacheFilePreview: NSObject, QLPreviewControllerDataSource,
   }
 
   static func present(paths: [String], names: [String], index: Int) {
-    guard
-      let root = try? FileManager.default
-        .url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
-        .appendingPathComponent("t3code", isDirectory: true),
-      let presenter = topViewController()
-    else { return }
-    let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-    let items = paths.enumerated().map { offset, path in
-      let kept =
-        path.hasPrefix("composer-attachments/") ? documents?.appendingPathComponent(path) : nil
-      let saved = kept.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
-      return PreviewItem(
-        url: saved ?? root.appendingPathComponent(path),
-        title: offset < names.count ? names[offset] : (path as NSString).lastPathComponent)
+    guard let presenter = topViewController() else { return }
+    let items = paths.enumerated().compactMap { offset, path in
+      cacheFileURL(path).map {
+        PreviewItem(
+          url: $0,
+          title: offset < names.count ? names[offset] : (path as NSString).lastPathComponent)
+      }
     }
     guard !items.isEmpty else { return }
     let preview = CacheFilePreview(items: items)

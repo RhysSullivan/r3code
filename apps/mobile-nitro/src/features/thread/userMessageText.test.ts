@@ -55,39 +55,16 @@ describe("userMessageMarkdown", () => {
     expect(markdown("[docs](https://example.com)")).toBe("[docs](https://example.com)");
   });
 
-  it("shows a context reference as its label, not as markdown", () => {
-    const source = "look at [a_b*.ts](t3-context://v1/mention/ctx1) and https://example.com";
-    expect(userMessageMarkdown(source, "look at a_b*.ts and https://example.com")).toBe(
-      "look at a\\_b\\*.ts and https://example.com",
-    );
-    // Alone on its line, a label of dashes would be a divider and one of `=` a heading underline.
-    expect(userMessageMarkdown("[---](t3-context://v1/mention/ctx2)", "---")).toBe("\\---");
+  it("keeps a context reference as a link whose label is literal", () => {
     expect(
-      userMessageMarkdown(
-        "[-config.ts](t3-context://v1/mention/ctx4) https://example.com",
-        "-config.ts https://example.com",
-      ),
-    ).toBe("-config.ts https://example.com");
-    expect(userMessageMarkdown("title\n[===](t3-context://v1/mention/ctx3)", "title\n===")).toBe(
-      "title\n\\===",
-    );
+      userMessageMarkdown("look at [a_b*.ts](t3-context://v1/mention/ctx1)", "look at a_b*.ts"),
+    ).toBe("look at [a\\_b\\*.ts](t3-context://v1/mention/ctx1)");
   });
 
-  it("escapes a list marker label whose space sits outside the chip", () => {
-    expect(userMessageMarkdown("[1.](t3-context://v1/mention/ctx1) hello", "1. hello")).toBe(
-      "1\\. hello",
-    );
-    expect(userMessageMarkdown("[1)](t3-context://v1/mention/ctx2) hello", "1) hello")).toBe(
-      "1\\) hello",
-    );
-    expect(userMessageMarkdown("[+](t3-context://v1/mention/ctx3) hello", "+ hello")).toBe(
-      "\\+ hello",
-    );
-    expect(
-      userMessageMarkdown(
-        "[+page.svelte](t3-context://v1/mention/ctx4) [1.5](t3-context://v1/mention/ctx5) https://example.com",
-        "+page.svelte 1.5 https://example.com",
-      ),
-    ).toBe("+page.svelte 1.5 https://example.com");
+  it("links a saved key by its name, never its path", () => {
+    const file = `/home/me/.t3/secrets/files/${"0".repeat(32)}`;
+    const saved = `STRIPE_KEY (saved in \`${file}\`; read it inside commands and never print it)`;
+    const drawn = userMessageMarkdown(`use ${saved} here`, "use STRIPE_KEY here");
+    expect(drawn).toBe("use [STRIPE_KEY](t3-context://v1/secret/0) here");
   });
 });

@@ -1,6 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
 import { toggleUsageProvider } from "@t3tools/client-runtime/state/usage";
-import { usageProgress } from "@t3tools/client-runtime/state/usage-progress";
+import {
+  usageEnvironmentStatus,
+  usageProgress,
+} from "@t3tools/client-runtime/state/usage-progress";
 import type { UsageAccessPrompt } from "@t3tools/client-runtime/state/usage-access";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { UsageProviderKind } from "@t3tools/contracts/usage";
@@ -214,7 +217,7 @@ export function UsageScreen() {
       }))
     : merged.daily;
 
-  const showEnvironmentFilter = environments.length > 1 || selectedEnvironmentIds !== null;
+  const showEnvironmentFilter = environments.length > 0 || selectedEnvironmentIds !== null;
   const selectEnvironment = (id: EnvironmentId | null) =>
     setSelectedEnvironmentIds((selected) =>
       id === null ? null : toggleUsageEnvironment(selected, environments, id),
@@ -233,6 +236,11 @@ export function UsageScreen() {
         id: `environment:${environment.environmentId}`,
         title: environment.label,
         systemImage: symbolOf(environment.environmentId),
+        subtitle: usageEnvironmentStatus(
+          environment,
+          { refreshing: refreshingUsage, providerLabel },
+          m,
+        ),
         group: m(msg("Environments")),
         on: selectedEnvironmentIds?.has(environment.environmentId) ?? true,
       })),
@@ -593,8 +601,12 @@ function UsageSummary(props: { readonly merged: MergedUsage; readonly metric: Us
     <View layout={{ gap: 2 }}>
       <Text fontSize={36} fontWeight="bold" color={theme.foreground}>
         {metric === "cost"
-          ? formatUsd(merged.costUsd, locale)
-          : formatTokens(merged.totalTokens, locale)}
+          ? merged.costQuality.unpricedShare === 1 || merged.unavailable
+            ? m(msg("Unavailable"))
+            : formatUsd(merged.costUsd, locale)
+          : merged.unavailable
+            ? m(msg("Unavailable"))
+            : formatTokens(merged.totalTokens, locale)}
       </Text>
       <Text fontSize={14} color={theme.secondary} numberOfLines={0}>
         {metric === "cost"

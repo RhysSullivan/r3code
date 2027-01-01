@@ -147,6 +147,11 @@ function DirectoryRow(props: Rows["directory"]) {
 function LoadMore(props: Rows["more"]) {
   const actions = useContext(ActionsContext);
   const m = useMessages();
+  // The native List mounts this cell as it nears the viewport, under a new key per page.
+  useEffect(() => {
+    actions.loadMore();
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- once per mounted footer, not per render
+  }, []);
   return (
     <TextButton label={m(msg("Load more files"))} busy={props.busy} onPress={actions.loadMore} />
   );
@@ -303,7 +308,7 @@ export function PullRequestFilesScreen(props?: { readonly inspector?: PullReques
       }
     });
     if (diff.nextCursor !== null) {
-      items.push({ type: "more", key: "more", data: { busy: diff.pending } });
+      items.push({ type: "more", key: `more:${diff.nextCursor}`, data: { busy: diff.pending } });
     }
     if (parsed.notice)
       items.push({ type: "summary", key: "notice", data: { text: parsed.notice } });

@@ -22,17 +22,31 @@ enum BottomChrome {
     return nil
   }
 
-  /// The y in `host` where a floating element's bottom edge rests: level with the rail's tabs, or
+  /// The y in `host` where a floating element's bottom edge rests: 12 pt above a chat's message box
+  /// as in apps/mobile, else level with the rail's tabs, or
   /// `gap` above the highest of the host's safe area, the floating tab bar and, when asked, a
   /// glass bottom search over the host.
   static func restingLine(in host: UIView, gap: CGFloat = 8, clearingSearch: Bool = false)
     -> CGFloat
   {
+    if let composerTop = composerTop(in: host) { return composerTop - 12 }
     if let rail = railLine(in: host) { return host.bounds.maxY - rail }
     var line = host.bounds.maxY - host.safeAreaInsets.bottom
     if let barTop = ComposeTab.floatingBarTop(in: host) { line = min(line, barTop) }
     if clearingSearch, let searchTop = searchTop(in: host) { line = min(line, searchTop) }
     return line - gap
+  }
+
+  /// Where the message box of the chat on screen starts, in host points.
+  private static func composerTop(in host: UIView) -> CGFloat? {
+    func find(_ view: UIView) -> CGFloat? {
+      guard !view.isHidden, view.alpha > 0.01 else { return nil }
+      if let chat = view as? KeyboardInsetHostView {
+        return chat.composerTop.map { chat.convert(CGPoint(x: 0, y: $0), to: host).y }
+      }
+      return view.subviews.lazy.compactMap(find).first
+    }
+    return find(host)
   }
 
   /// Where a visible search capsule in the lower half of the host starts, in host points. UIKit

@@ -1,4 +1,4 @@
-import { T3Platform } from "app-t3platform";
+import { T3FileTransfer, T3Platform } from "app-t3platform";
 
 let instance: T3Platform | undefined;
 
@@ -6,6 +6,14 @@ let instance: T3Platform | undefined;
 export function t3Platform(): T3Platform {
   instance ??= new T3Platform();
   return instance;
+}
+
+let transfers: T3FileTransfer | undefined;
+
+/** Files of any size between the cache and a server. Only iOS has it. */
+export function fileTransfer(): T3FileTransfer {
+  transfers ??= new T3FileTransfer();
+  return transfers;
 }
 
 export function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
@@ -47,7 +55,15 @@ export function copyText(text: string): void {
   t3Platform().copyText(text);
 }
 
-/** Opens a web link in Safari (or the app that claims it). */
+let openInApp: (url: string) => boolean = () => false;
+
+/** Set by the navigation, which knows the app's own links. */
+export function setAppLinkOpener(open: (url: string) => boolean): void {
+  openInApp = open;
+}
+
+/** Opens one of the app's own links here, and a web link in Safari (or the app that claims it). */
 export function openUrl(url: string): void {
+  if (openInApp(url)) return;
   void t3Platform().openURL(url);
 }

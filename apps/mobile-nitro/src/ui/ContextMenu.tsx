@@ -67,10 +67,12 @@ export function ContextMenu(
     readonly items: ReadonlyArray<MenuEntry> | (() => ReadonlyArray<MenuEntry>);
     readonly title?: string;
     readonly onSelect: (id: string) => void;
+    /** Called with the native view itself, such as `useMediaDragRef`'s; its cleanup runs too. */
+    readonly viewRef?: (view: ContextMenuView) => (() => void) | void;
     readonly children?: ReactNode;
   },
 ) {
-  const { items, title, onSelect, ...viewProps } = props;
+  const { items, title, onSelect, viewRef, ...viewProps } = props;
   const handler = useRef(onSelect);
   const provider = useRef(items);
   const lazy = typeof items === "function";
@@ -88,12 +90,14 @@ export function ContextMenu(
           return flattenMenu(typeof current === "function" ? current() : current);
         });
       }
+      const detach = viewRef?.(view);
       return () => {
+        detach?.();
         if (lazy) view.setItemProvider(undefined);
         view.setOnSelect(undefined);
       };
     },
-    [lazy],
+    [lazy, viewRef],
   );
   return (
     <NativeContextMenu

@@ -193,7 +193,10 @@ function ProjectPicker(props: { readonly draft: NewChatDraft }) {
     navigation.push("AddProject", environmentId === null ? undefined : { environmentId });
   };
   const choose = (picked: EnvironmentProject) => {
-    const project = readNewThreadProject(picked);
+    const project = readNewThreadProject(
+      picked,
+      props.draft.environmentPicked === true ? environmentId : null,
+    );
     pendingScratchRef.current?.abort();
     pendingScratchRef.current = null;
     dismissKeyboard();

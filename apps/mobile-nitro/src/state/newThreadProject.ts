@@ -1,4 +1,5 @@
 import {
+  environmentsForNewThreads,
   projectHasReadyProvider,
   resolveNewThreadProject,
 } from "@t3tools/client-runtime/state/new-thread-project";
@@ -19,8 +20,21 @@ import {
 } from "./threadList.ts";
 import { environmentProjects, environmentThreadShells } from "./threads.ts";
 
+/** The machines that ask for new threads and can take one from this phone. */
+export function readEnvironmentsForNewThreads(): ReadonlyArray<EnvironmentId> {
+  const operateScopes = appAtomRegistry.get(environmentOperateScopesAtom);
+  return environmentsForNewThreads(
+    appAtomRegistry.get(connectedEnvironmentIdsAtom),
+    appAtomRegistry.get(environmentServerConfigsAtom),
+    (id) => operateScopes.get(id)?.canOperate === true,
+  );
+}
+
 /** Where a new thread opens when the user named `project` but not a machine. */
-export function readNewThreadProject(project: EnvironmentProject): EnvironmentProject {
+export function readNewThreadProject(
+  project: EnvironmentProject,
+  picked: EnvironmentId | null = null,
+): EnvironmentProject {
   const configs = appAtomRegistry.get(environmentServerConfigsAtom);
   const connectedIds = appAtomRegistry.get(connectedEnvironmentIdsAtom);
   const operateScopes = appAtomRegistry.get(environmentOperateScopesAtom);
@@ -31,6 +45,8 @@ export function readNewThreadProject(project: EnvironmentProject): EnvironmentPr
       sidebarProjectGroupingMode: readPreferences().projectGroupingMode,
       sidebarProjectGroupingOverrides: {},
     },
+    startOn: readEnvironmentsForNewThreads(),
+    picked,
     hasReadyProvider: ({ environmentId, id }) =>
       projectHasReadyProvider(
         connectedIds.includes(environmentId) &&

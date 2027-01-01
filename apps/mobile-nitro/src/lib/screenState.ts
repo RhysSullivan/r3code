@@ -1,7 +1,11 @@
-import { useSyncExternalStore } from "react";
+import { useContext, useSyncExternalStore } from "react";
 import { useNavigation } from "nitro-ui-navigation";
 
-import { useOptionalSplitView, useSplitRole } from "../navigation/splitView.ts";
+import {
+  SidebarDrawerContext,
+  useOptionalSplitView,
+  useSplitRole,
+} from "../navigation/splitView.ts";
 import { currentAppState, onAppStateChange } from "../platform/deviceSignals.ts";
 
 /**
@@ -14,6 +18,7 @@ export function useIsFocused(): boolean {
   const role = useSplitRole();
   const expandedSidebar = role === "sidebar" && split !== null && !split.isCollapsed;
   const parent = expandedSidebar ? navigation.getParent() : undefined;
+  const isInClosedDrawer = useContext(SidebarDrawerContext) === "closed";
 
   return useSyncExternalStore(
     (onChange) => {
@@ -35,7 +40,8 @@ export function useIsFocused(): boolean {
       };
     },
     () =>
-      navigation.isFocused() || (expandedSidebar && (parent === undefined || parent.isFocused())),
+      !isInClosedDrawer &&
+      (navigation.isFocused() || (expandedSidebar && (parent === undefined || parent.isFocused()))),
   );
 }
 

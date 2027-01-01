@@ -42,7 +42,7 @@ function load() {
       const drafts = mergeRestoredReviewDrafts(saved, typed);
       appAtomRegistry.set(state, { drafts, ready: true, error: null });
       // Saves text typed during a slow load; without any there is nothing to write.
-      void flush();
+      void flushReviewDrafts();
     })
     .catch(() => {
       loading = undefined;
@@ -55,7 +55,7 @@ function load() {
 }
 
 /** Writes the drafts now, after any earlier write; false when the file could not be written. */
-function flush(): Promise<boolean> {
+export function flushReviewDrafts(): Promise<boolean> {
   clearTimeout(timer);
   timer = undefined;
   writes = writes.then(async () => {
@@ -94,7 +94,7 @@ export function usePullRequestReviewDraft(
     void load();
     // The system can suspend the app before a debounced save runs.
     return onAppStateChange((phase) => {
-      if (phase !== "active") void flush();
+      if (phase !== "active") void flushReviewDrafts();
     });
   }, []);
   const key = pullRequestReviewKey(params, discussionId);
@@ -109,7 +109,7 @@ export function usePullRequestReviewDraft(
       drafts: { ...current.drafts, [key]: transform(current.drafts[key] ?? EMPTY_REVIEW_DRAFT) },
     });
     clearTimeout(timer);
-    timer = setTimeout(() => void flush(), SAVE_DELAY_MS);
+    timer = setTimeout(() => void flushReviewDrafts(), SAVE_DELAY_MS);
   };
-  return { draft, ready, error, update, flush };
+  return { draft, ready, error, update, flush: flushReviewDrafts };
 }

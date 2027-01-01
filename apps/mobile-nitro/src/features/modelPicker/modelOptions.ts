@@ -4,6 +4,7 @@ import {
   type ProviderInstanceBadge,
   resolveProviderInstanceDisplayName,
 } from "@t3tools/client-runtime/state/provider-instance-display";
+import { findSelectedModel } from "@t3tools/client-runtime/selectable-models";
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { isManagedDriverAllowed } from "@t3tools/contracts/managedPolicy";
 import type { ModelCapabilities, ProviderOptionSelection } from "@t3tools/contracts/model";
@@ -28,6 +29,7 @@ export type ModelOption = {
   readonly driver: string;
   readonly isDefault: boolean;
   readonly isLegacy: boolean;
+  /** Hidden in the picker, and listed only while it is the current one. */
   readonly isHidden: boolean;
   readonly notice?: string;
   readonly supportsAudioInput?: boolean;
@@ -46,14 +48,6 @@ export type ProviderGroup = {
 };
 
 type Provider = ServerConfig["providers"][number];
-
-/** A saved selection can name a model by an alias, such as Antigravity's default. */
-function findSelectedModel(provider: Provider | undefined, model: string) {
-  return (
-    provider?.models.find((candidate) => candidate.slug === model) ??
-    provider?.models.find((candidate) => candidate.aliases?.includes(model))
-  );
-}
 
 /**
  * The row `selection` sits on. A saved alias sits on the catalog row of its own instance. The

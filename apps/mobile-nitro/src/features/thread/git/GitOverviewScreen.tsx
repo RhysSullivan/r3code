@@ -1,4 +1,9 @@
 import { resolveCheckoutBranch } from "@t3tools/client-runtime/checkout-branch";
+import {
+  gitRepositoryRouteParams,
+  gitRepositoryTargetFromRoute,
+  type ThreadRepositorySection,
+} from "@t3tools/client-runtime/state/thread-repositories";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   buildMenuItems,
@@ -6,6 +11,7 @@ import {
   getGitActionDisabledReason,
 } from "@t3tools/client-runtime/state/vcs";
 import { msg, plural, part, select } from "gt-i18n";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useState } from "react";
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
@@ -13,9 +19,12 @@ import { Text, View } from "nitro-ui-renderer";
 import { useMessages } from "../../../i18n/messages.ts";
 import { useInspectorPane } from "../../../navigation/splitView.ts";
 import type { DetailRoutes } from "../../../routes.ts";
+import { filesystemEnvironment } from "../../../state/filesystem.ts";
+import { useOptionalAtomValue } from "../../../state/optionalAtom.ts";
 import { GroupedRow, GroupedSection } from "../../../ui/Grouped.tsx";
 import { NavigationBar } from "../../../ui/NavigationBar.tsx";
 import { ScrollPage } from "../../../ui/ScrollPage.tsx";
+import { appAtomRegistry } from "../../../state/registry.ts";
 import { useTheme } from "../../../ui/theme.ts";
 import { copyText } from "../../../ui/uikit.ts";
 import {
@@ -26,6 +35,8 @@ import {
   termKind,
   useThreadGit,
 } from "./threadGit.ts";
+import { ThreadRepositoryRows } from "./ThreadRepositoryRows.tsx";
+import { unpinRepositoryFromThread, useThreadRepositoryPins } from "./threadRepositoryPins.ts";
 import { statusSummary } from "./useThreadGitMenu.ts";
 
 const ITEM_ICONS: Record<GitActionMenuItem["icon"], string> = {
@@ -59,11 +70,39 @@ export function GitOverviewScreen(props?: { readonly inspector?: GitOverviewInsp
     environmentId,
     threadId,
   }));
-  const git = useThreadGit(threadRef);
+  // A tracked repository instead of the thread's own folder: thread-only rows stay off for it.
+  const [repository] = useState(() =>
+    inspector === undefined ? gitRepositoryTargetFromRoute(routeParams) : undefined,
+  );
+  const repositoryParams = gitRepositoryRouteParams(repository);
+  const git = useThreadGit(threadRef, repository);
   const { status, target } = git;
+  const pinnedRepositories = useThreadRepositoryPins(threadRef);
+  const isPinnedRepository =
+    repository !== undefined &&
+    pinnedRepositories.some((pin) => pin.repositoryPath === repository.key);
   const busy = git.operationLabel !== null;
   const isRepo = status?.isRepo ?? true;
   const [refreshing, setRefreshing] = useState(false);
+  // A plain folder that tracks repositories has no branch of its own.
+  const projectRepositoryCount = git.project?.trackedFolders?.length ?? 0;
+  const trackedRepositoryCount = isRepo || repository !== undefined ? 0 : projectRepositoryCount;
+  const threadWorktreePath = repository === undefined ? (target?.worktreePath ?? null) : null;
+  // A worktree thread reaches tracked repositories only through its own task folder.
+  const taskFolderAtom =
+    threadWorktreePath !== null && projectRepositoryCount > 0
+      ? filesystemEnvironment.taskFolder({
+          environmentId,
+          input: { worktreePath: threadWorktreePath },
+        })
+      : null;
+  const taskFolderResult = useOptionalAtomValue(taskFolderAtom);
+  const taskFolder =
+    taskFolderResult === null
+      ? null
+      : (AsyncResult.getOrElse(taskFolderResult, () => null)?.taskFolder ?? null);
+  const reachesTracked =
+    projectRepositoryCount > 0 && (threadWorktreePath === null || taskFolder !== null);
 
   const items = (
     isRepo ? buildMenuItems(status, busy, status?.hasPrimaryRemote ?? false, m) : []
@@ -114,7 +153,7 @@ export function GitOverviewScreen(props?: { readonly inspector?: GitOverviewInsp
     }
     if (!git.canWrite) return;
     if (item.dialogAction === "commit") {
-      openFromInspector(() => navigation.push("GitCommit", threadRef));
+      openFromInspector(() => navigation.push("GitCommit", { ...threadRef, ...repositoryParams }));
       return;
     }
     const action = item.dialogAction === "push" ? "push" : "create_pr";
@@ -132,14 +171,66 @@ export function GitOverviewScreen(props?: { readonly inspector?: GitOverviewInsp
     setRefreshing(false);
   };
 
+  const openReview = () => {
+    const params = {
+      ...threadRef,
+      ...(repository === undefined ? {} : { repositoryPath: repository.key }),
+    };
+    if (inspector?.onReviewChanges !== undefined) {
+      openFromInspector(inspector.onReviewChanges);
+    } else if (inspector !== undefined) {
+      openFromInspector(() => navigation.push("ThreadReview", params));
+    } else {
+      navigation.replace("ThreadReview", params);
+    }
+  };
+
+  const openRepository = (section: ThreadRepositorySection) => {
+    const params = { ...threadRef, ...gitRepositoryRouteParams(section) };
+    // A sheet swaps in place, so closing the repository or running an action lands on the thread.
+    if (inspector === undefined) navigation.replace("GitOverview", params);
+    else openFromInspector(() => navigation.push("GitOverview", params));
+  };
+
+  const branchTitle = () => {
+    if (repository !== undefined) return repository.name;
+    if (trackedRepositoryCount > 0) {
+      // A task folder's plain project folder has no branch; its repositories are on the thread's.
+      return (
+        (taskFolder === null ? null : git.shell?.branch) ??
+        git.project?.title ??
+        m(msg("Repositories"))
+      );
+    }
+    return resolveCheckoutBranch(status, git.shell?.branch ?? null) ?? m(msg("Detached HEAD"));
+  };
+  const statusLine = () => {
+    if (repository !== undefined) {
+      return status?.isRepo
+        ? `${status.refName ?? m(msg("Detached HEAD"))} · ${statusSummary(status, m)}`
+        : statusSummary(status, m);
+    }
+    if (trackedRepositoryCount === 0) return statusSummary(status, m);
+    if (taskFolder !== null) {
+      const count = taskFolder.repositories.length;
+      return m(
+        msg`${plural({ count }, { one: part`${{ count }} repository worktree`, other: part`${{ count }} repository worktrees` })}`,
+      );
+    }
+    const count = trackedRepositoryCount;
+    return m(
+      msg`${plural({ count }, { one: part`${{ count }} repository`, other: part`${{ count }} repositories` })}`,
+    );
+  };
+
   const behind = status?.behindCount ?? 0;
   const worktreePath = target?.worktreePath ?? null;
   return (
     <View layout={{ flex: 1 }} style={{ background: theme.screen }}>
       <NavigationBar
         title={{
-          text: resolveCheckoutBranch(status, git.shell?.branch ?? null) ?? m(msg("Detached HEAD")),
-          subtitle: git.operationLabel ?? statusSummary(status, m),
+          text: branchTitle(),
+          subtitle: git.operationLabel ?? statusLine(),
         }}
         actions={{
           items: [
@@ -197,35 +288,55 @@ export function GitOverviewScreen(props?: { readonly inspector?: GitOverviewInsp
             ]}
           </GroupedSection>
         ) : null}
+        {repository === undefined && git.project !== null ? (
+          <ThreadRepositoryRows
+            key="repositories"
+            threadRef={threadRef}
+            projectId={git.project.id}
+            threadCwd={target?.cwd ?? null}
+            taskFolder={taskFolder}
+            reachesTracked={reachesTracked}
+            onTaskFolderChange={() => {
+              if (taskFolderAtom !== null) appAtomRegistry.refresh(taskFolderAtom);
+            }}
+            explainsEmpty={!isRepo}
+            onOpen={openRepository}
+          />
+        ) : null}
         <GroupedSection key="navigate">
           <GroupedRow
             icon="text.bubble"
             title={m(msg("Review changes"))}
-            subtitle={m(msg("Inspect changes, uncommitted edits, and turn diffs"))}
-            disabled={busy || (!isRepo && !git.project?.trackedFolders?.length)}
+            subtitle={m(msg("Inspect branch and uncommitted changes"))}
+            disabled={busy || !(isRepo || trackedRepositoryCount > 0)}
             chevron
-            onPress={() => {
-              if (inspector?.onReviewChanges !== undefined) {
-                openFromInspector(inspector.onReviewChanges);
-              } else if (inspector !== undefined) {
-                openFromInspector(() => navigation.push("ThreadReview", threadRef));
-              } else {
-                navigation.replace("ThreadReview", threadRef);
+            onPress={openReview}
+          />
+          {repository === undefined ? (
+            <GroupedRow
+              icon="point.topleft.down.curvedto.point.bottomright.up"
+              title={m(msg("Branches & worktrees"))}
+              subtitle={
+                git.canChangeBranch
+                  ? m(msg("Switch branch, create branch, or move to a worktree"))
+                  : m(msg("View branches and worktrees"))
               }
-            }}
-          />
-          <GroupedRow
-            icon="point.topleft.down.curvedto.point.bottomright.up"
-            title={m(msg("Branches & worktrees"))}
-            subtitle={
-              git.canChangeBranch
-                ? m(msg("Switch branch, create branch, or move to a worktree"))
-                : m(msg("View branches and worktrees"))
-            }
-            disabled={busy || !isRepo}
-            chevron
-            onPress={() => openFromInspector(() => navigation.push("GitBranches", threadRef))}
-          />
+              disabled={busy || !isRepo}
+              chevron
+              onPress={() => openFromInspector(() => navigation.push("GitBranches", threadRef))}
+            />
+          ) : isPinnedRepository ? (
+            <GroupedRow
+              icon="pin.slash"
+              title={m(msg("Remove from this thread"))}
+              subtitle={m(msg("The repository stays tracked by the project"))}
+              disabled={busy}
+              onPress={() => {
+                unpinRepositoryFromThread(threadRef, repository.key);
+                navigation.goBack();
+              }}
+            />
+          ) : null}
         </GroupedSection>
         {worktreePath === null ? null : (
           <GroupedSection key="worktree" title={m(msg("Worktree"))}>

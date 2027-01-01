@@ -1,3 +1,4 @@
+import { composerQuestions } from "@t3tools/client-runtime/state/captain";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
   collectComposerModelMentions,
@@ -7,10 +8,15 @@ import { queuedRunEditBlockedReason } from "@t3tools/client-runtime/queued-run-e
 import { queuedSkillRestart } from "@t3tools/client-runtime/state/thread-execution";
 import {
   atomCommandFailureMessage,
+  isAtomCommandInterrupted,
   squashAtomCommandFailure,
   runAtomCommand,
 } from "@t3tools/client-runtime/state/runtime";
-import { queuedRunMoves } from "@t3tools/client-runtime/state/thread-workflows";
+import {
+  presentQueuedMessageWait,
+  queuedMessageWaitDeadline,
+  queuedRunMoves,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import {
   resolveUserMessagePresentation,
   withoutVoiceReferences,
@@ -22,6 +28,7 @@ import type {
   ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import { messageReply } from "@t3tools/client-runtime/message-reply";
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
 import {
   isAttachmentOnlyBootstrapPrompt,
@@ -53,14 +60,14 @@ import {
   useQueuedRunEdit,
   useQueuedRunEditSaving,
 } from "../../state/threadRun.ts";
-import { showAlert } from "../../ui/uikit.ts";
+import { useDeadlinePassed } from "../../state/threadList.ts";
+import { impactHaptic, showAlert } from "../../ui/uikit.ts";
 import {
   environmentThreadDetails,
   environmentThreadShells,
   threadEnvironment,
 } from "../../state/threads.ts";
 import { Button } from "../../ui/Button.tsx";
-import { GlassSurface } from "../../ui/GlassSurface.tsx";
 import { Icon } from "../../ui/Icon.tsx";
 import { MenuOverlay } from "../../ui/MenuButton.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
@@ -72,6 +79,16 @@ import { useMissingWorkspace } from "./useThreadWorkspace.ts";
 type QueueTarget = { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
 
 type QueueAction = "steer" | "edit" | "moveUp" | "moveDown" | "remove";
+
+/** Why the user's next queued message still waits, once that takes more than a few seconds. */
+function useQueuedMessageWait(target: QueueTarget) {
+  const m = useMessages();
+  const wait = useAtomValue(environmentThreadDetails.queueWorkflowAtom(target))?.wait ?? null;
+  const explains = useDeadlinePassed(queuedMessageWaitDeadline(wait));
+  return wait !== null && (explains || wait.looksSent)
+    ? presentQueuedMessageWait(wait.reason, m)
+    : null;
+}
 
 const targetAtom = Atom.make<QueueTarget | null>(null).pipe(Atom.keepAlive);
 
@@ -121,6 +138,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
   const m = useMessages();
   const { target } = props;
   const workflow = useAtomValue(environmentThreadDetails.queueWorkflowAtom(target));
+  const wait = useQueuedMessageWait(target);
   const pendingRequests = useAtomValue(environmentThreadDetails.pendingRequestsAtom(target));
   const shell = useAtomValue(environmentThreadShells.threadShellAtom(target));
   const workspaceMissing = useMissingWorkspace(shell) !== null;
@@ -128,7 +146,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
   const savingEdit = useQueuedRunEditSaving(target);
   const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
   const [resuming, setResuming] = useState(false);
-  const [failure, setFailure] = useState<{ reason: string; move?: boolean } | null>(null);
+  const [failure, setFailure] = useState<{ reason: string; action?: QueueAction } | null>(null);
   const queuedRuns = workflow?.queuedRuns ?? [];
   const mentionedModels = useMentionedModels(
     target.environmentId,
@@ -136,10 +154,11 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
   );
   const canOperate = useEnvironmentScope(target.environmentId, AuthOrchestrationOperateScope);
   const movesFor = (index: number) => (canOperate ? queuedRunMoves(queuedRuns, index, m) : []);
-  const openQuestionCount = pendingRequests?.userInputs.length ?? 0;
+  const questions = pendingRequests?.userInputs ?? [];
+  const openQuestions = shell?.captain ? composerQuestions(questions) : questions;
   const editBlockedReason = queuedRunEditBlockedReason(
     {
-      openQuestionCount,
+      openQuestionCount: openQuestions.length,
       otherEditOpen: editing !== null && queuedRuns.some(({ run }) => run.id !== editing.runId),
     },
     m,
@@ -160,7 +179,8 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
     if (entry === undefined) return;
     if (action === "edit") {
       // The row already being edited still leads back to the composer.
-      const blocked = editing?.runId === runId ? openQuestionCount > 0 : editBlockedReason !== null;
+      const blocked =
+        editing?.runId === runId ? openQuestions.length > 0 : editBlockedReason !== null;
       if (blocked || savingEdit || isQueuedRunEditSaving(target)) return;
       const thread = appAtomRegistry.get(environmentThreadDetails.quietThreadAtom(target));
       const followsThreadSelection = entry.message?.followsThreadSelection === true;
@@ -177,6 +197,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
           ),
         ],
       );
+      impactHaptic();
       beginQueuedRunEdit(target, {
         runId,
         messageId: entry.messageId,
@@ -196,6 +217,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
     if (action === "steer" && workspaceMissing) return;
     setBusyRunId(runId);
     setFailure(null);
+    impactHaptic();
     const result =
       beforeRunId !== undefined
         ? await reorderQueuedRun(target, runId, beforeRunId)
@@ -203,7 +225,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
           ? await removeQueuedRun(target, runId)
           : await sendQueuedRunNow(target, runId);
     setBusyRunId(null);
-    if (action !== "remove" && result?._tag === "Failure") {
+    if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const restart = queuedSkillRestart(
         squashAtomCommandFailure(result),
         workflow?.activeRun,
@@ -226,7 +248,7 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
         return;
       }
       const reason = atomCommandFailureMessage(result, mNow);
-      setFailure({ reason, move: beforeRunId !== undefined });
+      setFailure({ reason, action });
     }
   };
 
@@ -256,11 +278,23 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
       ) : null}
       {failure === null ? null : (
         <Text key="failure" fontSize={14} color={theme.danger} layout={{ paddingTop: 12 }}>
-          {failure.move
+          {failure.action === "moveUp" || failure.action === "moveDown"
             ? failure.reason
-            : m(msg`Could not send queued message. ${{ reason: failure.reason }}`)}
+            : failure.action === "remove"
+              ? m(msg`Could not remove the message. ${{ reason: failure.reason }}`)
+              : m(msg`Could not send queued message. ${{ reason: failure.reason }}`)}
         </Text>
       )}
+      {wait !== null && !workflow?.isHeld ? (
+        <Text
+          key="wait"
+          fontSize={14}
+          color={theme.muted}
+          layout={{ paddingTop: 12, paddingBottom: 12 }}
+        >
+          {wait.detail}
+        </Text>
+      ) : null}
       {editBlockedReason !== null && queuedRuns.length > 0 ? (
         <Text
           key="blocked"
@@ -299,10 +333,10 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
           editBlockedReason === null;
         const presentation = message ? resolveUserMessagePresentation(message) : null;
         const attribution = presentation?.attribution ?? null;
+        const written = withoutVoiceReferences(presentation?.text ?? text, context, attachments);
+        const reply = messageReply(written, context?.records);
         const displayText = composerModelMentionsToPlainText(
-          queuedDisplayText(
-            withoutVoiceReferences(presentation?.text ?? text, context, attachments),
-          ),
+          queuedDisplayText(reply?.text ?? written),
           (source) => mentionedModels.find((model) => model.source === source)?.label,
         );
         const title =
@@ -334,6 +368,20 @@ function ThreadQueue(props: { readonly target: QueueTarget }) {
                       {m(msg("Sent by T3 Code"))}
                     </Text>
                   ) : null}
+                  {reply === null ? null : (
+                    <View layout={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                      <Icon name="arrowshape.turn.up.left" size={11} color={theme.muted} />
+                      <Text
+                        fontSize={11}
+                        color={theme.muted}
+                        numberOfLines={1}
+                        iosRenderer="label"
+                        layout={{ flexShrink: 1 }}
+                      >
+                        {reply.label}
+                      </Text>
+                    </View>
+                  )}
                   <Text
                     fontSize={14}
                     color={isEditing ? theme.muted : theme.foreground}
@@ -458,34 +506,41 @@ export function openQueueSheet(target: QueueTarget): void {
   );
 }
 
-/** apps/mobile's queue pill above the composer: "N queued", opening the queue sheet. */
-export function QueuedPill(props: { readonly target: QueueTarget; readonly count: number }) {
+/** The queue in the capsule above the composer: "N queued", or why the next one waits. */
+export function QueuedSegment(props: { readonly target: QueueTarget; readonly count: number }) {
   const theme = useTheme();
   const m = useMessages();
-  if (props.count === 0) return null;
+  const wait = useQueuedMessageWait(props.target);
   return (
-    <View layout={{ alignItems: "center" }}>
-      <Pressable onPress={() => openQueueSheet(props.target)}>
-        <GlassSurface
-          cornerRadius={22}
-          interactive
-          layout={{
-            height: 44,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-            paddingLeft: 12,
-            paddingRight: 12,
-          }}
-        >
-          <Icon name="list.number" size={13} color={theme.foreground} />
-          <Text fontSize={12} fontWeight="medium" color={theme.foreground}>
-            {m(
-              msg`${plural({ count: props.count }, { other: part`${{ count: props.count }} queued` })}`,
-            )}
-          </Text>
-        </GlassSurface>
-      </Pressable>
-    </View>
+    <Pressable
+      onPress={() => openQueueSheet(props.target)}
+      layout={{
+        height: 44,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 8,
+        paddingLeft: 12,
+        paddingRight: 12,
+        // The status beside it gives way first.
+        flexShrink: 0,
+        maxWidth: "60%",
+      }}
+    >
+      <Icon name="list.number" size={13} color={theme.foreground} />
+      <Text
+        fontSize={12}
+        fontWeight="medium"
+        color={theme.foreground}
+        numberOfLines={1}
+        iosRenderer="core-text"
+        ellipsizeMode="tail"
+        layout={{ flexShrink: 1, minWidth: 0 }}
+      >
+        {wait?.label ??
+          m(
+            msg`${plural({ count: props.count }, { other: part`${{ count: props.count }} queued` })}`,
+          )}
+      </Text>
+    </Pressable>
   );
 }

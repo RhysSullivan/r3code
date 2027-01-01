@@ -1,9 +1,11 @@
+import { selectCaptainConversation } from "@t3tools/client-runtime/state/captain";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import {
   isLinkedThreadWorking,
   type LinkedThreadFailure,
   type LinkedThreadTarget,
   linkedThreadFailure,
+  linkedThreadReport,
 } from "@t3tools/client-runtime/linked-thread";
 import {
   toolCallLines,
@@ -23,26 +25,29 @@ import * as Cause from "effect/Cause";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import type * as Atom from "effect/reactivity/Atom";
 import { msg } from "gt-i18n";
-import { useState } from "react";
-import { useRoute } from "nitro-ui-navigation";
+import { useEffect, useRef, useState } from "react";
+import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
 
 import { useLocale, useMessages } from "../../i18n/messages.ts";
 import type { DetailRoutes } from "../../routes.ts";
 import { environmentPresentations } from "../../state/environments.ts";
-import { peerLinkEnvironment } from "../../state/peerLinks.ts";
+import { openAppLink } from "../../navigation/rootNavigation.ts";
+import { peerLinkEnvironment, useConnectLinkedEnvironment } from "../../state/peerLinks.ts";
 import { Button } from "../../ui/Button.tsx";
 import { ActivityIndicator } from "../../ui/ActivityIndicator.tsx";
 import { GlassSurface } from "../../ui/GlassSurface.tsx";
+import { LoadOnMount } from "../../ui/LoadOnMount.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
+import { OutputText } from "../../ui/OutputText.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { Markdown } from "../markdown/Markdown.tsx";
 import { useFloatingBottom } from "../../ui/bottomInsets.ts";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { useSafeArea } from "../../ui/safeArea.ts";
 import { workflowQueryError } from "../workflows/WorkflowStepCard.tsx";
-import { CommandOutputNotice, DetailText } from "./Timeline.tsx";
+import { CommandOutputNotice } from "./WorkRowDetail.tsx";
 
 function linkedItemAtom(target: LinkedThreadTarget, activity: ThreadFeedActivity) {
   const row = activity.projectedItem;
@@ -79,7 +84,7 @@ function DetailBox(props: { readonly text: string }) {
   const theme = useTheme();
   return (
     <View layout={{ padding: 8 }} style={{ background: theme.subtle, cornerRadius: 8 }}>
-      <DetailText text={props.text} />
+      <OutputText spans={[{ text: props.text }]} />
     </View>
   );
 }
@@ -249,6 +254,20 @@ function FailureCard(props: {
   );
 }
 
+/** The report of a task whose thread cannot be read, as the environment that sent it kept it. */
+function KeptReport(props: { readonly report: string; readonly via: string }) {
+  const theme = useTheme();
+  const m = useMessages();
+  return (
+    <View layout={{ gap: 8 }}>
+      <Text fontSize={12} color={theme.muted}>
+        {m(msg`The report ${{ via: props.via }} received`)}
+      </Text>
+      <Markdown text={markdownWithCodexArtifactTemplateNames(props.report, m)} />
+    </View>
+  );
+}
+
 export type LinkedThreadInspectorProps = DetailRoutes["LinkedThread"] & {
   readonly onMaximize: () => void;
   readonly onBackToAgents?: () => void;
@@ -290,19 +309,51 @@ export function LinkedThreadScreen(props?: { readonly inspector?: LinkedThreadIn
   const error = (live._tag === "Failure" ? Cause.squash(live.cause) : null) ?? view?.error ?? null;
   const failure =
     error === null ? null : linkedThreadFailure(error, { via, label: target.label }, m);
+  const report = linkedThreadReport(error);
   const projection = view?.thread.projection ?? null;
   const [feedCache] = useState(createThreadFeedCache);
   const feed =
     projection === null
       ? []
-      : buildThreadFeed(projection.visibleTurnItems, {
-          attempts: projection.attempts,
-          nodes: projection.nodes,
-          cache: feedCache,
-          resolve: m,
-          locale,
-        });
+      : buildThreadFeed(
+          selectCaptainConversation(projection.visibleTurnItems, projection.thread.captain),
+          {
+            attempts: projection.attempts,
+            nodes: projection.nodes,
+            cache: feedCache,
+            resolve: m,
+            locale,
+          },
+        );
   const working = projection !== null && isLinkedThreadWorking(projection);
+  const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
+  const connection = useConnectLinkedEnvironment(target);
+  const connecting = connection.state.phase === "connecting";
+  const shown = useRef(true);
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+    };
+  }, []);
+  const connect = async () => {
+    const outcome = await connection.connect();
+    if (outcome.type === "unreachable" || !shown.current) return;
+    if (inspector === undefined && !navigation.isFocused()) return;
+    if (outcome.type === "manual") {
+      openAppLink({ kind: "settings", screen: { name: "AddEnvironment" } });
+      return;
+    }
+    // The thread itself takes the place of what could only be read.
+    const thread = {
+      environmentId: target.environmentId,
+      threadId: target.threadId,
+      title: projection?.thread.title || target.title || "",
+      subtitle: "",
+    };
+    if (inspector === undefined) navigation.replace("Thread", thread);
+    else navigation.push("Thread", thread);
+  };
   const showHistoryError =
     view !== null && view.thread.historyCursor !== null && view.history.failed;
 
@@ -338,7 +389,14 @@ export function LinkedThreadScreen(props?: { readonly inspector?: LinkedThreadIn
           }}
         />
       )}
-      <ScrollPage gap={12} paddingTop={12} paddingBottom={12} paddingHorizontal={20}>
+      <ScrollPage
+        lazy
+        startsAtEnd
+        gap={12}
+        paddingTop={12}
+        paddingBottom={12}
+        paddingHorizontal={20}
+      >
         {view === null || projection === null ? (
           failure === null ? (
             <View
@@ -351,27 +409,32 @@ export function LinkedThreadScreen(props?: { readonly inspector?: LinkedThreadIn
               </Text>
             </View>
           ) : (
-            <FailureCard key="failure" failure={failure} stale={false} onRetry={retry} />
+            <>
+              <FailureCard key="failure" failure={failure} stale={false} onRetry={retry} />
+              {report === null ? null : <KeptReport key="report" report={report} via={via} />}
+            </>
           )
         ) : (
           <>
             {view.thread.historyCursor !== null ? (
-              <View key="earlier" layout={{ alignItems: "center", gap: 4 }}>
-                <View>
-                  <Button
-                    label={view.history.loading ? m(msg("Loading…")) : m(msg("Load earlier"))}
-                    tone="text"
-                    compact
-                    disabled={view.history.loading}
-                    onPress={view.loadEarlier}
-                  />
+              <LoadOnMount key={`earlier:${view.thread.historyCursor}`} onLoad={view.loadEarlier}>
+                <View layout={{ alignItems: "center", gap: 4 }}>
+                  <View>
+                    <Button
+                      label={view.history.loading ? m(msg("Loading…")) : m(msg("Load earlier"))}
+                      tone="text"
+                      compact
+                      disabled={view.history.loading}
+                      onPress={view.loadEarlier}
+                    />
+                  </View>
+                  {showHistoryError ? (
+                    <Text fontSize={12} color={theme.danger} textAlign="center">
+                      {m(msg("Could not load earlier turns. Try again."))}
+                    </Text>
+                  ) : null}
                 </View>
-                {showHistoryError ? (
-                  <Text fontSize={12} color={theme.danger} textAlign="center">
-                    {m(msg("Could not load earlier turns. Try again."))}
-                  </Text>
-                ) : null}
-              </View>
+              </LoadOnMount>
             ) : null}
             {feed.length === 0 ? (
               <Text key="empty" fontSize={14} color={theme.muted}>
@@ -400,14 +463,31 @@ export function LinkedThreadScreen(props?: { readonly inspector?: LinkedThreadIn
           gap: 2,
         }}
       >
-        <Text fontSize={14} fontWeight="bold" color={theme.foreground}>
-          {m(msg("Read-only"))}
-        </Text>
-        <Text fontSize={12} color={theme.secondary} numberOfLines={1} iosRenderer="label">
-          {working
-            ? m(msg`On ${{ label: target.label }} via ${{ via }} · Working`)
-            : m(msg`On ${{ label: target.label }} via ${{ via }}`)}
-        </Text>
+        <View layout={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+          <View layout={{ flex: 1, gap: 2 }}>
+            <Text fontSize={14} fontWeight="bold" color={theme.foreground}>
+              {m(msg("Read-only"))}
+            </Text>
+            <Text fontSize={12} color={theme.secondary} numberOfLines={1} iosRenderer="label">
+              {working
+                ? m(msg`On ${{ label: target.label }} via ${{ via }} · Working`)
+                : m(msg`On ${{ label: target.label }} via ${{ via }}`)}
+            </Text>
+          </View>
+          <Button
+            label={connecting ? m(msg("Connecting…")) : m(msg("Connect to interact"))}
+            compact
+            disabled={connecting}
+            onPress={() => void connect()}
+          />
+        </View>
+        {connection.state.phase === "unreachable" ? (
+          <Text fontSize={12} color={theme.danger} numberOfLines={0}>
+            {m(
+              msg`${{ label: connection.state.label }} is not reachable from this device. Join a network it is on, such as its Tailscale network, and try again. You can keep reading here.`,
+            )}
+          </Text>
+        ) : null}
       </GlassSurface>
     </View>
   );

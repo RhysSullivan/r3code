@@ -1,7 +1,8 @@
 import { getThemeColorsForAppearance, T3_CHAT_THEME } from "@t3tools/shared/themePalettes";
 import { describe, expect, it } from "@effect/vitest";
-import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_READ_ALOUD_SETTINGS } from "@t3tools/contracts/readAloud";
 
 import {
   decodePreferences,
@@ -64,10 +65,11 @@ describe("decodePreferences", () => {
       codeWordBreak: true,
       diffIgnoreWhitespace: true,
       diffFilesCollapsed: true,
+      reviewHideTestFiles: true,
       diffColorScheme: "blue-orange",
       terminalFontSize: 12.5,
       followUpBehavior: "queue",
-      reviewDefaultSection: "latest-turn",
+      reviewDefaultSection: "working-tree",
       composerEnterBehavior: "newline",
       projectGroupingMode: "repository_path",
       threadListFilters: { environmentId: null, projectKey: "repo:github.com/t3/code" },
@@ -123,8 +125,11 @@ describe("decodePreferences", () => {
         options: [{ id: "effort", value: "max" }],
       },
       modelOptionMemory: { claudeAgent: { fable: [{ id: "effort", value: "max" }] } },
-      navigationTabOrder: ["threads", "issues", "pullRequests", "usage"],
+      navigationTabOrder: ["threads", "projects", "notifications", "groupChats", "usage"],
       hiddenNavigationTabs: ["usage"],
+      navigationTab: "groupChats",
+      sidebarHidden: true,
+      lastOpenChat: { environmentId: "env-1", threadId: "thread-1" },
       threadSwipes: { full: "pin", secondary: "copy-thread" },
       threadRowLayout: {
         top: ["projectIcon", "title:truncate", "time"],
@@ -138,6 +143,13 @@ describe("decodePreferences", () => {
       threadListWorkingShelfExpanded: true,
       threadListCollapsedProjectFolders: ["repo:github.com/t3/code"],
       threadListToggledGroups: ["group-1", "settled:group-2"],
+      foldedHomeSections: ["threads", "groupChats"],
+      foldedTopicProjects: ["garden"],
+      projectList: {
+        isOpen: true,
+        host: { environmentId: EnvironmentId.make("env-1"), threadId: ThreadId.make("main") },
+      },
+      activityMentionsLookedAt: "2026-12-30T10:00:00.000Z",
       threadListSnoozedShelfExpanded: true,
       threadListSettledShelfExpanded: false,
       connectOnboardingOptOutAccounts: ["user_1"],
@@ -161,12 +173,19 @@ describe("decodePreferences", () => {
       microphones: [{ kind: "bluetooth", uid: "bt-1", name: "AirPods Pro" }, { kind: "builtIn" }],
       dictationEnabled: false,
       rawAudioEnabled: true,
+      readAloud: {
+        ...DEFAULT_READ_ALOUD_SETTINGS,
+        provider: "xai",
+        environmentId: EnvironmentId.make("env-1"),
+        speed: 1.5,
+      },
       liveActivitiesEnabled: false,
       notificationsOnlyWhenNeeded: true,
       streamingHapticsEnabled: true,
       resizeImageAttachments: false,
       openThreadsAtLastUserMessage: true,
       usageLimitsShowUsed: true,
+      mathRenderingEnabled: true,
     } as const;
     expect(decodePreferences(encodePreferences(preferences))).toEqual(preferences);
   });

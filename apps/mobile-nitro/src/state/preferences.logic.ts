@@ -1,7 +1,9 @@
+import { CLOSED_PROJECT_LIST, ProjectListPreference } from "@t3tools/client-runtime/project-list";
 import {
   DEFAULT_THREAD_SWIPES,
   ThreadSwipePreferences,
 } from "@t3tools/client-runtime/state/thread-list";
+import { HOME_SECTIONS, type HomeSection } from "@t3tools/client-runtime/home-sections";
 import { ModelOptionMemory } from "@t3tools/client-runtime/model-option-memory";
 import { ReviewPromptHistory } from "@t3tools/client-runtime/app-store";
 import { HostPressureDismissal } from "@t3tools/client-runtime/host-pressure-dismissals";
@@ -14,6 +16,7 @@ import { readSearchQueryHistory } from "@t3tools/client-runtime/search-query-his
 import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { IssueInvolvement, IssueListSort, IssueListState } from "@t3tools/contracts/issue";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { DEFAULT_READ_ALOUD_SETTINGS, ReadAloudSettings } from "@t3tools/contracts/readAloud";
 import { PullRequestMergeMethod } from "@t3tools/contracts/pullRequest";
 import {
   DiffColorScheme,
@@ -29,7 +32,7 @@ import {
 } from "@t3tools/shared/mobileTheme";
 import type { ThemeDefinition } from "@t3tools/shared/themePalettes";
 
-import { NAVIGATION_TAB_ORDER, type NavigationTab } from "../navigation/navigationTabs.ts";
+import { isNavigationTab, type NavigationTab } from "../navigation/navigationTabs.ts";
 
 // apps/mobile's lib/appearancePreferences.ts & lib/terminalPreferences.ts.
 export const DEFAULT_BASE_FONT_SIZE = 16;
@@ -187,11 +190,7 @@ export const FollowUpBehavior = Schema.Literals(["queue", "steer"]);
 export type FollowUpBehavior = typeof FollowUpBehavior.Type;
 
 /** apps/mobile's reviewDefaultSection: the diff a thread without its own pick opens on. */
-export const ReviewDefaultSection = Schema.Literals([
-  "branch-range",
-  "working-tree",
-  "latest-turn",
-]);
+export const ReviewDefaultSection = Schema.Literals(["branch-range", "working-tree"]);
 
 /** apps/mobile's composerEnterBehavior: what Return does in the composer with a hardware keyboard. */
 export const ComposerEnterBehavior = Schema.Literals(["send", "newline"]);
@@ -245,7 +244,12 @@ const ThreadProjectRef = Schema.Struct({
 });
 export type ThreadProjectRef = typeof ThreadProjectRef.Type;
 
-const NavigationTabSchema = Schema.Literals(NAVIGATION_TAB_ORDER);
+const NavigationTabSchema = Schema.declare(isNavigationTab);
+
+const ThreadRef = Schema.Struct({
+  environmentId: Schema.NonEmptyString,
+  threadId: Schema.NonEmptyString,
+});
 
 const ThreadRowLayoutSchema = Schema.Record(Schema.String, Schema.Array(Schema.String));
 
@@ -271,6 +275,7 @@ const Preferences = Schema.Struct({
   codeWordBreak: Schema.Boolean,
   diffIgnoreWhitespace: Schema.Boolean,
   diffFilesCollapsed: Schema.Boolean,
+  reviewHideTestFiles: Schema.Boolean,
   diffColorScheme: DiffColorScheme,
   /** `null` derives from `baseFontSize`. */
   terminalFontSize: Schema.NullOr(Schema.Number),
@@ -298,6 +303,12 @@ const Preferences = Schema.Struct({
   modelOptionMemory: ModelOptionMemory,
   navigationTabOrder: Schema.Array(NavigationTabSchema),
   hiddenNavigationTabs: Schema.Array(NavigationTabSchema),
+  /** The tab the app was left on, which it opens on. */
+  navigationTab: Schema.NullOr(NavigationTabSchema),
+  /** The user hid the sidebar beside the open chat. */
+  sidebarHidden: Schema.Boolean,
+  /** The chat that was open on Home, which comes back beside the sidebar. */
+  lastOpenChat: Schema.NullOr(ThreadRef),
   threadSwipes: ThreadSwipePreferences,
   threadRowLayout: ThreadRowLayoutSchema,
   /** When `threadRowLayout` last changed here or by an agent; only newer agent sets apply. */
@@ -307,11 +318,19 @@ const Preferences = Schema.Struct({
   threadListCollapsedProjectFolders: Schema.Array(Schema.String),
   /** Thread groups collapsed or expanded away from how their section starts. */
   threadListToggledGroups: Schema.Array(Schema.String),
+  /** The parts of Home that are folded away in the sidebar. */
+  foldedHomeSections: Schema.Array(Schema.Literals(HOME_SECTIONS)),
+  /** Slugs of projects that hide the ones under them. */
+  foldedTopicProjects: Schema.Array(Schema.String),
+  /** The list of a project the user keeps beside the chats, and where it last led. */
+  projectList: ProjectListPreference,
+  /** When the user last had the newest of Activity on this device's screen. */
+  activityMentionsLookedAt: Schema.String,
   threadListSnoozedShelfExpanded: Schema.Boolean,
   threadListSettledShelfExpanded: Schema.Boolean,
   /** Accounts that chose "Don't show this again" on the post-sign-in T3 Connect sheet. */
   connectOnboardingOptOutAccounts: Schema.Array(Schema.String),
-  /** The chosen question kind filter on the Workflows Needs-you tab. */
+  /** The chosen question kind filter on the Workflows Questions tab. */
   workflowQuestionKind: Schema.NullOr(Schema.String),
   /** Dismissed host pressure notices, per environment and pressure kind. */
   hostPressureDismissals: Schema.Array(HostPressureDismissal),
@@ -325,6 +344,7 @@ const Preferences = Schema.Struct({
   microphones: Schema.Array(MicrophoneEntrySchema),
   dictationEnabled: Schema.Boolean,
   rawAudioEnabled: Schema.NullOr(Schema.Boolean),
+  readAloud: ReadAloudSettings,
   /** Whether iOS Live Activities / Android ongoing agent activity updates are enabled. */
   liveActivitiesEnabled: Schema.Boolean,
   /** Push only approvals, questions and failures; finished turns stay quiet. */
@@ -333,6 +353,7 @@ const Preferences = Schema.Struct({
   streamingHapticsEnabled: Schema.Boolean,
   /** Scale attached images down to 2000px on the longest edge. */
   resizeImageAttachments: Schema.Boolean,
+  mathRenderingEnabled: Schema.Boolean,
   /** Open a thread at its last user message instead of its end. */
   openThreadsAtLastUserMessage: Schema.Boolean,
   /** Fill usage limit bars from 0% to 100% used instead of draining remaining allowance. */
@@ -355,6 +376,7 @@ export const DEFAULT_PREFERENCES: Preferences = {
   codeWordBreak: false,
   diffIgnoreWhitespace: false,
   diffFilesCollapsed: false,
+  reviewHideTestFiles: false,
   diffColorScheme: "red-green",
   terminalFontSize: null,
   followUpBehavior: "steer",
@@ -378,6 +400,9 @@ export const DEFAULT_PREFERENCES: Preferences = {
   modelOptionMemory: {},
   navigationTabOrder: [],
   hiddenNavigationTabs: [],
+  navigationTab: null,
+  sidebarHidden: false,
+  lastOpenChat: null,
   threadSwipes: DEFAULT_THREAD_SWIPES,
   threadRowLayout: {},
   threadRowLayoutSetAt: "",
@@ -385,6 +410,10 @@ export const DEFAULT_PREFERENCES: Preferences = {
   threadListWorkingShelfExpanded: false,
   threadListCollapsedProjectFolders: [],
   threadListToggledGroups: [],
+  foldedHomeSections: [],
+  foldedTopicProjects: [],
+  projectList: CLOSED_PROJECT_LIST,
+  activityMentionsLookedAt: "",
   threadListSnoozedShelfExpanded: false,
   threadListSettledShelfExpanded: false,
   connectOnboardingOptOutAccounts: [],
@@ -397,10 +426,12 @@ export const DEFAULT_PREFERENCES: Preferences = {
   microphones: [],
   dictationEnabled: true,
   rawAudioEnabled: null,
+  readAloud: DEFAULT_READ_ALOUD_SETTINGS,
   liveActivitiesEnabled: true,
   notificationsOnlyWhenNeeded: false,
   streamingHapticsEnabled: false,
   resizeImageAttachments: true,
+  mathRenderingEnabled: false,
   openThreadsAtLastUserMessage: false,
   usageLimitsShowUsed: false,
 };
@@ -416,6 +447,12 @@ const cachedSchemaIs = <A>(schema: Schema.Schema<A>): ((u: unknown) => u is A) =
     schemaIsCache.set(schema, guard);
   }
   return guard as (u: unknown) => u is A;
+};
+
+/** Those of them that Home has, in its order. */
+const decodeHomeSections = (value: unknown): ReadonlyArray<HomeSection> => {
+  const folded: ReadonlyArray<unknown> = Array.isArray(value) ? value : [];
+  return HOME_SECTIONS.filter((section) => folded.includes(section));
 };
 
 const boolOr = (value: unknown, fallback: boolean): boolean =>
@@ -504,6 +541,10 @@ export function decodePreferences(raw: string | undefined): Preferences {
       DEFAULT_PREFERENCES.diffIgnoreWhitespace,
     ),
     diffFilesCollapsed: boolOr(record.diffFilesCollapsed, DEFAULT_PREFERENCES.diffFilesCollapsed),
+    reviewHideTestFiles: boolOr(
+      record.reviewHideTestFiles,
+      DEFAULT_PREFERENCES.reviewHideTestFiles,
+    ),
     diffColorScheme: fieldOr(
       DiffColorScheme,
       record.diffColorScheme,
@@ -596,6 +637,9 @@ export function decodePreferences(raw: string | undefined): Preferences {
     ),
     navigationTabOrder: decodeNavigationTabs(record.navigationTabOrder),
     hiddenNavigationTabs: decodeNavigationTabs(record.hiddenNavigationTabs),
+    navigationTab: nullableFieldOr(NavigationTabSchema, record.navigationTab, null),
+    sidebarHidden: boolOr(record.sidebarHidden, false),
+    lastOpenChat: nullableFieldOr(ThreadRef, record.lastOpenChat, null),
     threadSwipes: fieldOr(ThreadSwipePreferences, record.threadSwipes, DEFAULT_THREAD_SWIPES),
     threadRowLayout: decodeThreadRowLayout(record.threadRowLayout),
     threadRowLayoutSetAt: stringOr(
@@ -617,6 +661,20 @@ export function decodePreferences(raw: string | undefined): Preferences {
     threadListToggledGroups: decodeUniqueKeys(
       record.threadListToggledGroups,
       DEFAULT_PREFERENCES.threadListToggledGroups,
+    ),
+    foldedHomeSections: decodeHomeSections(record.foldedHomeSections),
+    foldedTopicProjects: decodeUniqueKeys(
+      record.foldedTopicProjects,
+      DEFAULT_PREFERENCES.foldedTopicProjects,
+    ),
+    projectList: fieldOr(
+      ProjectListPreference,
+      record.projectList,
+      DEFAULT_PREFERENCES.projectList,
+    ),
+    activityMentionsLookedAt: stringOr(
+      record.activityMentionsLookedAt,
+      DEFAULT_PREFERENCES.activityMentionsLookedAt,
     ),
     threadListSnoozedShelfExpanded: boolOr(
       record.threadListSnoozedShelfExpanded,
@@ -665,6 +723,9 @@ export function decodePreferences(raw: string | undefined): Preferences {
       record.rawAudioEnabled === null || typeof record.rawAudioEnabled === "boolean"
         ? record.rawAudioEnabled
         : null,
+    readAloud: cachedSchemaIs(ReadAloudSettings)(record.readAloud)
+      ? record.readAloud
+      : DEFAULT_PREFERENCES.readAloud,
     liveActivitiesEnabled: boolOr(
       record.liveActivitiesEnabled,
       DEFAULT_PREFERENCES.liveActivitiesEnabled,
@@ -676,6 +737,10 @@ export function decodePreferences(raw: string | undefined): Preferences {
     streamingHapticsEnabled: boolOr(
       record.streamingHapticsEnabled,
       DEFAULT_PREFERENCES.streamingHapticsEnabled,
+    ),
+    mathRenderingEnabled: boolOr(
+      record.mathRenderingEnabled,
+      DEFAULT_PREFERENCES.mathRenderingEnabled,
     ),
     resizeImageAttachments: boolOr(
       record.resizeImageAttachments,

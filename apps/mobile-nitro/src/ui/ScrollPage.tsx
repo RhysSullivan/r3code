@@ -78,6 +78,8 @@ export function ScrollPage(props: {
   readonly lazy?: boolean;
   /** Scrolls a `lazy` page to the child with this key, once for each new object. */
   readonly scrollTo?: { readonly key: string } | null;
+  /** A `lazy` page that opens at its end and stays there while the user has not scrolled away. */
+  readonly startsAtEnd?: boolean;
 }) {
   const safeInsets = useSafeArea("left", "right");
   const insets = props.safeArea === false ? { left: 0, right: 0 } : safeInsets;
@@ -139,7 +141,7 @@ export function ScrollPage(props: {
   }
 
   return (
-    <KeyboardInset layout={{ flex: 1 }}>
+    <KeyboardInset anchorsToEnd={props.startsAtEnd === true} layout={{ flex: 1 }}>
       <List
         dataSource={rows}
         renderers={renderers}

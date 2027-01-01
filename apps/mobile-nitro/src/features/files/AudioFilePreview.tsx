@@ -17,6 +17,7 @@ function formatTimestamp(seconds: number): string {
 const INITIAL_STATUS: AudioPlayerStatus = {
   isLoaded: false,
   playing: false,
+  waiting: false,
   currentTime: 0,
   duration: 0,
   didJustFinish: false,

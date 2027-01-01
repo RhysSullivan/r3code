@@ -1,4 +1,5 @@
 import type { VideoPlayerView as NativeVideoPlayerView } from "app-t3uikit";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { threadErrorText } from "@t3tools/client-runtime/state/threads";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -105,7 +106,11 @@ export function ThreadAttachmentScreen() {
   const params = useRoute().params as DetailRoutes["ThreadAttachment"];
   const { attachment, environmentId, threadId } = params;
   return "id" in attachment ? (
-    <AttachmentContent environmentId={environmentId} attachment={attachment} />
+    <AttachmentContent
+      threadRef={{ environmentId, threadId }}
+      attachment={attachment}
+      environmentId={environmentId}
+    />
   ) : (
     <PendingRecording environmentId={environmentId} threadId={threadId} attachment={attachment} />
   );
@@ -162,6 +167,7 @@ function PendingRecording(
   if (localUrl || (opened && (!path || localUrl === null))) {
     return (
       <AttachmentContent
+        threadRef={threadRef}
         environmentId={environmentId}
         attachment={opened ?? attachment}
         localAudioUrl={localUrl}
@@ -188,6 +194,7 @@ function PendingRecording(
 }
 
 function AttachmentContent(props: {
+  readonly threadRef: ScopedThreadRef;
   readonly environmentId: AttachmentParams["environmentId"];
   readonly attachment: AttachmentParams["attachment"];
   readonly localAudioUrl?: string | null | undefined;
@@ -269,7 +276,12 @@ function AttachmentContent(props: {
             }}
           />
           {viewer === "zip" ? (
-            <ZipArchiveView name={attachment.name} url={url} sizeBytes={attachment.sizeBytes} />
+            <ZipArchiveView
+              name={attachment.name}
+              url={url}
+              sizeBytes={attachment.sizeBytes}
+              threadRef={props.threadRef}
+            />
           ) : viewer === "image" ? (
             <FittedImage url={url} />
           ) : viewer === "pdf" ? (
@@ -367,7 +379,7 @@ function AttachmentText(props: {
             onPress: () => copyText(content.text),
           },
         ]),
-    ...urlMenuItems(props.url, m),
+    ...urlMenuItems(props.url, m, { name: props.name, mimeType: props.mimeType }),
   ];
 
   return (
@@ -386,6 +398,7 @@ function AttachmentText(props: {
           ) : (
             <ExternalFilePreview
               url={props.url}
+              name={props.name}
               icon="exclamationmark.triangle"
               title={m(msg("Couldn't show this file"))}
               detail={formatQueryError(result.cause, m)}

@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { homeVisitsAtom, rememberHomePlace } from "@t3tools/client-runtime/home-place";
 import { sameChangeRequestRoute } from "@t3tools/client-runtime/change-request-routes";
 import {
   EnvironmentId,
@@ -24,23 +25,35 @@ import {
   resolvePendingThreadPromptLink,
   takeThreadPromptLink,
 } from "../features/prompt-links/threadPromptLink.ts";
-import { t3Platform } from "../platform/native.ts";
+import {
+  openHomePage,
+  openHomePageAtom,
+  openHomePageOf,
+  rememberNavigationTab,
+} from "../features/home/openHomePage.ts";
+import { setAppLinkOpener, t3Platform } from "../platform/native.ts";
 import { selectForgeList } from "../features/forge/forgeList.tsx";
 import type { TabRoutes } from "../routes.ts";
 import { environmentCatalog, environmentPresentations } from "../state/environments.ts";
 import { beginNewChat } from "../state/newChat.ts";
 import { appAtomRegistry } from "../state/registry.ts";
 import { environmentProjects, environmentThreadShells } from "../state/threads.ts";
-import { setComposeTabHidden } from "../ui/uikit.ts";
-import { type AppLink, parseAppLink } from "./appLinks.ts";
-import { notificationLinkFromBody, threadDeepLinkOnScreen } from "./notificationLinks.ts";
+import { setComposeTabHidden, setTabBarReplaced } from "../ui/uikit.ts";
+import { isDuoUnfoldedPosture, readIOSChromePosture } from "../ui/chromePosture.ts";
+import { lastOpenChat } from "./lastOpenChat.ts";
+import type { HomePage } from "./navigationTabs.ts";
+import { type AppLink, hasAppScheme, parseAppLink } from "./appLinks.ts";
+import { threadDeepLinkOnScreen } from "./notificationLinks.ts";
 import { isPresentedRoute } from "./routePresentations.ts";
 import {
   getTabSplitController,
   getTabSplitLayout,
   shouldHideComposeTabBar,
+  showsHomeSidebar,
   useIsSplitExpanded,
 } from "./splitView.ts";
+import { openOnGitHub } from "./forgePages.ts";
+import { startWithConversation } from "../features/topicProjects/projectList.ts";
 
 type Container = ComponentRef<typeof NavigationContainer>;
 type NavState = NonNullable<ReturnType<Container["getRootState"]>>;
@@ -119,6 +132,29 @@ export function flushRootNavigation(): void {
   // Before the link: its thread is not on a stack yet, so recording would drop its pending prompt.
   recordRootNavigationState();
   if (link !== null) openAppLink(link);
+  else if (activeTabEntry()?.name === "Chats" && hasRoomBesideList()) {
+    startWithConversation();
+    lastOpenChat.reopen({
+      open: (chat) =>
+        showDetailInTab(
+          "Chats",
+          { name: "Thread", params: threadRouteParams(chat) },
+          [],
+          () => false,
+        ),
+      close: () => {
+        const stack = stackOf("Chats");
+        if (stack !== undefined) container?.dispatch({ type: "POP_TO_TOP", target: stack.key });
+      },
+    });
+  }
+}
+
+/** On iOS only: Android always opens on its list. */
+function hasRoomBesideList(): boolean {
+  if (Platform.OS !== "ios") return false;
+  const posture = readIOSChromePosture();
+  return posture === "pad" || isDuoUnfoldedPosture(posture);
 }
 
 function tabsState(): NavState | undefined {
@@ -151,6 +187,24 @@ function topOf(stack: NavState): NavRoute | undefined {
   return stack.routes[stack.index] ?? stack.routes.at(-1);
 }
 
+/** The screen on top of the selected tab, for a restart that has to bring it back. */
+export function readOpenScreen() {
+  const active = activeTabEntry();
+  const top = active === undefined ? undefined : topOf(active.stack);
+  if (active === undefined || top === undefined) return undefined;
+  return {
+    tab: active.name,
+    name: top.name,
+    params: routeParams(top),
+    depth: active.stack.routes.length,
+  };
+}
+
+/** Selects `tab`, if the user keeps it in the tab bar. */
+export function openTab(tab: keyof TabRoutes): void {
+  if (container?.isReady() && hasTab(tab)) container.navigate("Tabs", { screen: tab });
+}
+
 /** Synchronizes the native floating/bottom tab bar visibility with stack depth & split layout. */
 export function syncComposeTabVisibility(): void {
   const tabs = tabsState();
@@ -162,6 +216,30 @@ export function syncComposeTabVisibility(): void {
     selected === undefined ? null : getTabSplitLayout(selected.name as keyof TabRoutes);
   const platform = Platform.OS === "android" ? "android" : "ios";
   setComposeTabHidden(shouldHideComposeTabBar({ platform, splitLayout, visibleBaseRouteCount }));
+  setTabBarReplaced(
+    platform === "ios" && selected?.name === "Chats" && showsHomeSidebar(splitLayout),
+  );
+}
+
+/** The tab for what has none of its own: Home, beside its list, or Settings where Home is hidden. */
+const fallbackTab = (): keyof TabRoutes => (hasTab("Chats") ? "Chats" : "SettingsTab");
+
+/** Opens a page of Home as its tab does: from an open chat back to the list. */
+export function showHomePage(page: HomePage): void {
+  openHomePage(page);
+  if (showsHomeSidebar(getTabSplitLayout("Chats"))) {
+    // The sidebar has every page, so there the tab stands for its part of it. The chat stays.
+    rememberHomePlace({ page, row: null, by: 0 });
+    appAtomRegistry.update(homeVisitsAtom, (visits) => visits + 1);
+    // Held upright, it floats over the chat and stays until the user picks something in it.
+    if (readIOSChromePosture() === "duo-unfolded-portrait") {
+      getTabSplitController("Chats")?.showSidebar();
+    }
+    return;
+  }
+  const stack = stackOf("Chats");
+  if (container === null || stack === undefined || stack.routes.length < 2) return;
+  container.dispatch({ type: "POP_TO_TOP", target: stack.key });
 }
 
 /** Whether the active tab stack has a poppable screen (respecting expanded split root depth). */
@@ -237,13 +315,12 @@ export function toggleActiveInspector(): boolean {
 /** Navigates to NewChat using the already-prepared `newChatDraftAtom`. */
 export function openNewChatWithDraft(): void {
   if (container === null || !container.isReady()) return;
-  const targetTab: keyof TabRoutes = hasTab("Chats") ? "Chats" : "SettingsTab";
-  showDetailInTab(targetTab, { name: "NewChat" }, [], (route) => route.name === "NewChat");
+  showDetailInTab(fallbackTab(), { name: "NewChat" }, [], (route) => route.name === "NewChat");
 }
 
 /** Opens Arrange threads in Chats, or in Settings when Chats is in the overflow. */
 export function openThreadArrangement(): void {
-  openTabDetail(hasTab("Chats") ? "Chats" : "SettingsTab", "ThreadArrangement");
+  openTabDetail(fallbackTab(), "ThreadArrangement");
 }
 
 /** Opens a scheduled task in Settings, with the ScheduledTasks list underneath it. */
@@ -263,7 +340,7 @@ export function openScheduledTask(environmentId: EnvironmentId, taskId: Schedule
 /** Pushes a drill-in detail screen onto `tab`'s stack (used by Command Palette and global shortcuts). */
 export function openTabDetail(tab: keyof TabRoutes, name: string, params?: object): void {
   if (container === null || !container.isReady()) return;
-  const targetTab: keyof TabRoutes = hasTab(tab) ? tab : "SettingsTab";
+  const targetTab: keyof TabRoutes = hasTab(tab) ? tab : fallbackTab();
   pushInTab(targetTab, [{ name, ...(params === undefined ? {} : { params }) }], (route) => {
     if (route.name !== name) return false;
     return JSON.stringify(route.params ?? {}) === JSON.stringify(params ?? {});
@@ -339,6 +416,10 @@ function pushInTab(
   }
 }
 
+/** What the page of a thread opens with, its title included. */
+export const threadRouteParams = ({ environmentId, threadId }: ScopedThreadRef) =>
+  threadParams(environmentId, threadId);
+
 function threadParams(environmentId: string, threadId: string) {
   const ref = {
     environmentId: EnvironmentId.make(environmentId),
@@ -357,7 +438,7 @@ const routeParams = (route: { readonly params?: object }) =>
   (route.params ?? {}) as Readonly<Record<string, unknown>>;
 
 function isThreadOnActiveStack(ref: ScopedThreadRef): boolean {
-  const chats = stackOf(hasTab("Chats") ? "Chats" : "SettingsTab");
+  const chats = stackOf(fallbackTab());
   if (!chats) return false;
   return chats.routes.some(
     (route) =>
@@ -414,11 +495,12 @@ export function openAppLink(link: AppLink): void {
   switch (link.kind) {
     case "chats":
       if (hasTab("Chats")) {
+        showHomePage("threads");
         container.navigate("Tabs", { screen: "Chats" });
       } else {
         showDetailInTab(
           "SettingsTab",
-          { name: "OverflowChats" },
+          { name: "OverflowChats", params: { page: "threads" } },
           [],
           (route) => route.name === "OverflowChats",
         );
@@ -469,7 +551,7 @@ export function openAppLink(link: AppLink): void {
         title: m(msg("Workflow")),
       };
       showDetailInTab(
-        hasTab("PullRequests") ? "PullRequests" : "SettingsTab",
+        hasTab("PullRequests") ? "PullRequests" : fallbackTab(),
         { name: "WorkflowRun", params },
         [],
         (route) =>
@@ -489,6 +571,24 @@ export function openAppLink(link: AppLink): void {
         resolvePendingNewTaskPromptLink(promptLinkNav);
       }
       return;
+    case "add-project": {
+      const environment = link.environmentId
+        ? { environmentId: EnvironmentId.make(link.environmentId) }
+        : undefined;
+      // A folder is picked on one machine, so without one the sources ask which.
+      if (link.from === "folder" && environment) {
+        openTabDetail("Chats", "AddProjectLocal", environment);
+      } else {
+        openTabDetail("Chats", link.from === "new" ? "AddProjectNew" : "AddProject", environment);
+      }
+      return;
+    }
+    case "local-preview":
+      openTabDetail("Chats", "ThreadLocalPreview", {
+        environmentId: EnvironmentId.make(link.environmentId),
+        url: link.url,
+      });
+      return;
     case "thread":
     case "thread-review":
     case "thread-device":
@@ -496,6 +596,8 @@ export function openAppLink(link: AppLink): void {
     case "thread-files":
     case "thread-file":
     case "thread-browser":
+    case "thread-pull-requests":
+    case "thread-attachment":
     case "thread-git":
     case "thread-git-commit":
     case "thread-git-branches":
@@ -505,6 +607,8 @@ export function openAppLink(link: AppLink): void {
       if (link.kind === "thread" && link.promptSearch) {
         takeThreadPromptLink(ref, link.promptSearch);
       }
+      openHomePageOf(ref);
+      startWithConversation();
       const detail = (() => {
         switch (link.kind) {
           case "thread":
@@ -529,6 +633,13 @@ export function openAppLink(link: AppLink): void {
             return {
               name: "ThreadBrowserPreview" as const,
               params: link.tabId ? { ...ref, tabId: link.tabId } : ref,
+            };
+          case "thread-pull-requests":
+            return { name: "ThreadPullRequests" as const, params: ref };
+          case "thread-attachment":
+            return {
+              name: "ThreadAttachment" as const,
+              params: { ...ref, attachment: link.attachment },
             };
           case "thread-git":
             return { name: "GitOverview" as const, params: ref };
@@ -555,7 +666,7 @@ export function openAppLink(link: AppLink): void {
         routeParams(route).environmentId === link.environmentId &&
         routeParams(route).threadId === link.threadId;
       // An unmounted tab gets its stack on a later state change, which resolves the prompt then.
-      const tab = hasTab("Chats") ? "Chats" : "SettingsTab";
+      const tab = fallbackTab();
       const tabMounted = stackOf(tab) !== undefined;
       showDetailInTab(
         tab,
@@ -567,6 +678,8 @@ export function openAppLink(link: AppLink): void {
           (!("deviceKey" in link) || routeParams(route).deviceKey === link.deviceKey) &&
           (!("terminalId" in link) || routeParams(route).terminalId === link.terminalId) &&
           (!("tabId" in link) || routeParams(route).tabId === link.tabId) &&
+          (link.kind !== "thread-attachment" ||
+            JSON.stringify(routeParams(route).attachment) === JSON.stringify(link.attachment)) &&
           (link.kind !== "thread-file" || routeParams(route).path === link.path) &&
           (link.kind !== "thread-mcp-app" || routeParams(route).itemId === link.itemId),
       );
@@ -584,8 +697,9 @@ export function openAppLink(link: AppLink): void {
         number: link.number,
         title: `#${link.number}`,
       };
+      if (openOnGitHub("PullRequest", params)) return;
       showDetailInTab(
-        hasTab("PullRequests") ? "PullRequests" : "SettingsTab",
+        hasTab("PullRequests") ? "PullRequests" : fallbackTab(),
         { name: "PullRequest", params },
         [],
         (route) =>
@@ -604,11 +718,12 @@ export function openAppLink(link: AppLink): void {
         issueKey: link.issueKey,
         title: `#${link.issueKey}`,
       };
+      if (openOnGitHub("Issue", params)) return;
       const targetTab: keyof TabRoutes = hasTab("IssuesTab")
         ? "IssuesTab"
         : hasTab("PullRequests")
           ? "PullRequests"
-          : "SettingsTab";
+          : fallbackTab();
       showDetailInTab(
         targetTab,
         { name: "Issue", params },
@@ -681,6 +796,25 @@ export function openAppLink(link: AppLink): void {
   }
 }
 
+function recordHomeChat(): void {
+  const routes = stackOf("Chats")?.routes ?? [];
+  const isChat = (route: NavRoute) =>
+    route.name === "Thread" &&
+    typeof routeParams(route).environmentId === "string" &&
+    typeof routeParams(route).threadId === "string";
+  const at = routes.findLastIndex(isChat);
+  const params = routes[at] === undefined ? null : routeParams(routes[at]);
+  lastOpenChat.record(
+    params === null
+      ? null
+      : {
+          environmentId: EnvironmentId.make(String(params.environmentId)),
+          threadId: ThreadId.make(String(params.threadId)),
+        },
+    at === routes.length - 1,
+  );
+}
+
 /** App's NavigationContainer `onStateChange`: suppresses foreground banners, tracks split selection & resolves prompt links. */
 export function recordRootNavigationState(): void {
   const route = container?.getCurrentRoute();
@@ -703,8 +837,12 @@ export function recordRootNavigationState(): void {
     appAtomRegistry.set(activeNavigationRouteAtom, { name: nextName, threadRef });
   }
 
-  // Record each tab's root detail route (route index 1) for expanded split sidebar highlighting.
   const tabs = tabsState();
+  const selected = tabs?.routes[tabs.index ?? 0]?.name;
+  if (selected === "Chats") rememberNavigationTab(appAtomRegistry.get(openHomePageAtom));
+  if (selected === "UsageTab") rememberNavigationTab("usage");
+
+  // Record each tab's root detail route (route index 1) for expanded split sidebar highlighting.
   if (tabs !== undefined) {
     const prevMap = appAtomRegistry.get(selectedSplitDetailsAtom);
     let changed = false;
@@ -724,6 +862,8 @@ export function recordRootNavigationState(): void {
     if (changed) appAtomRegistry.set(selectedSplitDetailsAtom, nextMap);
   }
 
+  recordHomeChat();
+
   const activeRoutes = tabs?.routes[tabs.index ?? 0]?.state?.routes ?? [];
   t3Platform().setForegroundSuppressedDeepLink(threadDeepLinkOnScreen(activeRoutes));
 
@@ -733,7 +873,7 @@ export function recordRootNavigationState(): void {
 
 let installed = false;
 
-/** Opens deep links, universal links, and tapped notifications, including cold-start ones. */
+/** Opens deep links and universal links, including cold-start ones. */
 export function installAppLinks(): void {
   if (installed) return;
   installed = true;
@@ -742,8 +882,11 @@ export function installAppLinks(): void {
     const link = parseAppLink(url);
     if (link !== null) openAppLink(link);
   });
-  platform.setNotificationResponseListener((body) => {
-    const link = notificationLinkFromBody(body);
-    if (link !== null) openAppLink(link);
+  // A `t3code://` link in a message belongs to the app it is read in.
+  setAppLinkOpener((url) => {
+    const link = hasAppScheme(url) ? parseAppLink(url) : null;
+    if (link === null) return false;
+    openAppLink(link);
+    return true;
   });
 }

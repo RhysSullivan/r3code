@@ -156,6 +156,8 @@ export function RoundButton(props: {
   readonly scheme: "light" | "dark";
   readonly onPress?: () => void;
   readonly children?: ReactNode;
+  /** What VoiceOver calls an icon-only button. */
+  readonly label?: string;
 }) {
   const content = (
     <LiquidGlassView
@@ -182,7 +184,16 @@ export function RoundButton(props: {
       {props.children}
     </LiquidGlassView>
   );
-  return props.onPress ? <Pressable onPress={props.onPress}>{content}</Pressable> : content;
+  return props.onPress ? (
+    <Pressable
+      onPress={props.onPress}
+      {...(props.label ? { accessibilityTitle: props.label } : {})}
+    >
+      {content}
+    </Pressable>
+  ) : (
+    content
+  );
 }
 
 /** The ink a control on `surface` draws with. */

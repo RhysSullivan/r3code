@@ -19,7 +19,7 @@ export interface PendingReviewCommentRange extends Pick<
 /** The thread and section a selection was made in, and the content reference it was made over. */
 export interface ReviewCommentSelectionScope {
   readonly key: string;
-  /** Compared by `===`: a git section's diff hash, a turn's diff, or a file's text. */
+  /** Compared by `===`: a Git section's diff hash or a file's text. */
   readonly content: string | null;
 }
 

@@ -1,12 +1,13 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import * as Atom from "effect/reactivity/Atom";
 import { msg } from "gt-i18n";
-import { useEffect, useLayoutEffect, useState } from "react";
+import { useEffect, useLayoutEffect } from "react";
 import { Platform } from "nitro-ui-core";
 import {
   createBottomTabNavigator,
   createStackNavigator,
   NavigationContainer,
+  type SharedTabs,
 } from "nitro-ui-navigation";
 
 import pullRequestIcon from "./assets/pull-request.png";
@@ -21,18 +22,28 @@ import pierrePullRequestIcon from "./ui/icons/pierre/pull-request.svg";
 import squircleDotFillIcon from "./ui/icons/pierre/squircle-dot-fill.svg";
 import squircleDotIcon from "./ui/icons/pierre/squircle-dot.svg";
 import { installStoreUpdateChecks } from "./features/appStore/storeUpdate.ts";
+import { installPermissionUpdateNotice } from "./features/connection/permissionUpdateNotice.ts";
 import { ConnectDeviceApprovalCoordinator } from "./features/connection/ConnectDeviceApprovalCoordinator.tsx";
 import { WelcomeCoordinator } from "./features/connection/WelcomeCoordinator.tsx";
-import { HomeScreen } from "./features/home/HomeScreen.tsx";
+import { HomePageMarks, useNavigationTabMarks } from "./features/home/HomePageMarks.tsx";
+import { HomeRouteScreen } from "./features/home/HomeRouteScreen.tsx";
+import { openHomePageAtom } from "./features/home/openHomePage.ts";
 import { IssuesScreen } from "./features/issues/IssuesScreen.tsx";
 import { HardwareKeyboardCommandProvider } from "./features/keyboard/HardwareKeyboardCommandProvider.tsx";
 import { ForgeListScreen } from "./features/forge/forgeList.tsx";
+import { installDirectPush } from "./features/notifications/directPush.ts";
+import { installNotificationResponses } from "./features/notifications/notificationResponses.ts";
+import { installUserTouches } from "./features/notifications/userPresence.ts";
 import { SettingsTab } from "./features/settings/SettingsTab.tsx";
 import { installIncomingShareRuntime } from "./features/sharing/incomingShareRuntime.ts";
 import { installAgentThreadRowLayout } from "./features/home/agentThreadRowLayout.ts";
 import { installAppShortcuts } from "./features/shortcuts/appShortcutsRuntime.ts";
 import { installAppIntents } from "./features/intents/intentsRuntime.ts";
 import { GlobalVoiceInputControl } from "./features/voice/GlobalVoiceInputControl.tsx";
+import { installAppUpdateChecks } from "./features/updates/appUpdates.ts";
+import { firstScreenLayout } from "./features/updates/firstScreen.tsx";
+import { restoreReloadPage } from "./features/updates/reloadPage.ts";
+import { reportStart } from "./features/updates/startReport.ts";
 import { UsageAccountScreen } from "./features/usage/UsageAccountScreen.tsx";
 import { UsageScreen } from "./features/usage/UsageScreen.tsx";
 import { WrappedScreen } from "./features/wrapped/WrappedScreen.tsx";
@@ -41,7 +52,10 @@ import { useMessages } from "./i18n/messages.ts";
 import { createSheetSplitNavigator } from "./navigation/createSheetSplitNavigator.tsx";
 import { detailScreens } from "./navigation/detailScreens.tsx";
 import {
+  isHomePage,
+  launchNavigationTab,
   NAVIGATION_TAB_LABELS,
+  NAVIGATION_TAB_SYMBOLS,
   type NavigationTab,
   visibleNavigationTabs,
 } from "./navigation/navigationTabs.ts";
@@ -50,20 +64,25 @@ import {
   attachRootNavigation,
   flushRootNavigation,
   installAppLinks,
+  openAppLink,
   openNewChatWithDraft,
   recordRootNavigationState,
+  showHomePage,
   syncComposeTabVisibility,
 } from "./navigation/rootNavigation.ts";
 import { SplitEmptyDetail } from "./navigation/SplitEmptyDetail.tsx";
-import { subscribeTabSplitLayout } from "./navigation/splitView.ts";
+import { lastOpenChat } from "./navigation/lastOpenChat.ts";
+import { getTabSplitController, subscribeTabSplitLayout } from "./navigation/splitView.ts";
 import type { RootRoutes, TabRoutes, TabStackRoutes, UsageRoutes } from "./routes.ts";
 import { beginNewChat, restoreUnsentNewChats } from "./state/newChat.ts";
-import { preferencesAtom, preferencesLoadedAtom } from "./state/preferences.ts";
+import { preferencesAtom, readPreferences, savePreferences } from "./state/preferences.ts";
+import { readIOSChromePosture } from "./ui/chromePosture.ts";
 import { installIdleThreadPages } from "./state/threads.ts";
 import { appAtomRegistry } from "./state/registry.ts";
 import { workspaceConnections } from "./state/threadList.ts";
 import { installMovedThreadDrafts } from "./state/threadRun.ts";
 import { onAppStateChange } from "./platform/deviceSignals.ts";
+import { startAttachmentUploads } from "./state/composerAttachments.ts";
 import { flushComposerDrafts } from "./state/composerDrafts.ts";
 import { useAppearanceTypography } from "./ui/fonts.ts";
 import { buildAndroidChromeConfigJson, useTheme } from "./ui/theme.ts";
@@ -81,19 +100,33 @@ const visibleTabsKeyAtom = Atom.map(preferencesAtom, (prefs) =>
   visibleNavigationTabs(prefs.navigationTabOrder, prefs.hiddenNavigationTabs).join(","),
 ).pipe(Atom.keepAlive);
 
+/** Beside the open chat, the sidebar stays as the user left it, also after a restart. */
+function rememberSidebar(displayMode: "detailOnly" | "sidebarBesideDetail" | "sidebarOverDetail") {
+  // Held upright it only floats in. The inspector hides it to make room, and brings it back.
+  if (readIOSChromePosture() === "duo-unfolded-portrait") return;
+  const isHidden = displayMode === "detailOnly";
+  if (isHidden && getTabSplitController("Chats")?.isInspectorVisible() === true) return;
+  if (readPreferences().sidebarHidden !== isHidden)
+    void savePreferences({ sidebarHidden: isHidden });
+}
+
 function ChatsTab() {
   const m = useMessages();
+  const isSidebarHidden = useAtomValue(preferencesAtom, (preferences) => preferences.sidebarHidden);
   return (
     <TabStack.Navigator
       tabName="Chats"
+      displayMode={isSidebarHidden ? "detailOnly" : "sidebarBesideDetail"}
+      onDisplayModeChange={rememberSidebar}
       initialRouteName="Chats"
       screenOptions={routePresentation}
       placeholder={<SplitEmptyDetail kind="chats" />}
+      drawer={<HomeRouteScreen />}
     >
       <TabStack.Screen
         name="Chats"
-        component={HomeScreen}
-        options={{ title: m(msg({ context: "navigation tab, list of chat threads" })`Chats`) }}
+        component={HomeRouteScreen}
+        options={{ title: m(msg("Home")) }}
       />
       {detailScreens(m)}
     </TabStack.Navigator>
@@ -141,7 +174,7 @@ function IssuesTab() {
 function UsageTab() {
   const m = useMessages();
   return (
-    <UsageStack.Navigator initialRouteName="Usage">
+    <UsageStack.Navigator initialRouteName="Usage" screenLayout={firstScreenLayout}>
       <UsageStack.Screen
         name="Usage"
         component={UsageScreen}
@@ -162,7 +195,11 @@ function UsageTab() {
 }
 
 const ROUTE_FOR_TAB: Readonly<Record<NavigationTab, keyof TabRoutes>> = {
+  // One screen with all four, which share the open chat beside them.
+  projects: "Chats",
+  notifications: "Chats",
   threads: "Chats",
+  groupChats: "Chats",
   pullRequests: "PullRequests",
   issues: "IssuesTab",
   usage: "UsageTab",
@@ -171,12 +208,20 @@ const ROUTE_FOR_TAB: Readonly<Record<NavigationTab, keyof TabRoutes>> = {
 export function App() {
   // Restore unsent threads once navigation mounts.
   useEffect(() => {
+    restoreReloadPage();
     installAppLinks();
+    const stopResponses = installNotificationResponses(openAppLink);
+    const stopTouches = installUserTouches();
+    const stopDirectPush = installDirectPush();
     void restoreUnsentNewChats();
+    startAttachmentUploads();
     // iOS can suspend the app before a debounced draft save runs.
     const stopDraftFlush = onAppStateChange((state) => {
       if (state === "active") void restoreUnsentNewChats();
-      else void flushComposerDrafts();
+      else {
+        void flushComposerDrafts();
+        lastOpenChat.save();
+      }
     });
     const stopShortcuts = installAppShortcuts();
     const stopIntents = installAppIntents();
@@ -186,10 +231,18 @@ export function App() {
     const stopMovedThreadDrafts = installMovedThreadDrafts();
     const stopIdleThreadPages = installIdleThreadPages();
     const stopStoreUpdateChecks = installStoreUpdateChecks();
+    const stopPermissionNotice = installPermissionUpdateNotice();
+    const stopAppUpdateChecks = installAppUpdateChecks();
+    reportStart();
     return () => {
+      stopResponses();
+      stopTouches();
+      stopDirectPush();
       stopMovedThreadDrafts();
+      stopPermissionNotice();
       stopIdleThreadPages();
       stopStoreUpdateChecks();
+      stopAppUpdateChecks();
       stopDraftFlush();
       stopAgentRowLayout();
       stopShortcuts();
@@ -254,17 +307,8 @@ function TabsScreen() {
   const visibleTabs = (
     visibleTabsKey ? visibleTabsKey.split(",") : []
   ) as ReadonlyArray<NavigationTab>;
-  // Saved tabs arrive after the first render and remount the navigator. Only a change after that,
-  // which the user makes in Settings, keeps them on Settings.
-  const preferencesLoaded = useAtomValue(preferencesLoadedAtom);
-  const [launchTabsKey, setLaunchTabsKey] = useState<string>();
-  const [tabsEdited, setTabsEdited] = useState(false);
-  if (preferencesLoaded && launchTabsKey === undefined) setLaunchTabsKey(visibleTabsKey);
-  else if (launchTabsKey !== undefined && launchTabsKey !== visibleTabsKey && !tabsEdited)
-    setTabsEdited(true);
-  const homeTab = visibleTabs.includes("threads") ? "threads" : visibleTabs[0];
-  const initialRouteName: keyof TabRoutes =
-    tabsEdited || !homeTab ? "SettingsTab" : ROUTE_FOR_TAB[homeTab];
+  const launchTab = launchNavigationTab(visibleTabs, readPreferences().navigationTab);
+  const initialRouteName = launchTab === null ? "SettingsTab" : ROUTE_FOR_TAB[launchTab];
 
   const composeTitle = m(msg("New chat"));
   const cancelTitle = m(msg("Cancel"));
@@ -278,8 +322,8 @@ function TabsScreen() {
     const activeTabs = (
       visibleTabsKey ? visibleTabsKey.split(",") : []
     ) as ReadonlyArray<NavigationTab>;
-    // Selected-state symbols per tab, in active tab order: Chats fills its bubble like apps/mobile.
-    const selectedSymbols = activeTabs.map((tab) => (tab === "threads" ? "text.bubble.fill" : ""));
+    // The filled symbol of each tab, in their order, for the one that is open.
+    const selectedSymbols = activeTabs.map((tab) => NAVIGATION_TAB_SYMBOLS[tab].selected);
     installComposeTab(composeTitle, "square.and.pencil", selectedSymbols, () => {
       beginNewChat();
       openNewChatWithDraft();
@@ -288,31 +332,30 @@ function TabsScreen() {
 
   useEffect(() => setAlertButtonTitles(cancelTitle, okTitle), [cancelTitle, okTitle]);
 
+  const homeTabs = useHomeTabs(visibleTabs);
+
   return (
     <>
+      <HomePageMarks />
       {Platform.OS === "android" ? <NativeChromeSync /> : null}
-      <Tabs.Navigator key={visibleTabsKey} initialRouteName={initialRouteName}>
-        {visibleTabs.map((tab) => {
+      <Tabs.Navigator initialRouteName={initialRouteName}>
+        {visibleTabs.some(isHomePage) ? (
+          <Tabs.Screen
+            key="Chats"
+            name="Chats"
+            component={ChatsTab}
+            options={{
+              title: m(NAVIGATION_TAB_LABELS.threads),
+              tabBarPosition: visibleTabs.findIndex(isHomePage),
+              ...Platform.select({
+                ios: { sharedTabs: homeTabs },
+                android: { tabBarIcon: commentIcon, tabBarSelectedIcon: commentFillIcon },
+              }),
+            }}
+          />
+        ) : null}
+        {visibleTabs.map((tab, tabBarPosition) => {
           switch (tab) {
-            case "threads":
-              return (
-                <Tabs.Screen
-                  key="Chats"
-                  name="Chats"
-                  component={ChatsTab}
-                  options={{
-                    title: m(NAVIGATION_TAB_LABELS.threads),
-                    tabBarIcon: Platform.select({
-                      ios: { sfSymbol: "text.bubble" },
-                      android: commentIcon,
-                    }),
-                    tabBarSelectedIcon: Platform.select({
-                      ios: undefined,
-                      android: commentFillIcon,
-                    }),
-                  }}
-                />
-              );
             case "pullRequests":
               return (
                 <Tabs.Screen
@@ -321,6 +364,7 @@ function TabsScreen() {
                   component={PullRequestsTab}
                   options={{
                     title: m(NAVIGATION_TAB_LABELS.pullRequests),
+                    tabBarPosition,
                     tabBarIcon: Platform.select({
                       ios: pullRequestIcon,
                       android: pierrePullRequestIcon,
@@ -340,6 +384,7 @@ function TabsScreen() {
                   component={IssuesTab}
                   options={{
                     title: m(NAVIGATION_TAB_LABELS.issues),
+                    tabBarPosition,
                     tabBarIcon: Platform.select({
                       ios: { sfSymbol: "smallcircle.filled.circle" },
                       android: squircleDotIcon,
@@ -359,6 +404,7 @@ function TabsScreen() {
                   component={UsageTab}
                   options={{
                     title: m(NAVIGATION_TAB_LABELS.usage),
+                    tabBarPosition,
                     tabBarIcon: Platform.select({
                       ios: { sfSymbol: "chart.bar.xaxis" },
                       android: barChartIcon,
@@ -370,6 +416,8 @@ function TabsScreen() {
                   }}
                 />
               );
+            default:
+              return null;
           }
         })}
         <Tabs.Screen
@@ -378,6 +426,7 @@ function TabsScreen() {
           component={SettingsTab}
           options={{
             title: m(msg("Settings")),
+            tabBarPosition: visibleTabs.length,
             tabBarIcon: Platform.select({
               ios: { sfSymbol: "gearshape" },
               android: gearIcon,
@@ -391,4 +440,30 @@ function TabsScreen() {
       </Tabs.Navigator>
     </>
   );
+}
+
+/** The tabs of Home's pages: one screen has them all, so that they share the chat beside them. */
+function useHomeTabs(visibleTabs: ReadonlyArray<NavigationTab>): SharedTabs {
+  const m = useMessages();
+  const isMarked = useNavigationTabMarks();
+  return {
+    tabs: visibleTabs.flatMap((tab, position) =>
+      isHomePage(tab)
+        ? [
+            {
+              key: tab,
+              title: m(NAVIGATION_TAB_LABELS[tab]),
+              icon: { sfSymbol: NAVIGATION_TAB_SYMBOLS[tab].icon },
+              position,
+              // A space makes a dot without a number.
+              ...(isMarked(tab) ? { badge: " " } : {}),
+            },
+          ]
+        : [],
+    ),
+    selected: useAtomValue(openHomePageAtom),
+    onSelect: (key) => {
+      if (isHomePage(key)) showHomePage(key);
+    },
+  };
 }

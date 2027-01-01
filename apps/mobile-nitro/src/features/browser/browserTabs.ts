@@ -15,6 +15,17 @@ export function browserTabUrl(tab: PreviewSessionSnapshot) {
   return tab.navStatus._tag === "Idle" ? "" : tab.navStatus.url;
 }
 
+/** What a tab held for the user shows above its page. */
+export function browserTabUserHold(tab: PreviewSessionSnapshot | null) {
+  if (!tab?.userHold) return undefined;
+  const url = browserTabUrl(tab);
+  try {
+    return { site: new URL(url).host, reason: tab.userHold.reason };
+  } catch {
+    return { site: url, reason: tab.userHold.reason };
+  }
+}
+
 export function browserTabTitle(tab: PreviewSessionSnapshot, resolve: MessageResolver = m) {
   if (tab.navStatus._tag === "Idle") return resolve(msg("New tab"));
   if (tab.navStatus.title.trim()) return tab.navStatus.title;

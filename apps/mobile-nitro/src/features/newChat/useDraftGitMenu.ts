@@ -165,15 +165,15 @@ export function useDraftGitMenu(
                 : {}),
               onPress: () => void runQuickAction(),
             },
+            {
+              id: "git-review",
+              title: m(msg("Review changes")),
+              icon: "text.bubble",
+              disabled: true,
+              subtitle: afterFirstMessage,
+              onPress: () => {},
+            },
           ]),
-      {
-        id: "git-review",
-        title: m(msg("Review changes")),
-        icon: "text.bubble",
-        disabled: true,
-        subtitle: afterFirstMessage,
-        onPress: () => {},
-      },
       {
         id: "git-more",
         title: m(msg({ context: "menu item that opens more git actions" })`More`),

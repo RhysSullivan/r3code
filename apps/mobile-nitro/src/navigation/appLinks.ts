@@ -1,3 +1,4 @@
+import { CLOUD_ENABLED } from "../cloud/config.ts";
 import { promptLinkSearchFromQuery } from "../features/prompt-links/prompt-link-model.ts";
 import type { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 
@@ -14,6 +15,12 @@ export type AppLink =
   | { readonly kind: "workflows" }
   | { readonly kind: "workflow-run"; readonly environmentId: string; readonly runId: string }
   | { readonly kind: "new-chat"; readonly promptSearch?: string }
+  | {
+      readonly kind: "add-project";
+      readonly from: "sources" | "folder" | "new";
+      readonly environmentId?: string;
+    }
+  | { readonly kind: "local-preview"; readonly environmentId: string; readonly url: string }
   | {
       readonly kind: "thread";
       readonly environmentId: string;
@@ -45,6 +52,22 @@ export type AppLink =
       readonly environmentId: string;
       readonly threadId: string;
       readonly tabId?: string;
+    }
+  | {
+      readonly kind: "thread-pull-requests";
+      readonly environmentId: string;
+      readonly threadId: string;
+    }
+  | {
+      readonly kind: "thread-attachment";
+      readonly environmentId: string;
+      readonly threadId: string;
+      readonly attachment: {
+        readonly id: string;
+        readonly name: string;
+        readonly mimeType: string;
+        readonly sizeBytes: number;
+      };
     }
   | { readonly kind: "thread-git"; readonly environmentId: string; readonly threadId: string }
   | {
@@ -111,6 +134,7 @@ export type SettingsLinkScreen =
         | "AccessClient"
         | "PairingLink"
         | "LinkEnvironment"
+        | "LinkSeveral"
         | "LinkedEnvironments"
         | "EnvironmentRoute"
         | "EnvironmentDiagnosis"
@@ -146,6 +170,7 @@ export type SettingsLinkScreen =
         | "WritingInstructions"
         | "VoiceModels"
         | "CloudVoice"
+        | "ReadAloudChoice"
         | "ScheduledTask"
         | "ScheduledTaskBranch"
         | "ScheduledTaskThread"
@@ -163,7 +188,7 @@ export type SettingsLinkScreen =
     };
 
 /** Custom schemes (`t3nitro`, `t3nitro-dev`, `t3code`, `t3code-dev`, `t3code-preview`) and hosted universal links. */
-const APP_SCHEME = /^(?:t3nitro(?:-dev)?|t3code(?:-dev|-preview)?):\/*/i;
+const APP_SCHEME = /^(?:r3code(?:-dev)?|t3nitro(?:-dev)?|t3code(?:-dev|-preview)?):\/*/i;
 const HOSTED_UNIVERSAL_LINK = /^https:\/\/app\.t3\.codes(?:\/|$|\?|#)/i;
 const IGNORED_LIFECYCLE_LINK =
   /:\/\/(?:expo-development-client|expo-sharing|incoming-share)(?:\/|$|\?|#)/i;
@@ -240,8 +265,13 @@ function withHost<A extends object>(link: A, host: string | null): A & { readonl
   return host ? { ...link, host } : link;
 }
 
+/** Whether `href` is spelled as a link of this app or of apps/mobile, whichever app shows it. */
+export function hasAppScheme(href: string): boolean {
+  return APP_SCHEME.test(href.trim());
+}
+
 /**
- * The screen `href` opens: a `t3nitro://`, `t3code://`, or `https://app.t3.codes/...` URL, or an
+ * The screen `href` opens: an `r3code://`, `t3nitro://`, `t3code://`, or `https://app.t3.codes/...` URL, or an
  * app path such as a notification's `/threads/<environmentId>/<threadId>`. `null` for unsupported URLs.
  */
 export function parseAppLink(href: string): AppLink | null {
@@ -271,11 +301,25 @@ export function parseAppLink(href: string): AppLink | null {
     case undefined:
       return { kind: "chats" };
     case "new": {
+      if (segments[1] === "add-project" && segments.length <= 3) {
+        const environmentId = query.get("environmentId")?.trim();
+        const from = segments[2] === "new" ? "new" : segments[2] === "local" ? "folder" : "sources";
+        return { kind: "add-project", from, ...(environmentId ? { environmentId } : {}) };
+      }
+      // The draft's pickers and files open from the draft itself.
+      if (segments[1] === "draft") return { kind: "new-chat" };
       if (segments.length !== 1 && !(segments.length === 2 && segments[1] === "project")) {
         return null;
       }
       const promptSearch = promptLinkSearchFromQuery(query);
       return promptSearch ? { kind: "new-chat", promptSearch } : { kind: "new-chat" };
+    }
+    case "environments": {
+      const environmentId = decode(segments[1]);
+      const url = query.get("url");
+      return environmentId && url && segments[2] === "local-preview" && segments.length === 3
+        ? { kind: "local-preview", environmentId, url }
+        : null;
     }
     case "wrapped":
       return segments.length === 1 ? { kind: "wrapped" } : null;
@@ -297,7 +341,8 @@ export function parseAppLink(href: string): AppLink | null {
           ? { kind: "thread", environmentId, threadId, promptSearch }
           : { kind: "thread", environmentId, threadId };
       }
-      if (sub === "review" && segments.length === 4) {
+      // A comment belongs to lines picked on the review, which a link cannot carry.
+      if ((sub === "review" || sub === "review-comment") && segments.length === 4) {
         return { kind: "thread-review", environmentId, threadId };
       }
       if (sub === "terminal" && segments.length === 4) {
@@ -319,6 +364,26 @@ export function parseAppLink(href: string): AppLink | null {
         const filePath = decodePathSegments(segments.slice(4));
         if (filePath !== null) {
           return { kind: "thread-file", environmentId, threadId, path: filePath };
+        }
+      }
+      if (sub === "pull-requests" && segments.length === 4) {
+        return { kind: "thread-pull-requests", environmentId, threadId };
+      }
+      if (sub === "attachments" && segments.length === 5) {
+        const id = decode(segments[4]);
+        const name = query.get("name");
+        if (id !== null && name) {
+          return {
+            kind: "thread-attachment",
+            environmentId,
+            threadId,
+            attachment: {
+              id,
+              name,
+              mimeType: query.get("mimeType") ?? "application/octet-stream",
+              sizeBytes: Number.parseInt(query.get("sizeBytes") ?? "", 10) || 0,
+            },
+          };
         }
       }
       if (sub === "browser" && segments.length === 4) {
@@ -377,7 +442,7 @@ export function parseAppLink(href: string): AppLink | null {
       );
     }
     case "connect-onboarding":
-      return segments.length === 1
+      return CLOUD_ENABLED && segments.length === 1
         ? { kind: "settings", screen: { name: "ConnectOnboarding" } }
         : null;
     case "connections":

@@ -5,6 +5,8 @@ export interface ParsedIncomingShare {
   readonly fingerprint: string;
   readonly text: string;
   readonly fileURLs: ReadonlyArray<string>;
+  /** The files' own names, by the name each was staged under, such as `0-report.pdf`. */
+  readonly originalNames: ReadonlyMap<string, string>;
   /** Files over the attachment limit, which native code did not keep. */
   readonly oversizedNames: ReadonlyArray<string>;
   readonly allFileURIs: ReadonlyArray<string>;
@@ -36,6 +38,15 @@ export function incomingShareFingerprint(payloads: ReadonlyArray<IncomingSharePa
   );
 }
 
+function stagedFileName(uri: string): string {
+  const name = uri.slice(uri.lastIndexOf("/") + 1);
+  try {
+    return decodeURIComponent(name);
+  } catch {
+    return name;
+  }
+}
+
 export function parseIncomingSharePayloads(
   payloads: ReadonlyArray<IncomingSharePayload>,
 ): ParsedIncomingShare | null {
@@ -43,6 +54,7 @@ export function parseIncomingSharePayloads(
   const text = sharedTextFromPayloads(payloads);
   const allFileURIs: string[] = [];
   const oversizedNames: string[] = [];
+  const originalNames = new Map<string, string>();
   for (const payload of payloads) {
     if (payload.shareType === "too-large") {
       oversizedNames.push(payload.originalName);
@@ -53,7 +65,9 @@ export function parseIncomingSharePayloads(
       payload.shareType === "file"
     ) {
       const uri = payload.value.trim();
-      if (uri) allFileURIs.push(uri);
+      if (!uri) continue;
+      allFileURIs.push(uri);
+      if (payload.originalName) originalNames.set(stagedFileName(uri), payload.originalName);
     }
   }
   if (!text && allFileURIs.length === 0 && oversizedNames.length === 0) return null;
@@ -61,6 +75,7 @@ export function parseIncomingSharePayloads(
     fingerprint: incomingShareFingerprint(payloads),
     text,
     fileURLs: allFileURIs.slice(0, PROVIDER_SEND_TURN_MAX_ATTACHMENTS + 1),
+    originalNames,
     oversizedNames,
     allFileURIs,
   };

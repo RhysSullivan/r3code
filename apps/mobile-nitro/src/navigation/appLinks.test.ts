@@ -1,9 +1,40 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import { parseAppLink } from "./appLinks.ts";
-import { notificationLinkFromBody, threadDeepLinkOnScreen } from "./notificationLinks.ts";
+import { hasAppScheme, parseAppLink } from "./appLinks.ts";
+import { threadDeepLinkOnScreen } from "./notificationLinks.ts";
 
 describe("parseAppLink", () => {
+  it("opens the pages today's app has links for", () => {
+    const thread = { environmentId: "env", threadId: "t" };
+    expect(parseAppLink("r3code://threads/env/t/pull-requests")).toEqual({
+      kind: "thread-pull-requests",
+      ...thread,
+    });
+    expect(
+      parseAppLink(
+        "t3code://threads/env/t/attachments/a%2F1?name=plan.pdf&mimeType=application%2Fpdf&sizeBytes=12",
+      ),
+    ).toEqual({
+      kind: "thread-attachment",
+      ...thread,
+      attachment: { id: "a/1", name: "plan.pdf", mimeType: "application/pdf", sizeBytes: 12 },
+    });
+    expect(parseAppLink("t3code://threads/env/t/review-comment")).toEqual({
+      kind: "thread-review",
+      ...thread,
+    });
+    expect(parseAppLink("t3code://new/draft/branch")).toEqual({ kind: "new-chat" });
+    expect(parseAppLink("t3code://new/add-project/local?environmentId=env")).toEqual({
+      kind: "add-project",
+      from: "folder",
+      environmentId: "env",
+    });
+    expect(
+      parseAppLink("t3code://environments/env/local-preview?url=http%3A%2F%2Flocalhost%3A3000"),
+    ).toEqual({ kind: "local-preview", environmentId: "env", url: "http://localhost:3000" });
+    expect(parseAppLink("t3code://environments/env/local-preview")).toBeNull();
+  });
+
   it("maps apps/mobile paths across t3nitro, t3code, and https://app.t3.codes", () => {
     expect(parseAppLink("t3nitro://threads/env%201/thread-1")).toEqual({
       kind: "thread",
@@ -193,6 +224,13 @@ describe("parseAppLink", () => {
     ).toEqual({ kind: "settings", screen: { name: "AddEnvironment", pairingUrl } });
   });
 
+  it("knows the links of every app of ours, and no web link, as its own", () => {
+    for (const scheme of ["r3code", "t3code", "t3nitro"]) {
+      expect(hasAppScheme(`${scheme}://threads/env/thread`)).toBe(true);
+    }
+    expect(hasAppScheme("https://app.t3.codes/threads/env/thread")).toBe(false);
+  });
+
   it("ignores parameters in a URL fragment", () => {
     expect(parseAppLink("https://app.t3.codes/new#prompt=foo")).toEqual({ kind: "new-chat" });
     expect(parseAppLink("t3nitro://connections/new#pairingUrl=https://evil.example/pair")).toEqual({
@@ -235,19 +273,6 @@ describe("parseAppLink", () => {
       kind: "new-chat",
       promptSearch: "prompt=Start+app",
     });
-  });
-});
-
-describe("notificationLinkFromBody", () => {
-  it("opens the relay's thread deep link, falling back to its ids", () => {
-    expect(notificationLinkFromBody('{"deepLink":"/threads/e/t"}')).toEqual({
-      kind: "thread",
-      environmentId: "e",
-      threadId: "t",
-    });
-    expect(
-      notificationLinkFromBody('{"deepLink":"/settings","environmentId":"e","threadId":"t"}'),
-    ).toEqual({ kind: "thread", environmentId: "e", threadId: "t" });
   });
 });
 

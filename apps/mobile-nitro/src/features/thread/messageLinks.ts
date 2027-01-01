@@ -107,8 +107,8 @@ export type MessageLinkMenuItemId =
   | "copy-link"
   | "copy-full-path"
   | "copy-relative-path"
-  | "open-in-diff"
   | "open-file"
+  | "save-to-library"
   | "save";
 
 /** apps/mobile's long-press menus for the links that are not plain web links. */
@@ -119,8 +119,8 @@ export function messageLinkMenuItems(
     readonly relativePath: string | null;
     /** Whether the file is a kind the app can hand to the share sheet. */
     readonly shareable?: boolean;
-    /** Whether a turn of the thread changed the file, so its diff can open at it. */
-    readonly changed?: boolean;
+    /** Whether it can also go straight to Photos. */
+    readonly libraryKind?: "image" | "video" | null;
   } | null,
 ): ReadonlyArray<MessageLinkMenuItemId> {
   switch (target.kind) {
@@ -132,10 +132,10 @@ export function messageLinkMenuItems(
       // A path that does not resolve has nothing to open or copy, so it keeps the default menu.
       if (file === null) return [];
       return [
-        ...(file.changed ? (["open-in-diff"] as const) : []),
         ...(file?.fullPath ? (["copy-full-path"] as const) : []),
         ...(file?.relativePath ? (["copy-relative-path"] as const) : []),
         "open-file",
+        ...(file?.shareable && file.libraryKind ? (["save-to-library"] as const) : []),
         ...(file?.shareable ? (["save"] as const) : []),
       ];
     default:

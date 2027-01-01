@@ -414,6 +414,10 @@ class HybridT3UIKit : HybridT3UIKitSpec(), ActivityAttachment {
     AndroidNavigationChrome.setTabBarHidden(hidden)
   }
 
+  override fun setTabBarReplaced(replaced: Boolean) {
+    // iOS only: the unfolded iPhone's sidebar has the tabs' place.
+  }
+
   override fun setComposeFabShown(shown: Boolean) {
     AndroidNavigationChrome.setComposeFabShown(shown)
   }
@@ -593,12 +597,14 @@ class HybridT3UIKit : HybridT3UIKitSpec(), ActivityAttachment {
       }
     }
 
-  override fun shareURL(url: String) {
+  override fun shareURL(url: String) = shareText(url)
+
+  override fun shareText(text: String) {
     mainHandler.post {
       val activity = runCatching { AndroidHost.activity }.getOrNull() ?: return@post
       val intent = Intent(Intent.ACTION_SEND).apply {
         type = "text/plain"
-        putExtra(Intent.EXTRA_TEXT, url)
+        putExtra(Intent.EXTRA_TEXT, text)
       }
       activity.startActivity(Intent.createChooser(intent, null))
     }
@@ -1321,6 +1327,14 @@ class HybridT3UIKit : HybridT3UIKitSpec(), ActivityAttachment {
 
   override fun updateImageViewer(index: Double, url: String) {}
 
+  override fun updateImageViewerOriginal(index: Double, url: String) {}
+
+  override fun announceStatus(message: String) {
+    mainHandler.post {
+      runCatching { AndroidHost.activity }.getOrNull()?.window?.decorView?.announceForAccessibility(message)
+    }
+  }
+
   override fun impactHaptic() {
     mainHandler.post {
       val activity = runCatching { AndroidHost.activity }.getOrNull() ?: return@post
@@ -1350,6 +1364,36 @@ class HybridT3UIKit : HybridT3UIKitSpec(), ActivityAttachment {
       }
       ArrayBuffer.copy(ByteBuffer.wrap(png))
     }
+
+  override fun rasterizeGlyph(
+    text: String,
+    foreground: String,
+    background: String,
+    pixelSize: Double,
+  ): Promise<ArrayBuffer> = Promise.async {
+    val png = withContext(Dispatchers.Default) {
+      val size = pixelSize.toFloat()
+      val bitmap = android.graphics.Bitmap.createBitmap(
+        pixelSize.toInt(), pixelSize.toInt(), android.graphics.Bitmap.Config.ARGB_8888)
+      val canvas = android.graphics.Canvas(bitmap)
+      val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+      val tile = HybridComposerEditorView.parseColor(background)
+      if (tile != null) {
+        paint.color = tile
+        canvas.drawRoundRect(0f, 0f, size, size, size / 4, size / 4, paint)
+      }
+      HybridComposerEditorView.parseColor(foreground)?.let { paint.color = it }
+      paint.typeface = android.graphics.Typeface.create(
+        android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD)
+      paint.textAlign = android.graphics.Paint.Align.CENTER
+      paint.textSize = size * (if (tile == null) 0.8f else if (text.length == 1) 0.6f else 0.515625f)
+      canvas.drawText(text, size / 2, size / 2 - (paint.ascent() + paint.descent()) / 2, paint)
+      java.io.ByteArrayOutputStream().also {
+        bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+      }.toByteArray()
+    }
+    ArrayBuffer.copy(ByteBuffer.wrap(png))
+  }
 
   override fun videoPoster(url: String, maxEdge: Double): Promise<ArrayBuffer> =
     Promise.async {

@@ -1,6 +1,6 @@
 // apps/mobile's features/review/useNativeReviewDiffHighlighting.ts, without its tracing. The
 // Nitro view reports a patch's delivery through setTokensPatchJson's promise instead of events.
-import type { HighlightScheme } from "../../lib/highlights.ts";
+import type { HighlightScheme } from "@t3tools/client-runtime/work-log/code-highlighter";
 
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import * as AsyncResult from "effect/reactivity/AsyncResult";

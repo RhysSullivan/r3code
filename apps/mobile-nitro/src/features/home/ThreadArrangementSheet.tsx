@@ -21,8 +21,16 @@ import {
 } from "@t3tools/client-runtime/state/thread-order";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
-import { msg, part, plural } from "gt-i18n";
-import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { msg } from "gt-i18n";
+import {
+  type ReactNode,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useNavigation } from "nitro-ui-navigation";
 import {
   AnimationCurve,
@@ -43,11 +51,7 @@ import {
   threadListEnvironmentsAtom,
   useThreadListNow,
 } from "../../state/threadList.ts";
-import {
-  showMoreOlderSettled,
-  useOlderSettledShelf,
-  useOlderSettledShelfGrowth,
-} from "../../state/olderSettledShelf.ts";
+import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../../state/olderSettledShelf.ts";
 import { pendingThreadOrderAtom, threadDropBusyAtom } from "../../state/threadOrder.ts";
 import {
   steadyNavigationThreadShellsAtom,
@@ -62,6 +66,7 @@ import { useBottomInset } from "../../ui/bottomInsets.ts";
 import { useSafeArea } from "../../ui/safeArea.ts";
 import { useTheme } from "../../ui/theme.ts";
 import { impactHaptic } from "../../ui/uikit.ts";
+import { useThreadsBesideProjects } from "../topicProjects/useTopicProjects.ts";
 import { threadDragGapOffset } from "./threadDragGap.ts";
 import { moveThread } from "./threadListActions.ts";
 
@@ -214,6 +219,7 @@ export function ThreadArrangementSheet() {
   const insets = useSafeArea("top", "left", "right");
   const bottomInset = useBottomInset();
   const threads = useAtomValue(steadyNavigationThreadShellsAtom);
+  const threadsBesideProjects = useThreadsBesideProjects(threads);
   // Moves plan from the server's rows, so the sheet lists them as they come.
   useLiveThreadRows();
   const holdingEnvironmentIds = useAtomValue(steadyShellsHoldingEnvironmentIdsAtom);
@@ -237,7 +243,7 @@ export function ThreadArrangementSheet() {
     visibleCount: settledVisibleCount,
   });
 
-  const sections = useMemo(() => {
+  const ordered = useMemo(() => {
     const shared = {
       threads,
       now,
@@ -249,9 +255,18 @@ export function ThreadArrangementSheet() {
     const followers = partitionThreadList({ threads, now }).pinnedThreads.filter(
       (thread) => thread.pinnedAt == null,
     );
+    return { pinned, active, followers };
+  }, [threads, now, pendingOrder]);
+  const sections = useMemo(() => {
+    // Keep projects' main chats out of arrangement shelves without mutating planner order.
+    const listedKeys = new Set(threadsBesideProjects.map(keyOf));
+    const listed = (thread: EnvironmentThreadShell) => listedKeys.has(keyOf(thread));
+    const pinned = ordered.pinned.filter(listed);
+    const active = ordered.active.filter(listed);
+    const followers = ordered.followers.filter(listed);
     const visible = new Set([...pinned, ...active, ...followers].map(keyOf));
     const parked = threads.filter(
-      (thread) => thread.archivedAt === null && !visible.has(keyOf(thread)),
+      (thread) => thread.archivedAt === null && !visible.has(keyOf(thread)) && listed(thread),
     );
     return {
       pinned: adjacentGroupMembers([...pinned, ...followers]),
@@ -265,7 +280,7 @@ export function ThreadArrangementSheet() {
       snoozed: parked.filter((thread) => effectiveSnoozed(thread, { now })),
       settled: sortSettledThreads(parked.filter((thread) => !effectiveSnoozed(thread, { now }))),
     };
-  }, [threads, now, pendingOrder, workingShelfEnabled, boringSidebarEnabled]);
+  }, [threads, threadsBesideProjects, now, ordered, workingShelfEnabled, boringSidebarEnabled]);
 
   const { isListed: isListedSettled, unloadedCount: countUnloadedSettled } = olderSettledShelf;
   const listedSettled = useMemo(
@@ -286,7 +301,7 @@ export function ThreadArrangementSheet() {
             ? new Set<EnvironmentId>()
             : listEnvironments.activeReorderEnvironmentIds;
       return createThreadMovePlanner({
-        ordered: section === "pinned" ? sections.arrangeablePinned : sections.active,
+        ordered: ordered[section],
         allThreads: threads,
         section,
         reorderableEnvironmentIds: new Set(
@@ -295,7 +310,7 @@ export function ThreadArrangementSheet() {
       });
     };
     return { pinned: planner("pinned"), active: planner("active") };
-  }, [sections, threads, listEnvironments, activeAutoSorted, holdingEnvironmentIds]);
+  }, [ordered, threads, listEnvironments, activeAutoSorted, holdingEnvironmentIds]);
 
   const rows = useMemo(() => {
     const result: Row[] = [];
@@ -442,6 +457,20 @@ export function ThreadArrangementSheet() {
   const visiblePreview = preview?.orderVersion === orderVersion ? preview : null;
   const lastRow = rows.at(-1);
   const contentHeight = (lastRow ? lastRow.offset + lastRow.height : 0) + Math.max(bottomInset, 24);
+  const loadMoreSettled = () => {
+    // New rows would cancel a drag, so it loads nothing until the drop.
+    if (!expanded.settled || drag.current !== null) return;
+    const { height, scrollOffset } = currentGeometry();
+    if (contentHeight - scrollOffset - height < height / 2)
+      setSettledVisibleCount(visibleSettled.length + THREAD_LIST_SETTLED_PAGE_COUNT);
+  };
+  const loadShortSettled = useEffectEvent(loadMoreSettled);
+  // Opening the shelf, or a page that leaves its end in view, brings no scroll event.
+  useEffect(() => {
+    // oxlint-disable-next-line react/set-state-in-effect -- the native frames it reads exist only after the rows commit
+    loadShortSettled();
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- runs again when the listed rows change
+  }, [expanded.settled, visibleSettled.length]);
   const sourceRow = visiblePreview
     ? rows.find((row) => row.key === keyOf(visiblePreview.thread))
     : undefined;
@@ -496,7 +525,11 @@ export function ThreadArrangementSheet() {
         {m(msg("Drag to reorder, pin, or settle. Changes save when you drop."))}
       </Text>
       <View ref={containerRef} layout={{ flex: 1, overflow: "hidden" }}>
-        <ScrollView contentInsetAdjustmentBehavior="never" layout={{ flex: 1 }}>
+        <ScrollView
+          contentInsetAdjustmentBehavior="never"
+          layout={{ flex: 1 }}
+          onScroll={loadMoreSettled}
+        >
           <ScrollViewContent
             ref={contentRef}
             layout={{
@@ -636,10 +669,7 @@ export function ThreadArrangementSheet() {
                   ) : item.more ? (
                     <Pressable
                       onPress={() => {
-                        if (olderSettledShelf.loading) return;
-                        showMoreOlderSettled(olderSettledShelf, olderSettledFailed, () =>
-                          setSettledVisibleCount((count) => count + THREAD_LIST_SETTLED_PAGE_COUNT),
-                        );
+                        if (!olderSettledShelf.loading) olderSettledShelf.retry();
                       }}
                       layout={{ flex: 1, height: item.height, justifyContent: "center" }}
                     >
@@ -648,15 +678,7 @@ export function ThreadArrangementSheet() {
                           ? m(msg({ context: "older threads are loading" })`Loading`)
                           : olderSettledFailed
                             ? m(msg`Could not load older threads. Retry`)
-                            : m(
-                                msg`${plural(
-                                  { count: settledCount - visibleSettled.length },
-                                  {
-                                    one: part`Show more (${{ count: settledCount - visibleSettled.length }} settled hidden)`,
-                                    other: part`Show more (${{ count: settledCount - visibleSettled.length }} settled hidden)`,
-                                  },
-                                )}`,
-                              )}
+                            : ""}
                       </Text>
                     </Pressable>
                   ) : (

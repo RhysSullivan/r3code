@@ -48,6 +48,8 @@ import kotlin.math.sqrt
 internal object AttachmentImporter {
   private const val ATTACHMENTS_REL_DIR = "composer-attachments"
   private const val THUMB_EDGE_PX = 256
+  // A large original is drawn from its thumbnail in the chat too, so it never loads whole.
+  private const val ORIGINAL_PREVIEW_EDGE_PX = 1280
   private val HEIC_MIME_TYPES = setOf("image/heic", "image/heif")
   // Keep in sync with GENERIC_MIME_TYPES in packages/shared/src/image.ts.
   private val GENERIC_MIME_TYPES = setOf(
@@ -73,7 +75,7 @@ internal object AttachmentImporter {
       val displayName = resolveDisplayName(context, uri)
       try {
         val picked = importOne(context, uri, displayName, options, allowedImageMimes, treatImagesOnlyAsImage)
-        if (picked != null) attachments.add(picked) else failed.add(displayName)
+        if (picked.isNotEmpty()) attachments.addAll(picked) else failed.add(displayName)
       } catch (_: Throwable) {
         failed.add(displayName)
       }
@@ -88,7 +90,7 @@ internal object AttachmentImporter {
     options: AttachmentPickerOptions,
     allowedImageMimes: Set<String>,
     treatImagesOnlyAsImage: Boolean,
-  ): PickedAttachment? {
+  ): List<PickedAttachment> {
     val mime = resolveMimeType(context, uri, displayName)
     val cacheRoot = File(context.cacheDir, "t3code").apply { mkdirs() }
     val outDir = File(cacheRoot, ATTACHMENTS_REL_DIR).apply { mkdirs() }
@@ -107,11 +109,22 @@ internal object AttachmentImporter {
           else max(options.maxImageBytes.toLong() * 8, options.maxVideoBytes.toLong())
         copyUriToFile(context, uri, source, copyLimit)
         val sourceBytes = source.length()
-        if (sourceBytes <= 0L) return null
-        if (!treatImagesOnlyAsImage && options.maxImageBytes > 0 && sourceBytes > options.maxImageBytes.toLong() * 8) {
-          return savePlainFile(source, outDir, displayName, mime)
+        if (sourceBytes <= 0L) return emptyList()
+        if (
+          sourceBytes > options.maxImageBytes.toLong() &&
+          sourceBytes <= options.maxOriginalImageBytes.toLong()
+        ) {
+          return saveOriginalImage(
+            source, outDir, displayName, mime, options, allowedImageMimes,
+            converts = treatImagesOnlyAsImage,
+          )
         }
-        return saveFittedImage(source, outDir, displayName, mime, options, allowedImageMimes)
+        if (!treatImagesOnlyAsImage && options.maxImageBytes > 0 && sourceBytes > options.maxImageBytes.toLong() * 8) {
+          return listOf(savePlainFile(source, outDir, displayName, mime))
+        }
+        return listOfNotNull(
+          saveFittedImage(source, outDir, displayName, mime, options, allowedImageMimes),
+        )
       } finally {
         // A kept original was renamed away; anything else leaves the copy to remove.
         source.delete()
@@ -125,7 +138,7 @@ internal object AttachmentImporter {
       var attachment: PickedAttachment? = null
       try {
         copyUriToFile(context, uri, dest, options.maxVideoBytes.toLong())
-        if (dest.length() <= 0L) return null
+        if (dest.length() <= 0L) return emptyList()
         val (w, h, thumbRel) = extractVideoMetadata(dest, outDir)
         attachment = PickedAttachment(
           path = "$ATTACHMENTS_REL_DIR/$fileName",
@@ -137,7 +150,7 @@ internal object AttachmentImporter {
           height = h.toDouble(),
           thumbnailPath = thumbRel,
         )
-        return attachment
+        return listOf(attachment)
       } finally {
         if (attachment == null) dest.delete()
       }
@@ -149,19 +162,68 @@ internal object AttachmentImporter {
     copyUriToFile(context, uri, dest, options.maxVideoBytes.toLong())
     if (dest.length() <= 0L) {
       dest.delete()
-      return null
+      return emptyList()
     }
-    return PickedAttachment(
-      path = "$ATTACHMENTS_REL_DIR/$fileName",
-      name = displayName,
-      mimeType = mime,
-      sizeBytes = dest.length().toDouble(),
-      kind = "file",
-      width = 0.0,
-      height = 0.0,
-      thumbnailPath = "",
+    return listOf(
+      PickedAttachment(
+        path = "$ATTACHMENTS_REL_DIR/$fileName",
+        name = displayName,
+        mimeType = mime,
+        sizeBytes = dest.length().toDouble(),
+        kind = "file",
+        width = 0.0,
+        height = 0.0,
+        thumbnailPath = "",
+      ),
     )
   }
+
+  /** The picture as it is, as a file, and the JPEG of one the server cannot read behind it. */
+  private fun saveOriginalImage(
+    source: File,
+    outDir: File,
+    displayName: String,
+    mime: String,
+    options: AttachmentPickerOptions,
+    allowedImageMimes: Set<String>,
+    converts: Boolean,
+  ): List<PickedAttachment> {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(source.path, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+      return listOf(savePlainFile(source, outDir, displayName, mime))
+    }
+    val orientation = readOrientation(source)
+    val isTurned = orientation in ExifInterface.ORIENTATION_TRANSPOSE..ExifInterface.ORIENTATION_ROTATE_270
+    val preview = runCatching {
+      decodeSampledBitmap(source, ORIGINAL_PREVIEW_EDGE_PX)?.let { decoded ->
+        val bitmap = applyExifRotation(decoded, orientation)
+        if (bitmap !== decoded) decoded.recycle()
+        writeThumbnail(bitmap, outDir, ORIGINAL_PREVIEW_EDGE_PX).also { bitmap.recycle() }
+      }
+    }.getOrNull().orEmpty()
+    val converted =
+      if (!converts || mime.lowercase(Locale.ROOT) in allowedImageMimes) null
+      else runCatching {
+        saveFittedImage(source, outDir, displayName, mime, options, allowedImageMimes)
+      }.getOrNull()
+    val original = savePlainFile(source, outDir, displayName, mime).copy(
+      width = (if (isTurned) bounds.outHeight else bounds.outWidth).toDouble(),
+      height = (if (isTurned) bounds.outWidth else bounds.outHeight).toDouble(),
+      thumbnailPath = preview,
+    )
+    return listOfNotNull(original, converted?.copy(kind = "converted"))
+  }
+
+  private fun readOrientation(source: File): Int =
+    runCatching {
+      source.inputStream().use { input ->
+        ExifInterface(input).getAttributeInt(
+          ExifInterface.TAG_ORIENTATION,
+          ExifInterface.ORIENTATION_NORMAL,
+        )
+      }
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
 
   private fun savePlainFile(
     source: File,
@@ -201,14 +263,7 @@ internal object AttachmentImporter {
     val maxEdge = options.maxImageEdge.toInt().takeIf { it > 0 } ?: 2048
     val maxBytes = options.maxImageBytes.toLong().takeIf { it > 0 } ?: (5L * 1024 * 1024)
 
-    val orientation = runCatching {
-      source.inputStream().use { input ->
-        ExifInterface(input).getAttributeInt(
-          ExifInterface.TAG_ORIENTATION,
-          ExifInterface.ORIENTATION_NORMAL,
-        )
-      }
-    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+    val orientation = readOrientation(source)
     val needsRotation = orientation != ExifInterface.ORIENTATION_NORMAL &&
       orientation != ExifInterface.ORIENTATION_UNDEFINED
 
@@ -319,10 +374,10 @@ internal object AttachmentImporter {
     }
   }
 
-  private fun writeThumbnail(bitmap: Bitmap, outDir: File): String {
+  private fun writeThumbnail(bitmap: Bitmap, outDir: File, maxEdge: Int = THUMB_EDGE_PX): String {
     val longest = max(bitmap.width, bitmap.height)
-    val thumb = if (longest > THUMB_EDGE_PX) {
-      val scale = THUMB_EDGE_PX.toFloat() / longest.toFloat()
+    val thumb = if (longest > maxEdge) {
+      val scale = maxEdge.toFloat() / longest.toFloat()
       Bitmap.createScaledBitmap(
         bitmap,
         max(1, (bitmap.width * scale).roundToInt()),

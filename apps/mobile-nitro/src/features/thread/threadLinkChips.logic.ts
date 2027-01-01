@@ -14,11 +14,12 @@ import type { MessageResolver } from "../../i18n/messages.ts";
 import type { Theme } from "../../ui/theme.ts";
 import { type MarkdownLinkEntry, markdownLinkUrls } from "../markdown/markdownDocument.ts";
 import type { MarkdownStyleVariant } from "../markdown/markdownStyle.ts";
+import { threadLinkRef } from "./messageLinks.ts";
 
 /** apps/mobile's "thread" chip accent (lib/composerChipPresentation.ts). */
 export const THREAD_CHIP_ACCENT = "#009c96";
 
-/** apps/mobile draws the linked thread's project favicon, else this glyph; the module bundles the glyph only. */
+/** Drawn before a linked thread whose project has no icon here. */
 export const THREAD_CHIP_ICON = "context-chip-icons/messages-square.png";
 
 /** The color of a message's text where it is drawn: on the thread's canvas, or in a user bubble. */
@@ -103,23 +104,39 @@ export function liveThreadLinkMarkdown(
   );
 }
 
+const NO_ICONS: ReadonlyMap<string, string> = new Map();
+
+/** The threads that `markdown` links to, by the URL of each link. */
+export function linkedThreadChips(
+  markdown: string,
+  environmentId: EnvironmentId,
+  known: Parameters<typeof threadLinkRef>[2],
+): ReadonlyArray<ScopedThreadRef & { readonly url: string }> {
+  return [...markdownLinkUrls(markdown)].flatMap((url) => {
+    const link = parseThreadLinkHref(normalizeMarkdownLinkDestination(url));
+    return link === null ? [] : [{ url, ...threadLinkRef(link, environmentId, known) }];
+  });
+}
+
 /**
- * The thread links of `markdown` as apps/mobile draws them: the chip glyph before the title, in
- * the thread accent, and wrapping like text (a pill is one unbreakable box, and titles are long).
+ * The thread links of `markdown` as apps/mobile draws them: the icon of the thread's project, else
+ * the chip glyph, before the title, in the thread accent, and wrapping like text (a pill is one
+ * unbreakable box, and titles are long).
  */
 export function threadLinkEntries(
   markdown: string,
   look: { readonly color: string; readonly fontFamily: string },
+  icons: ReadonlyMap<string, string> = NO_ICONS,
 ): ReadonlyArray<MarkdownLinkEntry> {
   const entries: MarkdownLinkEntry[] = [];
   for (const url of markdownLinkUrls(markdown)) {
     if (parseThreadLinkHref(normalizeMarkdownLinkDestination(url)) === null) continue;
+    const icon = icons.get(url);
     entries.push({
       url,
       color: look.color,
       ...(look.fontFamily === "" ? {} : { fontFamily: look.fontFamily }),
-      icon: THREAD_CHIP_ICON,
-      iconTint: look.color,
+      ...(icon === undefined ? { icon: THREAD_CHIP_ICON, iconTint: look.color } : { icon }),
     });
   }
   return entries;

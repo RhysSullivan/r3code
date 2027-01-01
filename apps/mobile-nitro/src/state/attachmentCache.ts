@@ -1,3 +1,8 @@
+import {
+  isComposerAttachmentFileRetained,
+  retainComposerAttachmentFile,
+} from "@t3tools/client-runtime/state/composer-attachment-files";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { PastedTextAttachmentSource } from "@t3tools/contracts/chatAttachment";
 import type { PickedAttachment } from "app-t3uikit";
 import * as Schema from "effect/Schema";
@@ -16,6 +21,9 @@ export const SavedDraftAttachment = Schema.Struct({
   height: Schema.Number,
   thumbnailPath: Schema.String,
   source: Schema.optionalKey(PastedTextAttachmentSource),
+  /** Its finished upload, so a send after a relaunch does not send the bytes again. */
+  uploadedAttachmentId: Schema.optionalKey(Schema.String),
+  uploadEnvironmentId: Schema.optionalKey(EnvironmentId),
 });
 
 const kept = new Set<string>();
@@ -42,15 +50,31 @@ export async function keepAttachmentFiles(
   }
 }
 
-/** Deletes the attachments' files. */
+/** Discarded while something still read them. */
+const discarded = new Map<string, PickedAttachment>();
+
+/** Keeps the attachment's file on disk until the returned call, even if its draft lets go of it. */
+export function retainAttachmentFile(attachment: { readonly path: string }): () => void {
+  return retainComposerAttachmentFile(attachment.path, () => {
+    const waiting = discarded.get(attachment.path);
+    if (waiting === undefined) return;
+    discarded.delete(attachment.path);
+    discardAttachmentFiles([waiting]);
+  });
+}
+
+/** Deletes the attachments' files, once nothing reads them any more. */
 export function discardAttachmentFiles(attachments: ReadonlyArray<PickedAttachment>): void {
   for (const attachment of attachments) {
-    void t3Platform()
-      .removeCacheFiles(attachment.path)
-      .catch(() => undefined);
-    if (attachment.thumbnailPath !== "") {
+    if (isComposerAttachmentFileRetained(attachment.path)) {
+      discarded.set(attachment.path, attachment);
+      continue;
+    }
+    for (const path of [attachment.path, attachment.thumbnailPath]) {
+      if (path === "") continue;
+      kept.delete(path);
       void t3Platform()
-        .removeCacheFiles(attachment.thumbnailPath)
+        .removeCacheFiles(path)
         .catch(() => undefined);
     }
   }

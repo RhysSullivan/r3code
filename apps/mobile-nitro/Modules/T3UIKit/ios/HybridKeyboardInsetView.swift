@@ -50,6 +50,11 @@ final class KeyboardInsetHostView: UIView {
     didSet { applyAnchoring() }
   }
 
+  /// Where a chat's message box starts, keyboard included; nil on screens without a chat.
+  var composerTop: CGFloat? {
+    anchorsToEnd ? observedComposer?.frame.minY : nil
+  }
+
   var contentRise: CGFloat = 0 {
     didSet { if contentRise != oldValue { setNeedsLayout() } }
   }
@@ -243,16 +248,20 @@ final class KeyboardInsetHostView: UIView {
       }
     }
     guard let scrollView = insetScrollView else { return }
+    let list = scrollView as? EndAnchoredList
+    let closed = appliedIndicatorInset > 0 && indicator == 0
+    list?.keyboardVisible = indicator > 0
     let delta = total - appliedInset
     let indicatorDelta = indicator - appliedIndicatorInset
     guard delta != 0 || indicatorDelta != 0 else { return }
     appliedInset = total
     appliedIndicatorInset = indicator
-    let pinned = (scrollView as? EndAnchoredList)?.isPinnedToEnd ?? false
+    let pinned = list?.isPinnedToEnd ?? false
+    defer { if closed { list?.keyboardClosed(composer: Double(total)) } }
     scrollView.contentInset.bottom += delta
     scrollView.verticalScrollIndicatorInsets.bottom += indicatorDelta
     // A chat list pinned to its end keeps it in view itself as the inset changes.
-    if pinned { return }
+    if pinned || list?.hasHeldJump == true { return }
     let minY = -scrollView.adjustedContentInset.top
     let maxY = max(
       minY,
@@ -325,6 +334,7 @@ final class KeyboardInsetHostView: UIView {
   }
 
   private func scrollToNewest() {
+    UISelectionFeedbackGenerator().selectionChanged()
     (insetScrollView as? EndAnchoredList)?.scrollToEnd(animated: true)
   }
 

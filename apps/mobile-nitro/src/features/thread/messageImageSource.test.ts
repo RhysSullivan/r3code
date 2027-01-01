@@ -3,7 +3,11 @@ import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 
 import { decodeDataImageUri, decodeInlineSvgDataUrl } from "../../ui/dataImageUri.ts";
-import { buildMessageImageGallery, resolveMessageMedia } from "./messageImageSource.ts";
+import {
+  buildMessageImageGallery,
+  messageTextImages,
+  resolveMessageMedia,
+} from "./messageImageSource.ts";
 
 const baseContext = {
   environmentId: EnvironmentId.make("env-1"),
@@ -217,6 +221,22 @@ describe("buildMessageImageGallery", () => {
     ]);
     expect(gallery.indexByUrl.get("/Users/julius/before.png")).toBe(0);
     expect(gallery.indexByUrl.get("https://example.com/after.png")).toBe(1);
+  });
+
+  it("puts a message's attachments before every picture its text names, nested ones too", () => {
+    const attached = { title: "photo.jpg", url: "https://example.com/photo.jpg" };
+    const gallery = buildMessageImageGallery(
+      messageTextImages(
+        "![Before](/tmp/before.png)\n\n- see ![in a list](https://example.com/list.png)\n\n```md\n![code](/tmp/code.png)\n```",
+      ),
+      baseContext,
+      [attached],
+    );
+    expect(gallery.items[0]).toBe(attached);
+    expect([...gallery.indexByUrl]).toEqual([
+      ["/tmp/before.png", 1],
+      ["https://example.com/list.png", 2],
+    ]);
   });
 });
 

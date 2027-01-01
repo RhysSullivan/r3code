@@ -1,3 +1,22 @@
+import { MessageNeedMark } from "../activity/NeedMark.tsx";
+import { GroupPostSender, isGroupConversationPost } from "../agentGroups/GroupPostSender.tsx";
+import type { PendingSend } from "../../state/composerDrafts.ts";
+import { editPendingMessage, dispatchingMessageAtom } from "../../state/threadOutbox.ts";
+import { questionOf } from "@t3tools/client-runtime/state/question-of";
+import {
+  type AnswerLink,
+  type ReplyReference,
+  referenceLabel,
+  replyReferences,
+  splitMessageReplies,
+} from "@t3tools/client-runtime/message-reply";
+import {
+  dismissKeyboard,
+  canCopyWithContext,
+  copyWithContext,
+  impactHaptic,
+} from "../../ui/uikit.ts";
+import { CAPTAIN_UNANSWERED_MESSAGE } from "@t3tools/client-runtime/state/captain";
 import { useAtomValue } from "@effect/atom-react";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
@@ -17,20 +36,14 @@ import {
 } from "@t3tools/client-runtime/state/thread-subagents";
 import {
   resolveUserMessageFileCards,
+  wrapsToLines,
   resolveUserMessageDelivery,
   resolveUserMessagePresentation,
   splitUserMessageFileQuotes,
   withoutVoiceReferences,
 } from "@t3tools/client-runtime/user-message";
+import { threadReadTarget } from "@t3tools/client-runtime/work-log/item-detail";
 import {
-  isJsonToolText,
-  threadReadTarget,
-  toolCallLines,
-  turnItemDetailRevision,
-  turnItemOutputText,
-} from "@t3tools/client-runtime/work-log/item-detail";
-import {
-  formatItemFullDetail,
   formatLiveThoughtPreview,
   isContextCompactionActivityGroup,
   isContextHandoffActivityGroup,
@@ -53,21 +66,23 @@ import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
 import { type EnvironmentId, type RunId, MessageId } from "@t3tools/contracts/baseSchemas";
 import type { ToolActivityIcon } from "@t3tools/contracts/providerRuntime";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
-import type { ReviewCommentContextRecord } from "@t3tools/contracts/composerContext";
+import type {
+  ComposerContextRecord,
+  ReviewCommentContextRecord,
+} from "@t3tools/contracts/composerContext";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ThreadGuestMessage } from "@t3tools/contracts/guestShare";
 import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
+import { messageSenderReference, threadReferenceRef } from "@t3tools/client-runtime/thread-origin";
 import { isThreadMoveMessage } from "@t3tools/contracts/orchestratorMcp";
-import {
-  assistantCitationLabel,
-  assistantCitationsToPlainText,
-  collectAssistantCitations,
-} from "@t3tools/shared/assistantCitations";
+import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
 import { blankCodexQuestionFences } from "@t3tools/shared/codexQuestionBlocks";
 import { formatWholeSecondsDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import { proposedPlanTitle, stripDisplayedPlanMarkdown } from "@t3tools/shared/proposedPlanText";
+import { themeColorWithAlpha } from "@t3tools/shared/mobileTheme";
+import { PROMPT_LINK_MAX_PROMPT_LENGTH, sanitizeLinkedPrompt } from "@t3tools/shared/promptLinks";
 import { hostedThreadLink } from "@t3tools/shared/threadLinks";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
@@ -84,7 +99,12 @@ import {
 } from "react";
 import { useSecondClock } from "../../lib/useSecondClock.ts";
 import { type StackNavigationProp, useNavigation } from "nitro-ui-navigation";
-import { Text, View } from "nitro-ui-renderer";
+import { ScrollView, ScrollViewContent, Text, View } from "nitro-ui-renderer";
+import {
+  AGENT_ROWS_BEFORE_SCROLL,
+  AGENT_ROWS_PAGE,
+  isWorkflowScriptMessage,
+} from "@t3tools/client-runtime/state/subagentRuntime";
 import type { View as NativeView } from "nitro-ui-renderer/hybrids";
 
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
@@ -92,26 +112,35 @@ import { openScheduledTask } from "../../navigation/rootNavigation.ts";
 import { copyText, openUrl } from "../../platform/native.ts";
 import type { DetailRoutes } from "../../routes.ts";
 import type { DraftAttachment } from "../../state/composerAttachments.ts";
-import { environmentPresentations } from "../../state/environments.ts";
-import { orchestrationEnvironment } from "../../state/orchestration.ts";
 import { projectEnvironment } from "../../state/projects.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
-import { useScheduledTaskTitle } from "../../state/server.ts";
+import { preferencesAtom } from "../../state/preferences.ts";
+import { serverEnvironment, useScheduledTaskTitle } from "../../state/server.ts";
 import { environmentThreadDetails, environmentThreadShells } from "../../state/threads.ts";
 import { TABULAR_FONT } from "../../ui/fonts.ts";
 import { Button } from "../../ui/Button.tsx";
+import { ContextMenu } from "../../ui/ContextMenu.tsx";
 import { Icon } from "../../ui/Icon.tsx";
 import { resolveUserMessageIntentBadge } from "./userMessageIntentBadge.ts";
 import { Pressable } from "../../ui/Pressable.tsx";
+import { useAppearanceTypography } from "../../ui/fonts.ts";
 import { Shimmer } from "../../ui/Shimmer.tsx";
 import { colorWithAlpha, type Theme, useTheme } from "../../ui/theme.ts";
 import { alert, prompt } from "../../ui/uikit.ts";
+import { canReadAloud, readAloudId } from "../read-aloud/playback.ts";
+import { ReadAloudButton } from "../read-aloud/ReadAloudButton.tsx";
+import { type ReadAloudMessage, ReadAloudMessageContext } from "../read-aloud/readAloudText.ts";
+import { copyPromptLink } from "../prompt-links/prompt-link-actions.ts";
 import { AgentRequestCard, isAgentRequestActivityGroup } from "./AgentRequestCards.tsx";
-import { VoiceMessage } from "./AttachmentStrip.tsx";
+import { MessageAudio } from "./MessageAudio.tsx";
+import { MessageGalleryScope } from "./messageGallery.tsx";
+import { MessageMediaInset } from "./MarkdownMediaRow.tsx";
+import { WorkflowOpening } from "./WorkflowOpening.tsx";
+import { ShareResponseButton } from "./ShareResponseButton.tsx";
+import { isPendingMedia } from "./PendingMedia.tsx";
 import {
   FileQuoteCard,
   goToCitedMessage,
-  openAssistantCitationSheet,
   citeSelection,
   openQuoteAssistantMessageSheet,
 } from "./AssistantCitationSheet.tsx";
@@ -119,13 +148,15 @@ import { renderArtifactTemplate } from "./ArtifactTemplateCard.tsx";
 import { ForkButton } from "./ForkButton.tsx";
 import { GuestBubbleTint, GuestMessageName } from "./guestMessageStyle.tsx";
 import { MessageMarkdown, useThreadLinkPress } from "./MessageMarkdown.tsx";
+import { CaptainMessageThreads } from "./CaptainMessageThreads.tsx";
 import { useLinkedThreadReach } from "./ThreadAgentsScreen.tsx";
 import { useThreadInspectorPreviewOpener } from "./threadInspectorContext.ts";
 import { ToolActivityIconView, useMcpServerIcon } from "./ToolActivityIcon.tsx";
+import { useContextChips } from "./contextChips.ts";
 import {
+  hasContextChips,
   inlineReferencedAttachmentIds,
   userMessageMarkdown,
-  withoutAssistantCitations,
   withSecretNames,
 } from "./userMessageText.ts";
 import { HomeWidgetCard } from "./HomeWidgetCard.tsx";
@@ -140,17 +171,19 @@ import {
   ThreadMovedDivider,
 } from "./ThreadHandoffRow.tsx";
 import { ViewedImages } from "./ViewedImages.tsx";
+import { WorkRowDetail, workRowDetailAtom } from "./WorkRowDetail.tsx";
 import {
+  AssistantAttachments,
   AttachmentFileCard,
   AttachmentImage,
-  FILE_CARD_WIDTH,
   isImageAttachment,
   isMediaAttachment,
   UserMessageMedia,
 } from "./MessageAttachments.tsx";
+import { ProviderIcon } from "../modelPicker/ProviderIcon.tsx";
 import { SubagentProviderMark, useSubagentProvider, SubagentStatusDot } from "./SubagentMeta.tsx";
 import { resolveSubagentRowPresentation } from "./threadAgentsPresentation.ts";
-import { useTimelineEmbedWidth } from "./embedWidth.ts";
+import { TIMELINE_GUTTER, useTimelineEmbedWidth } from "./embedWidth.ts";
 import { type WorktreeSetupCardProps, WorktreeSetupFoldChip } from "./WorktreeSetupCard.tsx";
 
 /** What a row needs from the screen besides its own entry: toggles, copy and history. */
@@ -159,6 +192,8 @@ export interface TimelineActions {
   readonly workspaceRoot: string | null;
   readonly canQuote: boolean;
   readonly canQuoteBase: boolean;
+  /** A captain answers with sent messages, so they read as replies. */
+  readonly sentMessagesAreReplies: boolean;
   readonly onQuote: (citation: AssistantCitation) => void;
   /** The card of a template Codex saved, which fills the composer where the thread has one. */
   readonly renderTemplate: (template: CodexArtifactTemplate) => ReactNode;
@@ -196,16 +231,22 @@ function useCiteSelection(messageId: MessageId) {
 /** One feed entry as a list cell, with the screen state that changes how it draws. */
 export interface TimelineRow {
   readonly entry: ThreadFeedEntry & {
-    readonly pendingRecordings?: ReadonlyArray<DraftAttachment>;
-    readonly pendingMediaLabel?: string;
-    readonly pendingFileLabel?: string;
+    /** Sent from this phone while the server was away; it can still be edited. */
+    readonly waiting?: PendingSend;
+    /** This phone's files of a message that is still being sent. */
+    readonly pendingAttachments?: ReadonlyArray<DraftAttachment>;
   };
   /** Expanded work rows among this entry's activities, joined, so a toggle redraws the cell. */
   readonly expandedRowIds: ReadonlyArray<string>;
   readonly showAssistantMeta: boolean;
+  readonly origins?: readonly AnswerLink[] | undefined;
+  /** The run ended in an error, which follows the answer closely. */
+  readonly failedRun?: boolean;
   /** A steer straight after another steer; only the first of them is labelled. */
   readonly continuesSteer?: boolean;
   readonly compactionActive: boolean;
+  /** Set on a compaction, or on the message that asked for one until the provider reports it. */
+  readonly compactionLabel?: string;
   readonly foldLoadFailed?: boolean;
   readonly worktreeSetupFold?: WorktreeSetupCardProps | null;
   /** The cached entry can be out of date while the thread checks in. */
@@ -318,8 +359,6 @@ const FLEX_ONE_MIN_ZERO = { flex: 1, minWidth: 0 } as const;
 const FLEX_SHRINK = { flexShrink: 1 } as const;
 const FLEX_SHRINK_MIN_ZERO = { flexShrink: 1, minWidth: 0 } as const;
 const NO_SHRINK = { flexShrink: 0 } as const;
-// A sender's thread title leaves at least half the header to the message's first line.
-const AGENT_SENDER_LAYOUT = { flexShrink: 0, maxWidth: "50%" } as const;
 const FLEX_GROW = { flexGrow: 1 } as const;
 const ICON_SLOT = { width: 20 } as const;
 const ICON_SLOT_TOP = { width: 20, paddingTop: 3 } as const;
@@ -331,9 +370,17 @@ const USER_OUTER_LAYOUT = {
   alignItems: "flex-end",
   gap: 6,
 } as const;
+/** A group chat's agents write on the left, the user stays on the right. */
+const GROUP_POST_OUTER_LAYOUT = {
+  ...USER_OUTER_LAYOUT,
+  paddingLeft: 16,
+  paddingRight: 56,
+  alignItems: "flex-start",
+} as const;
 const MOVED_NOTE_LAYOUT = { alignItems: "flex-end", paddingRight: 16 } as const;
 const USER_ATTRIBUTION_LAYOUT = { marginRight: 4 } as const;
 const USER_BUBBLE_LAYOUT = {
+  maxWidth: "100%",
   gap: 8,
   paddingLeft: 14,
   paddingRight: 14,
@@ -352,6 +399,7 @@ const AUTOMATION_HEADER_LAYOUT = {
   paddingTop: 8,
   paddingBottom: 8,
 } as const;
+const SENDER_LABEL_LAYOUT = { flexShrink: 0, maxWidth: "50%" } as const;
 const AUTOMATION_BODY_LAYOUT = {
   gap: 8,
   paddingLeft: 14,
@@ -382,20 +430,16 @@ const DELIVERY_NOTE_LAYOUT = {
   marginRight: 2,
 } as const;
 const ASSISTANT_META_LAYOUT = { flexDirection: "row", alignItems: "center", gap: 4 } as const;
+// apps/mobile sets an answer's text a little in from the full-width rows.
+const ANSWER_INSET = 3.5;
 const ASSISTANT_OUTER_META = {
-  paddingLeft: 16,
-  paddingRight: 16,
+  paddingLeft: TIMELINE_GUTTER + ANSWER_INSET,
+  paddingRight: TIMELINE_GUTTER + ANSWER_INSET,
   paddingTop: 8,
   paddingBottom: 16,
-  gap: 8,
+  gap: 4,
 } as const;
-const ASSISTANT_OUTER_COMPACT = {
-  paddingLeft: 16,
-  paddingRight: 16,
-  paddingTop: 8,
-  paddingBottom: 4,
-  gap: 8,
-} as const;
+const ASSISTANT_OUTER_COMPACT = { ...ASSISTANT_OUTER_META, paddingBottom: 4 } as const;
 const RUN_FOLD_OUTER = { paddingLeft: 16, paddingRight: 16, paddingTop: 4 } as const;
 const RUN_FOLD_ROW = {
   minHeight: 40,
@@ -435,12 +479,13 @@ const WORK_READ_OUTER = { flexDirection: "row", alignItems: "center" } as const;
 const WORK_READ_ROW = { ...WORK_TOGGLE_ROW, flex: 1 } as const;
 const ACTIVITY_GROUP_CONT = { paddingLeft: 20, paddingRight: 16, paddingBottom: 0 } as const;
 const ACTIVITY_GROUP_END = { paddingLeft: 20, paddingRight: 16, paddingBottom: 4 } as const;
-const SENT_MESSAGE_OUTER = {
-  paddingLeft: 16,
-  paddingRight: 16,
-  paddingBottom: 4,
-  gap: 8,
+/** A page is as wide as one in a row of its own. */
+const PAGE_IN_ANSWER = {
+  marginTop: 12,
+  marginLeft: -ANSWER_INSET,
+  marginRight: -ANSWER_INSET,
 } as const;
+const SENT_MESSAGE_OUTER = { ...ASSISTANT_OUTER_COMPACT, paddingTop: 0 } as const;
 
 interface TimelineThemeStyles {
   readonly userBubble: { readonly background: string; readonly cornerRadius: 20 };
@@ -468,6 +513,8 @@ export const CopyButton = memo(function CopyButton(props: {
   readonly text: string;
   readonly size?: number;
   readonly title?: string;
+  /** Copies in place of the plain text. */
+  readonly copy?: (() => void) | undefined;
 }) {
   const theme = useTheme();
   const m = useMessages();
@@ -490,7 +537,8 @@ export const CopyButton = memo(function CopyButton(props: {
       onPress={() => {
         const text = props.text;
         if (text.length === 0) return;
-        copyText(text);
+        if (props.copy) props.copy();
+        else copyText(text);
         setCopiedText(text);
         setTimeout(
           () => setCopiedText((current) => (current === text ? null : current)),
@@ -505,29 +553,156 @@ export const CopyButton = memo(function CopyButton(props: {
   );
 });
 
-export function automationRowId(messageId: string): string {
+/** Copies the message; a long press offers a link that starts a chat with it. */
+function UserMessageCopyButton(props: {
+  readonly text: string;
+  readonly environmentId: EnvironmentId;
+  readonly message: Extract<ThreadFeedEntry, { type: "message" }>["message"];
+}) {
+  const m = useMessages();
+  const { context, id, text } = props.message;
+  const guest = resolveUserMessagePresentation(props.message).attribution === "guest";
+  const button = (
+    <CopyButton
+      text={props.text}
+      copy={
+        context === undefined || guest || !canCopyWithContext()
+          ? undefined
+          : () =>
+              copyWithContext(text, {
+                version: 1,
+                source: { environmentId: props.environmentId, messageId: id },
+                records: context.records,
+              })
+      }
+    />
+  );
+  if (
+    props.text.length > PROMPT_LINK_MAX_PROMPT_LENGTH ||
+    sanitizeLinkedPrompt(props.text).text.length === 0
+  ) {
+    return button;
+  }
+  return (
+    <ContextMenu
+      items={[{ id: "copy-prompt-link", title: m(msg("Copy prompt link")), systemImage: "link" }]}
+      onSelect={() => copyPromptLink(props.text)}
+    >
+      {button}
+    </ContextMenu>
+  );
+}
+
+export function foldedMessageRowId(messageId: string): string {
   return `automation:${messageId}`;
 }
 
-/** Whether the message draws as a folded bubble: an automation's prompt or another agent's message. */
-export function isAutomationMessage(
+export function isFoldedMessage(
   message: Extract<ThreadFeedEntry, { type: "message" }>["message"],
 ): boolean {
-  if (message.role !== "user" || isThreadMoveMessage(message)) return false;
   const { attribution } = resolveUserMessagePresentation(message);
-  return attribution === "automation" || attribution === "agent";
+  return (
+    message.role === "user" &&
+    !isThreadMoveMessage(message) &&
+    !isGroupConversationPost(message.id, attribution) &&
+    (attribution === "automation" || attribution === "agent")
+  );
+}
+
+const withContextLabels = (text: string) =>
+  replaceComposerContextReferences(withSecretNames(text), (ref) => ref.label || ref.kind);
+
+function ReplyLines({
+  quotes = [],
+  origins,
+  right = false,
+}: {
+  readonly quotes?: readonly ReplyReference[];
+  readonly origins?: readonly AnswerLink[] | undefined;
+  readonly right?: boolean;
+}) {
+  const { threadRef } = useActions();
+  const theme = useTheme();
+  const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
+  if (!quotes.length && !origins) return null;
+  const references = replyReferences(threadRef, quotes, origins);
+  const bend = (
+    <View layout={{ width: 16, height: 12, overflow: "hidden", marginTop: 10, flexShrink: 0 }}>
+      <View
+        layout={{
+          position: "absolute",
+          top: 0,
+          left: right ? -12 : 0,
+          width: 28,
+          height: 24,
+          borderWidth: 2,
+        }}
+        style={{ cornerRadius: 8, borderColor: colorWithAlpha(theme.muted, 0.55) }}
+      />
+    </View>
+  );
+  return references.map((ref) => {
+    const { target } = ref;
+    return (
+      <Pressable
+        key={ref.key}
+        accessibilityTitle={referenceLabel(ref)}
+        disabled={!target}
+        onPress={() => {
+          if (!target) return;
+          dismissKeyboard();
+          goToCitedMessage(navigation, threadRef, target);
+        }}
+        layout={{
+          flexDirection: "row",
+          alignItems: "center",
+          alignSelf: right ? "flex-end" : "flex-start",
+          maxWidth: "100%",
+          minHeight: 30,
+          paddingLeft: 8,
+          paddingRight: 8,
+          gap: 6,
+        }}
+      >
+        {!right ? bend : null}
+        <Text
+          iosRenderer="label"
+          fontSize={13}
+          fontWeight="medium"
+          color={theme.foreground}
+          numberOfLines={1}
+          layout={NO_SHRINK}
+        >
+          {ref.author}
+        </Text>
+        <Text
+          iosRenderer="label"
+          fontSize={13}
+          color={theme.muted}
+          numberOfLines={1}
+          layout={FLEX_SHRINK_MIN_ZERO}
+        >
+          {ref.preview}
+        </Text>
+        {right ? bend : null}
+      </Pressable>
+    );
+  });
 }
 
 function UserMessageBubbleContent(props: {
   readonly threadRef: ScopedThreadRef;
-  readonly citations: ReturnType<typeof collectAssistantCitations>;
   readonly bubbleAttachments: ReadonlyArray<ChatAttachment>;
   readonly inlineAttachmentIds: ReadonlySet<string>;
   readonly bubbleViews: Map<string, NativeView>;
   readonly mediaWidth: number;
   readonly markdown: string | null;
+  /** The message as written, when it names context it carries. */
+  readonly source: string;
+  readonly records: ReadonlyArray<ComposerContextRecord>;
   readonly text: string;
-  readonly shown: string;
+  /** Set where long text folds; what comes with the text stays in view. */
+  readonly fold?: { readonly expanded: boolean; readonly onToggle: () => void } | undefined;
   readonly quotes: ReadonlyArray<{
     readonly record: ReviewCommentContextRecord;
     readonly start: number;
@@ -535,51 +710,31 @@ function UserMessageBubbleContent(props: {
   /** Inherited history (a side chat's parent) resolves its links in the thread it was sent in. */
   readonly reply: OrchestrationV2ProjectedTurnItem | undefined;
 }) {
-  const { workspaceRoot, threadRef } = useActions();
-  const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
+  const { workspaceRoot } = useActions();
   const theme = useTheme();
   const bubbleImages = props.bubbleAttachments.filter(isImageAttachment);
+  const text =
+    props.markdown !== null && hasContextChips(props.source) ? (
+      <ChippedMarkdown
+        threadRef={props.threadRef}
+        workspaceRoot={workspaceRoot}
+        text={props.markdown}
+        source={props.source}
+        records={props.records}
+        reply={props.reply}
+      />
+    ) : props.text.length > 0 ? (
+      // Text without markdown goes through it too: only its native view lets the user select.
+      <MessageMarkdown
+        threadRef={props.threadRef}
+        workspaceRoot={workspaceRoot}
+        text={props.markdown ?? props.text}
+        variant="userBubble"
+        reply={props.reply}
+      />
+    ) : null;
   return (
     <>
-      {props.citations.length > 0 ? (
-        <View layout={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-          {props.citations.map((match) => (
-            <Pressable
-              key={`${match.start}:${match.end}`}
-              onPress={() =>
-                openAssistantCitationSheet({
-                  citation: match.citation,
-                  onOpenThread: (target) => goToCitedMessage(navigation, threadRef, target),
-                })
-              }
-              layout={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                paddingLeft: 8,
-                paddingRight: 8,
-                paddingTop: 4,
-                paddingBottom: 4,
-              }}
-              style={{
-                background: colorWithAlpha(theme.userBubbleForeground, 0x20 / 255),
-                cornerRadius: 10,
-              }}
-            >
-              <Icon name="text.bubble" size={11} color={theme.userBubbleForeground} />
-              <Text
-                fontSize={12}
-                fontWeight="medium"
-                color={theme.userBubbleForeground}
-                numberOfLines={1}
-                iosRenderer="label"
-              >
-                {assistantCitationLabel(match.citation)}
-              </Text>
-            </Pressable>
-          ))}
-        </View>
-      ) : null}
       {props.bubbleAttachments.map((attachment) =>
         isImageAttachment(attachment) ? (
           <AttachmentImage
@@ -608,23 +763,106 @@ function UserMessageBubbleContent(props: {
           />
         ),
       )}
-      {props.markdown !== null ? (
-        <MessageMarkdown
-          threadRef={props.threadRef}
-          workspaceRoot={workspaceRoot}
-          text={props.markdown}
-          variant="userBubble"
-          reply={props.reply}
-        />
-      ) : props.text.length > 0 ? (
-        <Text fontSize={16} lineHeight={22} color={theme.userBubbleForeground}>
-          {props.shown}
-        </Text>
-      ) : null}
+      {props.fold === undefined ? (
+        text
+      ) : (
+        <FoldableUserText {...props.fold} text={props.text} width={props.mediaWidth - 28}>
+          {text}
+        </FoldableUserText>
+      )}
       {props.quotes.map(({ record, start }) => (
         <FileQuoteCard key={start} record={record} />
       ))}
     </>
+  );
+}
+
+/** A bubble's text with the chips of what the message carries. */
+function ChippedMarkdown(props: {
+  readonly threadRef: ScopedThreadRef;
+  readonly workspaceRoot: string | null | undefined;
+  readonly text: string;
+  readonly source: string;
+  readonly records: ReadonlyArray<ComposerContextRecord>;
+  readonly reply: OrchestrationV2ProjectedTurnItem | undefined;
+}) {
+  const links = useContextChips(props.threadRef, props.source, props.records);
+  return (
+    <MessageMarkdown
+      threadRef={props.threadRef}
+      workspaceRoot={props.workspaceRoot}
+      text={props.text}
+      variant="userBubble"
+      reply={props.reply}
+      links={links}
+    />
+  );
+}
+
+const NO_RECORDS: ReadonlyArray<ComposerContextRecord> = [];
+
+// apps/mobile's CollapsibleUserMessageBody: a fold is offered only where it at least halves the text.
+const FOLDED_TEXT_HEIGHT = 176;
+
+/** The user's own text, folded behind Show full message when it is long. */
+function FoldableUserText(props: {
+  readonly text: string;
+  readonly width: number;
+  readonly expanded: boolean;
+  readonly onToggle: () => void;
+  readonly children: ReactNode;
+}) {
+  const theme = useTheme();
+  const m = useMessages();
+  const { expanded, text, width } = props;
+  const { baseFontSize } = useAppearanceTypography().appearance;
+  // Text has no height before layout. The estimate can be off by half and the fold still hides text.
+  const folds = useMemo(
+    () =>
+      width > 0 &&
+      wrapsToLines(
+        text,
+        Math.floor(width / (baseFontSize * 0.5)),
+        Math.ceil((FOLDED_TEXT_HEIGHT * 2) / (baseFontSize * 1.4)),
+      ),
+    [text, width, baseFontSize],
+  );
+  if (!folds) return props.children;
+  return (
+    <View>
+      <View
+        layout={
+          expanded
+            ? { maxHeight: undefined, overflow: "visible" }
+            : { maxHeight: FOLDED_TEXT_HEIGHT, overflow: "hidden" }
+        }
+      >
+        {props.children}
+        {expanded ? null : (
+          <View
+            isUserInteractionEnabled={false}
+            layout={{ position: "absolute", left: 0, right: 0, bottom: 0, height: 28 }}
+            style={{
+              background: {
+                type: "linear-gradient",
+                colors: [themeColorWithAlpha(theme.userBubble, 0), theme.userBubble],
+                locations: [0, 1],
+                start: { x: 0.5, y: 0 },
+                end: { x: 0.5, y: 1 },
+              },
+            }}
+          />
+        )}
+      </View>
+      <Pressable
+        onPress={props.onToggle}
+        layout={{ minHeight: 44, alignItems: "flex-end", justifyContent: "center" }}
+      >
+        <Text fontSize={12} fontWeight="medium" color={theme.userBubbleForegroundMuted}>
+          {expanded ? m(msg("Show less")) : m(msg("Show full message"))}
+        </Text>
+      </Pressable>
+    </View>
   );
 }
 
@@ -674,10 +912,10 @@ function DeliveryBadge(props: {
 }
 
 /**
- * Automation prompts are long, repeated runbooks, and another agent's messages are not the user's
- * own; a folded bubble keeps both out of the way, as apps/mobile's does.
+ * What an automation or another thread's agent sent. It folds to one line, so the user's own
+ * messages stay easy to find.
  */
-const AutomationMessage = memo(function AutomationMessage(props: {
+const FoldedMessage = memo(function FoldedMessage(props: {
   readonly entry: Extract<ThreadFeedEntry, { type: "message" }>;
   readonly expanded: boolean;
   readonly continuesSteer: boolean;
@@ -695,53 +933,36 @@ const AutomationMessage = memo(function AutomationMessage(props: {
       : undefined;
   const presentation = resolveUserMessagePresentation(message);
   const taskTitle = useScheduledTaskTitle(threadRef.environmentId, presentation.scheduledTaskId);
-  const body = splitUserMessageFileQuotes(
-    withSecretNames(presentation.text),
-    message.context?.records,
-  );
-  const citations = collectAssistantCitations(body.text);
-  const withoutRefs = replaceComposerContextReferences(
-    body.text,
-    (reference) => reference.label || reference.kind,
-  );
-  // Copy takes the quoted text along; the bubble shows it as a chip instead.
-  const copied = citations.length > 0 ? assistantCitationsToPlainText(withoutRefs) : withoutRefs;
-  const shown = citations.length > 0 ? withoutAssistantCitations(withoutRefs) : withoutRefs;
+  const body = splitUserMessageFileQuotes(presentation.text, message.context?.records);
+  const { text: written, references } = splitMessageReplies(body.text, message.context?.records);
+  const shown = withContextLabels(written);
+  const copied = references.length
+    ? assistantCitationsToPlainText(withContextLabels(body.text))
+    : shown;
   const text = shown.trim();
-  const markdown = text.length > 0 ? userMessageMarkdown(body.text, shown) : null;
+  const markdown = text.length > 0 ? userMessageMarkdown(written, shown) : null;
   const attachments = message.attachments ?? [];
   const inlineAttachmentIds = inlineReferencedAttachmentIds(message);
   const fromAgent = presentation.attribution === "agent";
-  // A linked environment's agent sent it from a thread there.
-  const sender =
-    message.linkedSender ??
-    (message.senderThreadId
-      ? { environmentId: threadRef.environmentId, threadId: message.senderThreadId }
-      : null);
-  const senderShellTitle = useAtomValue(
-    fromAgent && sender ? environmentThreadShells.quietThreadShellAtom(sender) : noThread,
-    selectThreadTitle,
-  );
-  // A linked sender opens only from a client connected to its environment.
-  const senderReachable = useAtomValue(
-    environmentPresentations.presentationAtom(
-      message.linkedSender?.environmentId ?? threadRef.environmentId,
-    ),
-    (presentation) => presentation !== null,
-  );
-  const openLink = useThreadLinkPress(threadRef);
   const firstLine = fromAgent
     ? composerFileLinksToPlainText(text.split(/\r?\n/).find((line) => line.trim() !== "") ?? "")
     : text.split(/\r?\n/, 1)[0];
   const summary = (taskTitle ?? firstLine ?? "").trim().normalize("NFC");
-  const hasBody =
-    text.length > 0 || attachments.length > 0 || citations.length > 0 || body.quotes.length > 0;
-  const rowId = automationRowId(message.id);
+  const sender = fromAgent ? messageSenderReference(message) : null;
+  const senderRef = sender === null ? null : threadReferenceRef(sender, threadRef.environmentId);
+  const senderTitle = useAtomValue(
+    senderRef === null ? noThread : environmentThreadShells.quietThreadShellAtom(senderRef),
+    selectThreadTitle,
+  );
+  const openLink = useThreadLinkPress(threadRef);
+  const hasBody = text.length > 0 || attachments.length > 0 || body.quotes.length > 0;
+  const rowId = foldedMessageRowId(message.id);
   const scheduledTaskId = presentation.scheduledTaskId;
 
   return (
     <View>
       <View layout={USER_OUTER_LAYOUT}>
+        {props.expanded ? <ReplyLines quotes={references} right /> : null}
         <View
           layout={
             props.expanded ? AUTOMATION_BUBBLE_EXPANDED_LAYOUT : AUTOMATION_BUBBLE_COLLAPSED_LAYOUT
@@ -760,10 +981,10 @@ const AutomationMessage = memo(function AutomationMessage(props: {
               color={theme.userBubbleForegroundMuted}
               numberOfLines={1}
               iosRenderer="label"
-              layout={fromAgent ? AGENT_SENDER_LAYOUT : NO_SHRINK}
+              layout={fromAgent ? SENDER_LABEL_LAYOUT : NO_SHRINK}
             >
               {fromAgent
-                ? senderShellTitle || message.linkedSender?.title.trim() || m(msg("Agent"))
+                ? senderTitle || sender?.title?.trim() || m(msg("Agent"))
                 : m(msg("Automation"))}
             </Text>
             {summary.length > 0 ? (
@@ -785,14 +1006,14 @@ const AutomationMessage = memo(function AutomationMessage(props: {
             <View layout={AUTOMATION_BODY_LAYOUT}>
               <UserMessageBubbleContent
                 threadRef={threadRef}
-                citations={citations}
                 bubbleAttachments={attachments}
                 inlineAttachmentIds={inlineAttachmentIds}
                 bubbleViews={bubbleViews}
                 mediaWidth={mediaWidth}
                 markdown={markdown}
+                source={written}
+                records={message.context?.records ?? NO_RECORDS}
                 text={text}
-                shown={shown}
                 quotes={body.quotes}
                 reply={message.projectedItem}
               />
@@ -818,9 +1039,9 @@ const AutomationMessage = memo(function AutomationMessage(props: {
                 </Text>
               </Pressable>
             ) : null}
-            {fromAgent && sender && senderReachable ? (
+            {senderRef !== null ? (
               <Pressable
-                onPress={() => openLink(hostedThreadLink(sender))}
+                onPress={() => openLink(hostedThreadLink(senderRef))}
                 layout={AUTOMATION_LINK_LAYOUT}
               >
                 <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
@@ -831,7 +1052,13 @@ const AutomationMessage = memo(function AutomationMessage(props: {
             <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
               {formatMessageTime(message.createdAt)}
             </Text>
-            {copied.trim().length > 0 ? <CopyButton text={copied} /> : null}
+            {copied.trim().length > 0 ? (
+              <UserMessageCopyButton
+                text={copied}
+                environmentId={threadRef.environmentId}
+                message={message}
+              />
+            ) : null}
           </View>
         ) : null}
       </View>
@@ -840,15 +1067,18 @@ const AutomationMessage = memo(function AutomationMessage(props: {
 });
 
 const UserMessage = memo(function UserMessage(props: {
+  readonly origins?: readonly AnswerLink[] | undefined;
   readonly entry: Extract<TimelineRow["entry"], { type: "message" }>;
+  readonly expanded: boolean;
   readonly continuesSteer: boolean;
 }) {
   const theme = useTheme();
   const styles = getTimelineThemeStyles(theme);
   const m = useMessages();
-  const { threadRef } = useActions();
+  const { threadRef, toggleRow, workspaceRoot } = useActions();
   const { message } = props.entry;
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
+  const openLink = useThreadLinkPress(threadRef);
   // The column right of USER_OUTER_LAYOUT's 56 pt inset.
   const mediaWidth = Math.max(0, useTimelineEmbedWidth() - 40);
   const bubbleViews = useState(() => new Map<string, NativeView>())[0];
@@ -876,31 +1106,42 @@ const UserMessage = memo(function UserMessage(props: {
   }
   const presentation = resolveUserMessagePresentation(message);
   const body = splitUserMessageFileQuotes(
-    withSecretNames(
-      withoutVoiceReferences(presentation.text, message.context, message.attachments ?? []),
-    ),
+    withoutVoiceReferences(presentation.text, message.context, message.attachments ?? []),
     message.context?.records,
   );
-  const citations = collectAssistantCitations(body.text);
-  // Context chips, such as review comments, read as their labels.
-  const withoutRefs = replaceComposerContextReferences(
-    body.text,
-    (reference) => reference.label || reference.kind,
-  );
-  // Copy takes the quoted text along; the bubble shows it as a chip instead.
-  const copied = citations.length > 0 ? assistantCitationsToPlainText(withoutRefs) : withoutRefs;
-  const shown = citations.length > 0 ? withoutAssistantCitations(withoutRefs) : withoutRefs;
+  const { text: written, references } = splitMessageReplies(body.text, message.context?.records);
+  const shown = withContextLabels(written);
+  const copied = references.length
+    ? assistantCitationsToPlainText(withContextLabels(body.text))
+    : shown;
   const text = shown.trim();
   // Null for text that markdown would draw the same, which keeps its plain text node.
-  const markdown = text.length > 0 ? userMessageMarkdown(body.text, shown) : null;
-  const attachments = message.attachments ?? [];
+  const markdown = text.length > 0 ? userMessageMarkdown(written, shown) : null;
+  const pending = props.entry.pendingAttachments ?? NO_PENDING_ATTACHMENTS;
+  const pendingFiles = pending.filter(
+    (file) => !isPendingMedia(file) && voiceMessageDuration(file) === null,
+  );
+  // A file on its way is drawn like one that has arrived, only that nothing opens yet.
+  const attachments: ReadonlyArray<ChatAttachment> = [
+    ...pendingFiles.map(({ id, name, mimeType, sizeBytes }) => ({
+      type: "file" as const,
+      id,
+      name,
+      mimeType,
+      sizeBytes,
+    })),
+    ...(message.attachments ?? []),
+  ];
   // apps/mobile: media stands above the bubble, and a message of only files is file cards.
+  const inGroup = isGroupConversationPost(message.id, presentation.attribution);
+  const sender = inGroup ? messageSenderReference(message) : null;
+  const senderRef = sender === null ? null : threadReferenceRef(sender, threadRef.environmentId);
   const standaloneMedia =
-    presentation.attribution !== "agent" && presentation.attribution !== "guest";
+    (presentation.attribution !== "agent" || inGroup) && presentation.attribution !== "guest";
   const media = standaloneMedia ? attachments.filter(isMediaAttachment) : [];
   const fileCards = standaloneMedia
     ? resolveUserMessageFileCards({
-        text: presentation.text,
+        text: written,
         attachments,
         context: message.context,
       })
@@ -911,18 +1152,32 @@ const UserMessage = memo(function UserMessage(props: {
       ? []
       : // A referenced file reads as a plain label in the text, so its card stays to open it.
         attachments.filter((attachment) => !(standaloneMedia && isMediaAttachment(attachment)));
-  const recordings = props.entry.pendingRecordings ?? [];
+  const recordings = pending.filter((file) => voiceMessageDuration(file) !== null);
   const hasAttachments = recordings.length > 0 || bubbleAttachments.length > 0;
   const voiceOnly =
     standaloneMedia &&
-    !props.entry.pendingFileLabel &&
-    !body.text.trim() &&
+    !written.trim() &&
     body.quotes.length === 0 &&
     hasAttachments &&
     bubbleAttachments.every((attachment) => voiceMessageDuration(attachment) !== null);
+  const contents = {
+    attachments,
+    text: markdown ?? "",
+    context: {
+      environmentId: threadRef.environmentId,
+      threadId: threadRef.threadId,
+      workspaceRoot: workspaceRoot ?? null,
+    },
+  };
   return (
-    <View>
-      <View layout={USER_OUTER_LAYOUT}>
+    <MessageGalleryScope contents={contents}>
+      <View layout={inGroup ? GROUP_POST_OUTER_LAYOUT : USER_OUTER_LAYOUT}>
+        {senderRef !== null ? (
+          <GroupPostSender
+            senderRef={senderRef}
+            onOpen={(target) => openLink(hostedThreadLink(target))}
+          />
+        ) : null}
         {presentation.attribution === "t3code" ? (
           <Text
             fontSize={11}
@@ -935,13 +1190,15 @@ const UserMessage = memo(function UserMessage(props: {
         ) : presentation.attribution === "guest" ? (
           <GuestMessageName name={presentation.guestName ?? m(msg("Guest"))} />
         ) : null}
-        {props.entry.pendingMediaLabel ? (
-          <Text fontSize={14} color={theme.secondary} numberOfLines={1}>
-            {props.entry.pendingMediaLabel}
-          </Text>
-        ) : null}
-        {media.length > 0 ? (
-          <UserMessageMedia threadRef={threadRef} attachments={media} maxWidth={mediaWidth} />
+        <ReplyLines quotes={references} right={!inGroup} origins={props.origins} />
+        {media.length > 0 || pending.some(isPendingMedia) ? (
+          <UserMessageMedia
+            threadRef={threadRef}
+            messageId={message.id}
+            attachments={media}
+            pending={pending}
+            maxWidth={mediaWidth}
+          />
         ) : null}
         {fileCards?.map((attachment) => (
           <AttachmentFileCard
@@ -950,30 +1207,23 @@ const UserMessage = memo(function UserMessage(props: {
             attachment={attachment}
             maxWidth={mediaWidth}
             download
+            pending={pendingFiles.some(({ id }) => id === attachment.id)}
           />
         ))}
-        {fileCards === null &&
-        (text.length > 0 || hasAttachments || citations.length > 0 || body.quotes.length > 0) ? (
+        {fileCards === null && (text.length > 0 || hasAttachments || body.quotes.length > 0) ? (
           <View
             layout={voiceOnly ? { gap: 8 } : USER_BUBBLE_LAYOUT}
             style={voiceOnly ? undefined : styles.userBubble}
           >
             {presentation.attribution === "guest" ? <GuestBubbleTint /> : null}
-            {props.entry.pendingFileLabel ? (
-              <Text
-                layout={{ width: Math.min(FILE_CARD_WIDTH, mediaWidth - 28) }}
-                fontSize={16}
-                color={theme.userBubbleForeground}
-                numberOfLines={1}
-              >
-                {props.entry.pendingFileLabel}
-              </Text>
-            ) : null}
             {recordings.map((recording, index) => (
-              <Pressable
+              <MessageAudio
                 key={recording.id}
-                layout={{ alignSelf: "flex-start" }}
-                onPress={() =>
+                environmentId={threadRef.environmentId}
+                source={{ cachePath: recording.path }}
+                name={recording.name}
+                voiceDuration={voiceMessageDuration(recording)}
+                onOpen={() =>
                   navigation.push("ThreadAttachment", {
                     ...threadRef,
                     attachment: {
@@ -985,20 +1235,22 @@ const UserMessage = memo(function UserMessage(props: {
                     },
                   })
                 }
-              >
-                <VoiceMessage duration={voiceMessageDuration(recording)!} />
-              </Pressable>
+              />
             ))}
             <UserMessageBubbleContent
               threadRef={threadRef}
-              citations={citations}
               bubbleAttachments={bubbleAttachments}
               inlineAttachmentIds={inlineAttachmentIds}
               bubbleViews={bubbleViews}
               mediaWidth={mediaWidth}
               markdown={markdown}
+              source={written}
+              records={message.context?.records ?? NO_RECORDS}
               text={text}
-              shown={shown}
+              fold={{
+                expanded: props.expanded,
+                onToggle: () => toggleRow(foldedMessageRowId(message.id)),
+              }}
               quotes={body.quotes}
               reply={message.projectedItem}
             />
@@ -1015,27 +1267,75 @@ const UserMessage = memo(function UserMessage(props: {
           <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
             {formatMessageTime(message.createdAt)}
           </Text>
-          {copied.trim().length > 0 ? <CopyButton text={copied} /> : null}
+          {copied.trim().length > 0 ? (
+            <UserMessageCopyButton
+              text={copied}
+              environmentId={threadRef.environmentId}
+              message={message}
+            />
+          ) : null}
         </View>
       </View>
-    </View>
+    </MessageGalleryScope>
   );
 });
 
+const NO_PENDING_ATTACHMENTS: ReadonlyArray<DraftAttachment> = [];
 const noStreamingText = Atom.make<string | null>(null);
 const noThread = Atom.make(null);
 const selectThreadTitle = (shell: { readonly title: string } | null) => shell?.title.trim();
 
+function ReplyButton({ messageId, text }: { messageId: MessageId; text: string }) {
+  const { threadRef, canQuote, onQuote } = useActions();
+  const theme = useTheme();
+  const m = useMessages();
+  if (!text.trim()) return null;
+  return (
+    <Pressable
+      disabled={!canQuote}
+      accessibilityTitle={m(msg("Reply to this response"))}
+      layout={COPY_LAYOUT_30}
+      onPress={() => {
+        const citation = questionOf({ by: "captain", threadRef, messageId, text });
+        if (citation) {
+          impactHaptic();
+          onQuote(citation);
+        }
+      }}
+    >
+      <Icon name="arrowshape.turn.up.left" size={14} color={theme.iconSubtle} />
+    </Pressable>
+  );
+}
+/** What reading message `messageId` aloud needs; `markdown` once it may start from a selection. */
+function useReadAloudMessage(messageId: string, markdown: string | null) {
+  const { threadRef } = useActions();
+  const isOn = useAtomValue(
+    preferencesAtom,
+    (preferences) => preferences.readAloud.provider !== "off",
+  );
+  const windowsDrivePaths = useAtomValue(
+    serverEnvironment.configValueAtom(threadRef.environmentId),
+    (config) => config?.environment.capabilities.windowsDrivePaths,
+  );
+  const readable = canReadAloud && isOn ? markdown : null;
+  return useMemo<ReadAloudMessage>(
+    () => ({ id: readAloudId(threadRef, messageId), markdown: readable, windowsDrivePaths }),
+    [threadRef, messageId, readable, windowsDrivePaths],
+  );
+}
+
 const AssistantMessage = memo(function AssistantMessage(props: {
+  readonly origins?: readonly AnswerLink[] | undefined;
   readonly entry: Extract<ThreadFeedEntry, { type: "message" }>;
   readonly showMeta: boolean;
+  readonly failedRun: boolean;
 }) {
   const theme = useTheme();
   const m = useMessages();
   const { threadRef, workspaceRoot, canQuote, onQuote, renderTemplate } = useActions();
   const { message } = props.entry;
-  const embedWidth = useTimelineEmbedWidth();
-  const views = useState(() => new Map<string, NativeView>())[0];
+  const embedWidth = useTimelineEmbedWidth() - 2 * ANSWER_INSET;
   const itemId = message.projectedItem?.item.id;
   const liveText = useAtomValue(
     message.streaming && itemId !== undefined
@@ -1045,47 +1345,58 @@ const AssistantMessage = memo(function AssistantMessage(props: {
   const onCite = useCiteSelection(message.id);
   const text = liveText ?? message.text;
   const shownText = useMemo(() => blankCodexQuestionFences(text), [text]);
+  const readAloud = useReadAloudMessage(message.id, props.showMeta ? text : null);
   const attachments = message.attachments ?? [];
   const hasText = text.trim().length > 0;
   if (!hasText && attachments.length === 0) return null;
+  const contents = {
+    attachments,
+    text: shownText,
+    context: {
+      environmentId: threadRef.environmentId,
+      threadId: threadRef.threadId,
+      workspaceRoot: workspaceRoot ?? null,
+    },
+  };
   return (
-    <View layout={props.showMeta ? ASSISTANT_OUTER_META : ASSISTANT_OUTER_COMPACT}>
-      {hasText ? (
-        <MessageMarkdown
-          threadRef={threadRef}
-          workspaceRoot={workspaceRoot}
-          text={shownText}
-          streaming={message.streaming}
-          mediaSizes={message.mediaSizes}
-          onCite={onCite}
-          reply={message.projectedItem}
-          renderTemplate={renderTemplate}
-        />
-      ) : null}
-      {attachments.map((attachment) =>
-        isImageAttachment(attachment) ? (
-          <AttachmentImage
-            key={attachment.id}
-            threadRef={threadRef}
-            attachment={attachment}
-            gallery={attachments.filter(isImageAttachment)}
-            views={views}
-            fitWidth={embedWidth}
-            cornerRadius={14}
-            background={theme.subtle}
-          />
-        ) : (
-          <AttachmentFileCard
-            key={attachment.id}
-            threadRef={threadRef}
-            attachment={attachment}
-            maxWidth={embedWidth}
-          />
-        ),
-      )}
+    <View
+      layout={props.showMeta && !props.failedRun ? ASSISTANT_OUTER_META : ASSISTANT_OUTER_COMPACT}
+    >
+      <View>
+        <ReplyLines origins={props.origins} />
+        <MessageNeedMark threadRef={threadRef} messageId={message.id} />
+        <MessageMediaInset inset={2 * ANSWER_INSET}>
+          <MessageGalleryScope contents={contents}>
+            {hasText ? (
+              <ReadAloudMessageContext value={readAloud}>
+                <MessageMarkdown
+                  threadRef={threadRef}
+                  workspaceRoot={workspaceRoot}
+                  text={shownText}
+                  streaming={message.streaming}
+                  mediaSizes={message.mediaSizes}
+                  onCite={onCite}
+                  reply={message.projectedItem}
+                  renderTemplate={renderTemplate}
+                />
+              </ReadAloudMessageContext>
+            ) : null}
+            {attachments.length > 0 ? (
+              <AssistantAttachments
+                threadRef={threadRef}
+                attachments={attachments}
+                maxWidth={embedWidth}
+              />
+            ) : null}
+          </MessageGalleryScope>
+          <MessageThreads messageId={message.id} />
+        </MessageMediaInset>
+      </View>
       {props.showMeta ? (
         <View layout={ASSISTANT_META_LAYOUT}>
           <CopyButton text={text} size={30} />
+          <ShareResponseButton text={text} />
+          <ReplyButton messageId={message.id} text={text} />
           {canQuote && hasText ? (
             <Pressable
               onPress={() =>
@@ -1105,6 +1416,13 @@ const AssistantMessage = memo(function AssistantMessage(props: {
           ) : null}
           {message.projectedItem ? (
             <ForkButton threadRef={threadRef} projectedItem={message.projectedItem} />
+          ) : null}
+          {hasText ? (
+            <ReadAloudButton
+              id={readAloud.id}
+              text={text}
+              windowsDrivePaths={readAloud.windowsDrivePaths}
+            />
           ) : null}
           <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
             {formatMessageTime(message.updatedAt)}
@@ -1171,32 +1489,30 @@ const RunFold = memo(function RunFold(props: {
   return (
     <View layout={RUN_FOLD_OUTER}>
       <View layout={RUN_FOLD_ROW}>
-        {entry.agentsOnly ? null : (
-          <Pressable
-            onPress={() => {
-              if (!working || entry.agents) toggleFold(entry.runId, entry.deferredWorkItemIds);
-            }}
-            layout={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}
+        <Pressable
+          onPress={() => {
+            if (!working || entry.agents) toggleFold(entry.runId, entry.deferredWorkItemIds);
+          }}
+          layout={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}
+        >
+          <Text
+            {...(working ? { font: TABULAR_FONT } : {})}
+            fontSize={14}
+            fontWeight="medium"
+            color={theme.muted}
+            numberOfLines={1}
+            iosRenderer="core-text"
+            layout={FLEX_SHRINK}
           >
-            <Text
-              {...(working ? { font: TABULAR_FONT } : {})}
-              fontSize={14}
-              fontWeight="medium"
-              color={theme.muted}
-              numberOfLines={1}
-              iosRenderer="core-text"
-              layout={FLEX_SHRINK}
-            >
-              {label}
-            </Text>
-            {working && !entry.agents ? null : (
-              <Chevron expanded={entry.expanded} collapsed="right" size={13} />
-            )}
-          </Pressable>
-        )}
+            {label}
+          </Text>
+          {working && !entry.agents ? null : (
+            <Chevron expanded={entry.expanded} collapsed="right" size={13} />
+          )}
+        </Pressable>
         {agentsLink ? (
           <>
-            {!entry.agentsOnly ? <View layout={FLEX_GROW} /> : null}
+            <View layout={FLEX_GROW} />
             <Pressable
               onPress={openAgents}
               layout={{
@@ -1244,6 +1560,30 @@ const RunFold = memo(function RunFold(props: {
   );
 });
 
+/** apps/mobile's "pending-fold" row: the turn's fold slot while a sent message waits for its run. */
+export function PendingFoldRow() {
+  const theme = useTheme();
+  const styles = getTimelineThemeStyles(theme);
+  const m = useMessages();
+  return (
+    <View layout={RUN_FOLD_OUTER}>
+      <View layout={RUN_FOLD_ROW}>
+        <Text
+          fontSize={14}
+          fontWeight="medium"
+          color={theme.muted}
+          numberOfLines={1}
+          iosRenderer="core-text"
+          layout={FLEX_SHRINK}
+        >
+          {m(msg({ context: "message not yet sent" })`Pending`)}
+        </Text>
+      </View>
+      <View layout={RUN_FOLD_DIVIDER} style={styles.divider} />
+    </View>
+  );
+}
+
 const SHIMMER_SLOT = { flex: 1, flexDirection: "row", alignItems: "center", minWidth: 0 } as const;
 const SHIMMER_CONTENT = {
   flexDirection: "row",
@@ -1264,12 +1604,16 @@ function ShimmerWorkContent(props: {
   /** The tool's own image, drawn in place of `icon` once it has loaded. */
   readonly toolIcon?: ToolActivityIcon | undefined;
   readonly environmentId?: EnvironmentId;
+  /** Takes the icon's place. */
+  readonly iconNode?: ReactNode;
 }) {
   const theme = useTheme();
   const copy = (highlighted: boolean) => {
     const color = highlighted ? theme.foreground : theme.iconSubtle;
     const icon =
-      props.toolIcon && props.environmentId ? (
+      props.iconNode !== undefined ? (
+        props.iconNode
+      ) : props.toolIcon && props.environmentId ? (
         <ToolActivityIconView
           environmentId={props.environmentId}
           icon={props.toolIcon}
@@ -1317,6 +1661,7 @@ const ThinkingRow = memo(function ThinkingRow(props: {
   const liveLabel = liveText !== null ? formatLiveThoughtPreview(liveText) || undefined : undefined;
   const label =
     props.entry.providerStartingLabel ?? liveLabel ?? props.entry.label ?? m(msg("Thinking"));
+  const driver = props.entry.providerStartingDriver;
   return (
     <View
       layout={{
@@ -1332,6 +1677,9 @@ const ThinkingRow = memo(function ThinkingRow(props: {
         active
         label={label}
         icon={props.entry.waitingOnSubagents ? "robot" : "brain"}
+        {...(driver === undefined
+          ? {}
+          : { iconNode: <ProviderIcon driver={driver} size={14} opacity={0.7} /> })}
       />
     </View>
   );
@@ -1386,207 +1734,6 @@ const WorkToggle = memo(function WorkToggle(props: {
     </View>
   );
 });
-
-function detailTarget(environmentId: EnvironmentId, row: OrchestrationV2ProjectedTurnItem) {
-  return orchestrationEnvironment.turnItem({
-    environmentId,
-    input: {
-      threadId: row.sourceThreadId,
-      itemId: row.sourceItemId,
-      revision: turnItemDetailRevision(row.item),
-    },
-  });
-}
-
-// The list cell grows with its text; the tail keeps long output from taking the screen.
-const OUTPUT_TAIL_LINES = 40;
-
-function tail(text: string): string {
-  const lines = text.split("\n");
-  return lines.length <= OUTPUT_TAIL_LINES
-    ? text
-    : `…\n${lines.slice(-OUTPUT_TAIL_LINES).join("\n")}`;
-}
-
-export function DetailText(props: {
-  readonly text: string;
-  readonly tone?: "muted" | "foreground" | "danger";
-}) {
-  const theme = useTheme();
-  const color =
-    props.tone === "danger"
-      ? theme.danger
-      : props.tone === "foreground"
-        ? theme.foreground
-        : theme.muted;
-  return (
-    <Text fontSize={12} lineHeight={17} color={color}>
-      {tail(props.text)}
-    </Text>
-  );
-}
-
-type DetailResult = ReturnType<typeof detailTarget> extends Atom.Atom<infer R> ? R : never;
-
-/** Reads the row's settled detail from the server while it is open. */
-function FetchedWorkRowDetail(props: { readonly row: ThreadFeedActivity }) {
-  const { threadRef } = useActions();
-  const fetched = useAtomValue(detailTarget(threadRef.environmentId, props.row.projectedItem));
-  return <WorkRowDetail row={props.row} fetched={fetched} />;
-}
-
-/** A work row's expanded body: the call, then its full detail or fetched output (apps/mobile's). */
-function WorkRowDetail(props: {
-  readonly row: ThreadFeedActivity;
-  readonly fetched: DetailResult | null;
-  readonly liveReasoningText?: string | null;
-}) {
-  const { row } = props;
-  const m = useMessages();
-  const { threadRef, workspaceRoot } = useActions();
-  const theme = useTheme();
-  const answer = row.workEntry.questionAnswer;
-  if (answer) {
-    const questions = userInputRequestQuestions(row.projectedItem.item);
-    const { entries } = getQuestionAnswerHistory(answer, questions, m);
-    return (
-      <View layout={{ paddingLeft: 26, paddingTop: 8, paddingBottom: 4, gap: 8 }}>
-        {entries.map(({ id, question, text, attachments }) => (
-          <View key={id} layout={{ gap: 4 }}>
-            {question ? (
-              <Text fontSize={14} color={theme.muted}>
-                {question}
-              </Text>
-            ) : null}
-            {text ? (
-              <Text fontSize={14} color={theme.foreground} layout={{ marginLeft: 12 }}>
-                {text}
-              </Text>
-            ) : null}
-            {attachments.map((attachment) => (
-              <Text key={attachment.id} fontSize={14} color={theme.foreground}>
-                {attachment.name}
-              </Text>
-            ))}
-          </View>
-        ))}
-      </View>
-    );
-  }
-  const fetched = props.fetched ?? AsyncResult.initial();
-  const fetchedItem =
-    AsyncResult.isSuccess(fetched) && fetched.value !== null ? (fetched.value.item ?? null) : null;
-  const reasoning = row.projectedItem.item.type === "reasoning" ? row.projectedItem.item : null;
-  if (reasoning) {
-    const fetchedReasoning = fetchedItem?.type === "reasoning" ? fetchedItem : null;
-    const text =
-      fetchedReasoning !== null
-        ? fetchedReasoning.text
-        : (props.liveReasoningText ?? reasoning.text);
-    const status =
-      !row.fetchesDetail || fetchedReasoning !== null
-        ? null
-        : AsyncResult.isFailure(fetched)
-          ? m(msg("Couldn't load output."))
-          : AsyncResult.isSuccess(fetched)
-            ? m(msg("Output is no longer available."))
-            : m(msg("Loading output…"));
-    return (
-      <View layout={{ paddingLeft: 28, paddingTop: 4, paddingBottom: 4, gap: 6 }}>
-        {text ? (
-          <MessageMarkdown
-            threadRef={threadRef}
-            workspaceRoot={workspaceRoot}
-            text={text}
-            streaming={reasoning.streaming}
-            renderTemplate={renderArtifactTemplate}
-          />
-        ) : null}
-        {status ? <DetailText text={status} /> : null}
-      </View>
-    );
-  }
-  const isRead = toolGroupAction(row.workEntry) === "read";
-  const shown = fetchedItem ?? row.projectedItem.item;
-  const call =
-    !isRead && shown.type === "command_execution"
-      ? toolCallLines({ command: shown.input })
-      : !isRead && shown.type === "dynamic_tool"
-        ? toolCallLines({ args: shown.input })
-        : shown.type === "file_search"
-          ? toolCallLines({ args: { pattern: shown.pattern } })
-          : shown.type === "web_search"
-            ? toolCallLines({ args: { query: shown.patterns?.join(", ") } })
-            : null;
-  const fullDetail =
-    !call && !(shown.type === "notification" && row.fetchesDetail)
-      ? fetchedItem && !isRead
-        ? formatItemFullDetail(row.projectedItem, fetchedItem)
-        : row.getFullDetail()
-      : null;
-  const output =
-    shown.type === "file_search" || shown.type === "web_search"
-      ? turnItemOutputText(shown)
-      : fetchedItem
-        ? (turnItemOutputText(fetchedItem) ??
-          (fetchedItem.type === "notification"
-            ? fetchedItem.summary
-            : fullDetail
-              ? null
-              : m(msg("No output."))))
-        : AsyncResult.isFailure(fetched)
-          ? m(msg("Couldn't load output."))
-          : row.fetchesDetail
-            ? AsyncResult.isSuccess(fetched)
-              ? m(msg("Output is no longer available."))
-              : m(msg("Loading output…"))
-            : null;
-  const exitCode =
-    call && shown.type === "command_execution" && shown.exitCode ? shown.exitCode : null;
-  const lines = call
-    ? [
-        call.command,
-        ...(call.args ?? []).map(({ key, text, inlineJson }) =>
-          !inlineJson && isJsonToolText(text) ? `${key}\n${text}` : `${key} ${text}`,
-        ),
-        call.argsText,
-      ].filter((line): line is string => Boolean(line))
-    : [];
-  return (
-    <View layout={{ paddingLeft: 28, paddingTop: 2, paddingBottom: 4, gap: 6 }}>
-      {lines.map((line) => (
-        <DetailText key={line} text={line} tone="foreground" />
-      ))}
-      {fullDetail ? <DetailText text={fullDetail} /> : null}
-      {output ? <DetailText text={output} /> : null}
-      {shown.type === "command_execution" && shown.savedOutputPath !== undefined ? (
-        <CommandOutputNotice path={shown.savedOutputPath} />
-      ) : null}
-      {exitCode === null ? null : <DetailText text={`exit ${exitCode}`} tone="danger" />}
-    </View>
-  );
-}
-
-export function CommandOutputNotice({ path }: { path: string | null }) {
-  const m = useMessages();
-  const [copied, setCopied] = useState(false);
-  return (
-    <View layout={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center" }}>
-      <DetailText text={m(msg("Output truncated"))} />
-      {path ? (
-        <Button
-          tone="text"
-          label={copied ? m(msg("Copied")) : m(msg("Copy log path"))}
-          onPress={() => {
-            copyText(path);
-            setCopied(true);
-            setTimeout(() => setCopied(false), COPY_FEEDBACK_MS);
-          }}
-        />
-      ) : null}
-    </View>
-  );
-}
 
 function ErrorRow(props: { readonly row: ThreadFeedActivity }) {
   const theme = useTheme();
@@ -1652,6 +1799,7 @@ function useOpenAgentThread() {
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
   const openInspectorPreview = useThreadInspectorPreviewOpener();
   return (target: SubagentThreadTarget, title: string) => {
+    impactHaptic();
     const { environmentId, threadId, linked } = target;
     if (linked !== undefined) {
       const params = { ...linked, environmentId, threadId, title };
@@ -1690,7 +1838,7 @@ const WorkRow = memo(function WorkRow(props: {
 }) {
   const theme = useTheme();
   const m = useMessages();
-  const { copyWorkRow, toggleRow, threadRef } = useActions();
+  const { copyWorkRow, toggleRow, threadRef, workspaceRoot } = useActions();
   const { row, expanded } = props;
   const [copiedRowId, setCopiedRowId] = useState<string | null>(null);
   const copyFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1775,7 +1923,7 @@ const WorkRow = memo(function WorkRow(props: {
       onLongPress={() => {
         const cached =
           expanded && row.fetchesDetail
-            ? appAtomRegistry.get(detailTarget(threadRef.environmentId, row.projectedItem))
+            ? appAtomRegistry.get(workRowDetailAtom(threadRef.environmentId, row.projectedItem))
             : null;
         const fetchedItem =
           cached !== null && AsyncResult.isSuccess(cached) && cached.value !== null
@@ -1913,11 +2061,14 @@ const WorkRow = memo(function WorkRow(props: {
       ) : (
         header
       )}
-      {!expanded ? null : row.fetchesDetail ? (
-        <FetchedWorkRowDetail row={row} />
-      ) : (
-        <WorkRowDetail row={row} fetched={null} liveReasoningText={liveReasoningText} />
-      )}
+      {expanded ? (
+        <WorkRowDetail
+          row={row}
+          threadRef={threadRef}
+          workspaceRoot={workspaceRoot}
+          liveReasoningText={liveReasoningText}
+        />
+      ) : null}
     </View>
   );
 });
@@ -2035,6 +2186,37 @@ function AgentMark(props: {
   );
 }
 
+const AGENT_ROW_HEIGHT = 44;
+const AGENT_LIST_HEIGHT = 300;
+
+/** Past a few agents, the rows scroll in an area of their own and load as it does. */
+function AgentRows(props: {
+  readonly children: ReactNode;
+  readonly count: number;
+  readonly mounted: number;
+  readonly onEndNear: () => void;
+}) {
+  if (props.count <= AGENT_ROWS_BEFORE_SCROLL)
+    return <View layout={ACTIVITY_GROUP_END}>{props.children}</View>;
+  return (
+    <View layout={ACTIVITY_GROUP_END}>
+      <ScrollView
+        contentInsetAdjustmentBehavior="never"
+        isNestedScrollingEnabled
+        layout={{ flex: undefined, height: AGENT_LIST_HEIGHT }}
+        onScroll={({ contentOffset }) => {
+          const left = props.mounted * AGENT_ROW_HEIGHT - contentOffset.y - AGENT_LIST_HEIGHT;
+          if (left < AGENT_LIST_HEIGHT) props.onEndNear();
+        }}
+      >
+        <ScrollViewContent layout={{ height: props.mounted * AGENT_ROW_HEIGHT }}>
+          {props.children}
+        </ScrollViewContent>
+      </ScrollView>
+    </View>
+  );
+}
+
 function Subagents({
   entry,
 }: {
@@ -2049,9 +2231,17 @@ function Subagents({
     projectedItem.item.type === "subagent" ? [projectedItem.item] : [],
   );
   const reach = useLinkedThreadReach(threadRef.environmentId, agents);
+  const [mounted, setMounted] = useState(AGENT_ROWS_PAGE);
+  // In launch order: this scroll view cannot hold its place if a finished agent moved down.
+  const rows = agents.slice(0, mounted);
   return (
-    <View layout={ACTIVITY_GROUP_END}>
-      {agents.map((agent) => {
+    <AgentRows
+      key={entry.id}
+      count={agents.length}
+      mounted={rows.length}
+      onEndNear={() => setMounted(rows.length + AGENT_ROWS_PAGE)}
+    >
+      {rows.map((agent) => {
         const target = subagentThreadTarget(
           agent,
           threadRef.environmentId,
@@ -2101,7 +2291,7 @@ function Subagents({
           </Text>
         </Pressable>
       ) : null}
-    </View>
+    </AgentRows>
   );
 }
 
@@ -2141,7 +2331,6 @@ const ActivityGroup = memo(function ActivityGroup(props: {
   readonly entry: Extract<ThreadFeedEntry, { type: "activity-group" }>;
 }) {
   const { entry } = props;
-  const m = useMessages();
   const { threadRef } = useActions();
   const first = entry.activities[0];
   if (first === undefined) return null;
@@ -2169,17 +2358,9 @@ const ActivityGroup = memo(function ActivityGroup(props: {
     return <Subagents entry={entry} />;
   }
   if (isContextCompactionActivityGroup(entry)) {
-    const failure =
-      item.type === "compaction" && item.status === "failed" ? item.summary?.trim() : undefined;
     return (
       <ContextDivider
-        label={
-          failure
-            ? `${first.summary} · ${failure}`
-            : props.row.compactionActive
-              ? m(msg("Compacting context"))
-              : first.summary
-        }
+        label={props.row.compactionLabel ?? first.summary}
         failed={item.status === "failed"}
         active={props.row.compactionActive}
       />
@@ -2207,23 +2388,100 @@ export const TimelineEntry = memo(function TimelineEntry(props: { readonly row: 
   );
 });
 
+function WaitingMessageActions({ message }: { message: PendingSend }) {
+  const sending = useAtomValue(dispatchingMessageAtom(message.messageId));
+  const m = useMessages();
+  const theme = useTheme();
+  return (
+    <View
+      layout={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "flex-end",
+        paddingRight: 16,
+        gap: 10,
+      }}
+    >
+      <Icon name="clock" size={12} color={theme.secondary} />
+      <Text fontSize={12} color={theme.secondary}>
+        {sending ? m(msg("Sending…")) : m(msg("Waiting to send"))}
+      </Text>
+      {sending ? null : (
+        <Pressable
+          accessibilityTitle={m(msg("Edit waiting message"))}
+          onPress={() => void editPendingMessage(message)}
+          layout={{ height: 44, minWidth: 44, justifyContent: "center" }}
+        >
+          <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
+            {m(msg("Edit"))}
+          </Text>
+        </Pressable>
+      )}
+    </View>
+  );
+}
+function OpeningOrMessage(props: {
+  readonly entry: Extract<TimelineRow["entry"], { type: "message" }>;
+  readonly children: ReactNode;
+}) {
+  const { threadRef } = useActions();
+  const { message } = props.entry;
+  return isWorkflowScriptMessage(message) ? (
+    <WorkflowOpening threadRef={threadRef} messageId={message.id}>
+      {props.children}
+    </WorkflowOpening>
+  ) : (
+    props.children
+  );
+}
 function TimelineEntryContent(props: { readonly row: TimelineRow }) {
   const { entry } = props.row;
   switch (entry.type) {
     case "message":
       if (entry.message.role !== "user") {
-        return <AssistantMessage entry={entry} showMeta={props.row.showAssistantMeta} />;
-      }
-      if (isAutomationMessage(entry.message)) {
         return (
-          <AutomationMessage
+          <AssistantMessage
+            origins={props.row.origins}
             entry={entry}
-            expanded={props.row.expandedRowIds.includes(automationRowId(entry.message.id))}
-            continuesSteer={props.row.continuesSteer === true}
+            showMeta={props.row.showAssistantMeta}
+            failedRun={props.row.failedRun === true}
           />
         );
       }
-      return <UserMessage entry={entry} continuesSteer={props.row.continuesSteer === true} />;
+      if (props.row.compactionLabel !== undefined) {
+        return (
+          <ContextDivider
+            label={props.row.compactionLabel}
+            failed={false}
+            active={props.row.compactionActive}
+          />
+        );
+      }
+      return (
+        <View>
+          {isFoldedMessage(entry.message) ? (
+            <FoldedMessage
+              entry={entry}
+              expanded={props.row.expandedRowIds.includes(foldedMessageRowId(entry.message.id))}
+              continuesSteer={props.row.continuesSteer === true}
+            />
+          ) : (
+            <OpeningOrMessage entry={entry}>
+              <UserMessage
+                origins={props.row.origins}
+                entry={entry}
+                expanded={props.row.expandedRowIds.includes(foldedMessageRowId(entry.message.id))}
+                continuesSteer={props.row.continuesSteer === true}
+              />
+            </OpeningOrMessage>
+          )}
+          {entry.waiting ? (
+            <WaitingMessageActions message={entry.waiting} />
+          ) : (
+            <MessageThreads messageId={entry.message.id} inset={16} />
+          )}
+        </View>
+      );
     case "run-fold":
       return (
         <RunFold
@@ -2239,7 +2497,7 @@ function TimelineEntryContent(props: { readonly row: TimelineRow }) {
     case "activity-group":
       return <ActivityGroup row={props.row} entry={entry} />;
     case "sent-message":
-      return <SentMessageEntry itemId={entry.itemId} text={entry.text} />;
+      return <SentMessageEntry entry={entry} origins={props.row.origins} />;
     case "viewed-images":
       return <ViewedImagesEntry images={entry.images} />;
     case "html-render":
@@ -2251,32 +2509,95 @@ function TimelineEntryContent(props: { readonly row: TimelineRow }) {
   }
 }
 
-function SentMessageEntry(props: { readonly itemId: string; readonly text: string }) {
-  const theme = useTheme();
-  const { threadRef, workspaceRoot, canQuote, onQuote, renderTemplate } = useActions();
-  const m = useMessages();
-  const onCite = useCiteSelection(MessageId.make(props.itemId));
-  const hasText = props.text.trim().length > 0;
+function MessageThreads(props: {
+  readonly messageId: MessageId;
+  /** Space on either side, where the message leaves none. */
+  readonly inset?: number;
+}) {
+  const { threadRef } = useActions();
+  const openAgentThread = useOpenAgentThread();
   return (
-    <View layout={SENT_MESSAGE_OUTER}>
-      <MessageMarkdown
-        threadRef={threadRef}
-        workspaceRoot={workspaceRoot}
-        onCite={onCite}
-        text={props.text}
-        renderTemplate={renderTemplate}
-      />
+    <CaptainMessageThreads
+      captainRef={threadRef}
+      anchor={props.messageId}
+      inset={props.inset ?? 0}
+      onOpen={openAgentThread}
+    />
+  );
+}
+
+function SentMessageEntry(props: {
+  readonly origins?: readonly AnswerLink[] | undefined;
+  readonly entry: Extract<ThreadFeedEntry, { type: "sent-message" }>;
+}) {
+  const theme = useTheme();
+  const {
+    threadRef,
+    workspaceRoot,
+    canQuote,
+    canQuoteBase,
+    onQuote,
+    renderTemplate,
+    sentMessagesAreReplies,
+  } = useActions();
+  const m = useMessages();
+  const openAgentThread = useOpenAgentThread();
+  const { text, createdAt } = props.entry;
+  const messageId = MessageId.make(props.entry.itemId);
+  const onCite = useCiteSelection(messageId);
+  const hasText = text.trim().length > 0;
+  const readAloud = useReadAloudMessage(
+    props.entry.itemId,
+    sentMessagesAreReplies && hasText ? text : null,
+  );
+  return (
+    <View layout={sentMessagesAreReplies ? ASSISTANT_OUTER_META : SENT_MESSAGE_OUTER}>
+      <View>
+        <ReplyLines origins={props.origins} />
+        <MessageNeedMark threadRef={threadRef} messageId={messageId} />
+        <MessageMediaInset inset={2 * ANSWER_INSET}>
+          <ReadAloudMessageContext value={sentMessagesAreReplies ? readAloud : null}>
+            <MessageMarkdown
+              threadRef={threadRef}
+              workspaceRoot={workspaceRoot}
+              onCite={onCite}
+              text={text}
+              identity={props.entry.itemId}
+              renderTemplate={renderTemplate}
+            />
+          </ReadAloudMessageContext>
+          {props.entry.page === undefined ? null : (
+            <View layout={PAGE_IN_ANSWER}>
+              <TimelineHtmlRender
+                inMessage
+                canQuote={canQuote}
+                citeItemId={canQuoteBase ? props.entry.itemId : undefined}
+                environmentId={threadRef.environmentId}
+                threadId={threadRef.threadId}
+                render={props.entry.page}
+              />
+            </View>
+          )}
+          <CaptainMessageThreads
+            captainRef={threadRef}
+            anchor={props.entry.itemId}
+            onOpen={openAgentThread}
+          />
+        </MessageMediaInset>
+      </View>
       {hasText ? (
         <View layout={ASSISTANT_META_LAYOUT}>
-          <CopyButton text={props.text} size={30} />
+          <CopyButton text={text} size={30} />
+          {sentMessagesAreReplies ? <ShareResponseButton text={text} /> : null}
+          <ReplyButton messageId={messageId} text={text} />
           {canQuote ? (
             <Pressable
               onPress={() =>
                 openQuoteAssistantMessageSheet({
                   environmentId: threadRef.environmentId,
                   threadId: threadRef.threadId,
-                  messageId: MessageId.make(props.itemId),
-                  markdown: props.text,
+                  messageId,
+                  markdown: text,
                   onCite: onQuote,
                 })
               }
@@ -2285,6 +2606,18 @@ function SentMessageEntry(props: { readonly itemId: string; readonly text: strin
             >
               <Icon name="text.bubble" size={13} color={theme.iconSubtle} />
             </Pressable>
+          ) : null}
+          {sentMessagesAreReplies ? (
+            <>
+              <ReadAloudButton
+                id={readAloud.id}
+                text={text}
+                windowsDrivePaths={readAloud.windowsDrivePaths}
+              />
+              <Text fontSize={12} fontWeight="medium" color={theme.secondary}>
+                {formatMessageTime(createdAt)}
+              </Text>
+            </>
           ) : null}
         </View>
       ) : null}
@@ -2336,6 +2669,30 @@ function McpAppEntry(props: { readonly entry: Extract<ThreadFeedEntry, { type: "
   );
 }
 
+/** Closes a captain's chat when its turn ended without an answer: its own work stays hidden. */
+export function CaptainUnansweredRow() {
+  const theme = useTheme();
+  const m = useMessages();
+  return (
+    <View
+      layout={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+        paddingLeft: 16,
+        paddingRight: 16,
+        paddingTop: 4,
+        paddingBottom: 12,
+      }}
+    >
+      <Icon name="exclamationmark.circle" size={13} color={theme.iconSubtle} />
+      <Text fontSize={12} fontWeight="medium" color={theme.muted} numberOfLines={1}>
+        {m(CAPTAIN_UNANSWERED_MESSAGE)}
+      </Text>
+    </View>
+  );
+}
+
 /** Pending guest message row rendered at the bottom of the feed with attachments. */
 export function PendingGuestMessageRow(props: {
   readonly guestName: string;
@@ -2355,7 +2712,12 @@ export function PendingGuestMessageRow(props: {
         return (
           <View layout={{ gap: 6, alignItems: "flex-end" }}>
             {media.length > 0 ? (
-              <UserMessageMedia threadRef={threadRef} attachments={media} maxWidth={mediaWidth} />
+              <UserMessageMedia
+                threadRef={threadRef}
+                messageId={props.message.id}
+                attachments={media}
+                maxWidth={mediaWidth}
+              />
             ) : null}
             {attachments
               .filter((attachment) => !isMediaAttachment(attachment))
@@ -2385,17 +2747,12 @@ export function LoadEarlier(props: {
   const { loadEarlier } = useActions();
   return (
     <View layout={{ alignItems: "center", gap: 6, paddingTop: 8, paddingBottom: 12 }}>
-      {props.hasMore ? (
-        <View>
-          <Button
-            label={
-              props.loading ? m(msg("Loading earlier activity…")) : m(msg("Load earlier activity"))
-            }
-            icon="chevron.up"
-            disabled={props.loading}
-            onPress={loadEarlier}
-          />
-        </View>
+      {props.loading ? (
+        <Text fontSize={12} color={theme.iconSubtle}>
+          {m(msg("Loading earlier activity…"))}
+        </Text>
+      ) : props.hasMore && props.error ? (
+        <Button label={m(msg("Try again"))} icon="chevron.up" onPress={loadEarlier} />
       ) : null}
       {props.error === null ? null : (
         <Text fontSize={12} color={theme.iconSubtle} textAlign="center">

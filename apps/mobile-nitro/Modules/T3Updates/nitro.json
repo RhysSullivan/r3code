@@ -1,0 +1,12 @@
+{
+  "environment": "bare",
+  "cxxNamespace": ["app", "t3updates"],
+  "apple": {
+    "moduleName": "T3Updates"
+  },
+  "android": {
+    "namespace": ["app", "t3updates"],
+    "cxxLibName": "T3Updates"
+  },
+  "ignorePaths": ["**/node_modules", "**/.build", "**/.swiftpm"]
+}

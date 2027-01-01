@@ -519,6 +519,11 @@ function FiltersRow(props: Rows["filters"]) {
 function FilesMore(props: Rows["filesMore"]) {
   const m = useMessages();
   const { loadMoreFiles } = useScreenActions();
+  // The native List mounts this cell as it nears the viewport, under a new key per page.
+  useEffect(() => {
+    loadMoreFiles();
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- once per mounted footer, not per render
+  }, []);
   return <TextButton label={m(msg("Load more files"))} busy={props.busy} onPress={loadMoreFiles} />;
 }
 
@@ -974,7 +979,11 @@ export function PullRequestScreen() {
             data: { file, viewed: viewed.isViewed(file.path) },
           });
         if (diff.nextCursor !== null)
-          items.push({ type: "filesMore", key: "files-more", data: { busy: diff.pending } });
+          items.push({
+            type: "filesMore",
+            key: `files-more:${diff.nextCursor}`,
+            data: { busy: diff.pending },
+          });
       } else {
         items.push({
           type: "filesHeading",

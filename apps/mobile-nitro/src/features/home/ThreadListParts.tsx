@@ -1,7 +1,6 @@
 import type { HomeProjectScope } from "@t3tools/client-runtime/state/home-project-scopes";
 import { groupIconFallbacks } from "@t3tools/client-runtime/state/project-grouping";
 import {
-  THREAD_LIST_SETTLED_PAGE_COUNT,
   resolveThreadListSnoozeMenuSelection,
   resolveThreadListSnoozePresets,
   type ProjectFolderDot,
@@ -18,7 +17,7 @@ import { msg, plural, part } from "gt-i18n";
 import { useNavigation, type StackNavigationProp } from "nitro-ui-navigation";
 import type { DetailRoutes } from "../../routes.ts";
 import { Platform } from "nitro-ui-core";
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import { Text, View } from "nitro-ui-renderer";
 
 import { useMessages } from "../../i18n/messages.ts";
@@ -93,7 +92,7 @@ export function ShelfHeader(props: {
   );
 }
 
-const FOLDER_DOT_COLOR: Record<ProjectFolderDot, (theme: Theme) => string> = {
+export const FOLDER_DOT_COLOR: Record<ProjectFolderDot, (theme: Theme) => string> = {
   attention: (theme) => theme.warningForeground,
   failed: (theme) => theme.danger,
   unread: (theme) => theme.online,
@@ -544,22 +543,29 @@ export function ProjectFolderMoreRow(props: {
   );
 }
 
-/** apps/mobile's ThreadListShowMoreRow under the Settled shelf: the next page of settled rows. */
+/**
+ * apps/mobile's ThreadListShowMoreRow under the Settled shelf. The native List mounts this cell as
+ * it nears the viewport, which loads the next page; give it a new key per page.
+ */
 export function ShowMoreRow(props: {
-  readonly hiddenCount: number;
   /** Older settled threads are loading, or their last read failed. */
   readonly state?: "loading" | "failed" | undefined;
-  readonly onPress: () => void;
+  readonly onLoad: () => void;
+  readonly onRetry: () => void;
   readonly sidebarPane?: boolean;
 }) {
   const theme = useTheme();
   const m = useMessages();
   const color = props.sidebarPane === true ? theme.drawerForegroundMuted : theme.muted;
-  const count = Math.min(props.hiddenCount, THREAD_LIST_SETTLED_PAGE_COUNT);
+  useEffect(() => {
+    props.onLoad();
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- once per mounted footer, not per render
+  }, []);
+  if (props.state === undefined) return <View layout={{ height: 36 }} />;
   return (
     <Pressable
       onPress={() => {
-        if (props.state !== "loading") props.onPress();
+        if (props.state === "failed") props.onRetry();
       }}
       layout={{
         flexDirection: "row",
@@ -570,15 +576,10 @@ export function ShowMoreRow(props: {
         paddingRight: props.sidebarPane === true ? SIDEBAR_EDGE_INSET : 20,
       }}
     >
-      <Icon name="chevron.down" size={14} color={color} />
       <Text fontSize={14} color={color} layout={{ flex: 1 }}>
         {props.state === "loading"
           ? m(msg({ context: "older threads are loading" })`Loading`)
-          : props.state === "failed"
-            ? m(msg`Could not load older threads. Retry`)
-            : m(
-                msg`${plural({ count }, { one: part`Show ${{ count }} more`, other: part`Show ${{ count }} more` })}`,
-              )}
+          : m(msg`Could not load older threads. Retry`)}
       </Text>
     </Pressable>
   );

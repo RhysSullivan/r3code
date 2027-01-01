@@ -319,6 +319,7 @@ export function DevicePreviewScreen(props?: { readonly inspector?: DevicePreview
           {inputConnected ? (
             <Pressable
               onPress={() => setControlsVisible(false)}
+              accessibilityTitle={m(msg("Hide device controls"))}
               layout={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}
               style={{ background: "rgba(0,0,0,0.3)" }}
             />
@@ -334,7 +335,13 @@ export function DevicePreviewScreen(props?: { readonly inspector?: DevicePreview
               cornerRadius={28}
               layout={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 6 }}
             >
-              <RoundButton icon="xmark" ink={ink} scheme={scheme} onPress={onClose} />
+              <RoundButton
+                icon="xmark"
+                ink={ink}
+                scheme={scheme}
+                label={m(msg("Close device preview"))}
+                onPress={onClose}
+              />
               <Text
                 fontSize={15}
                 fontWeight="medium"
@@ -349,6 +356,7 @@ export function DevicePreviewScreen(props?: { readonly inspector?: DevicePreview
               {inspector !== undefined ? (
                 <RoundButton
                   icon="arrow.up.left.and.arrow.down.right"
+                  label={m(msg("Maximize device"))}
                   ink={ink}
                   scheme={scheme}
                   onPress={() => inspector.onMaximize(preview?.key ?? selectedKey)}
@@ -356,6 +364,7 @@ export function DevicePreviewScreen(props?: { readonly inspector?: DevicePreview
               ) : null}
               <RoundButton
                 icon="house"
+                label={m(msg({ context: "device home button" })`Home`)}
                 ink={inputConnected ? ink : theme.muted}
                 scheme={scheme}
                 onPress={inputConnected ? () => streamRef.current?.home() : undefined}
@@ -382,9 +391,16 @@ export function DevicePreviewScreen(props?: { readonly inspector?: DevicePreview
             cornerRadius={28}
             layout={{ flexDirection: "row", alignItems: "center", gap: 6, padding: 6 }}
           >
-            <RoundButton icon="xmark" ink={ink} scheme={scheme} onPress={onClose} />
+            <RoundButton
+              icon="xmark"
+              ink={ink}
+              scheme={scheme}
+              label={m(msg("Close device preview"))}
+              onPress={onClose}
+            />
             <RoundButton
               icon="chevron.down"
+              label={m(msg("Show device controls"))}
               ink={ink}
               scheme={scheme}
               onPress={() => setControlsVisible(true)}

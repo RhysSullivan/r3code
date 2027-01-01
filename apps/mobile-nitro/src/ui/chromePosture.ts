@@ -15,7 +15,8 @@ const listeners = new Set<() => void>();
 let currentPosture: IOSChromePosture | null = null;
 let subscribedNative = false;
 
-function readInitialPosture(): IOSChromePosture {
+/** As it is right now, for what happens while the phone turns or folds. */
+export function readIOSChromePosture(): IOSChromePosture {
   if (Platform.OS !== "ios") return "phone";
   try {
     return parseIOSChromePosture(getChromePosture());
@@ -26,7 +27,7 @@ function readInitialPosture(): IOSChromePosture {
 
 function getSnapshot(): IOSChromePosture {
   if (currentPosture === null) {
-    currentPosture = readInitialPosture();
+    currentPosture = readIOSChromePosture();
   }
   return currentPosture;
 }

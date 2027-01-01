@@ -62,6 +62,25 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) NSString *citationText;
 @property (nonatomic, copy, nullable) NSString *citeLabel;
 @property (nonatomic, copy, nullable) void (^onCite)(NSString *text, double start, double end);
+/** Tints behind parts of the shown text: `[{ start, end, color, radius, padding? }]`, offsets as in `renderedTextJSON`. */
+- (void)applyHighlightsJSON:(NSString *)json NS_SWIFT_NAME(applyHighlightsJSON(_:));
+/** The shown text and its blocks: `{ text, blocks: [{ start, end, kind }] }`, kind `text`, `code` or `table`. */
+@property (nonatomic, readonly) NSString *renderedTextJSON;
+/** The last highlight's place in the content of the outermost scroll view, when it moves. */
+@property (nonatomic, copy, nullable) void (^onHighlightLayout)(double y, double height);
+/** Plain text tapped while nothing was selected: the text of its block and the place in it. */
+@property (nonatomic, copy, nullable) void (^onTextPress)(NSString *text, double index);
+/** Adds an item with this label to the menu of selected text. */
+@property (nonatomic, copy, nullable) NSString *readFromSelectionLabel;
+/** That item chosen: the selected text and where it starts in its block. */
+@property (nonatomic, copy, nullable) void (^onReadFromSelection)(NSString *text, double start);
+/** Selected text was copied, `format` being `plain`, `markdown` or `imageUrls`. */
+@property (nonatomic, copy, nullable) void (^onSelectionCopy)(NSString *text, NSString *format);
+/**
+ * Colours for fences inside lists and quotes that the renderer has none for:
+ * `[{ code, tokens: [{ start, end, color }] }]`.
+ */
+- (void)applyNestedCodeJSON:(NSString *)json NS_SWIFT_NAME(applyNestedCodeJSON(_:));
 /** A link tapped or opened from its menu; without it, web links open in Safari. */
 @property (nonatomic, copy, nullable) void (^onLinkPress)(NSString *url);
 /** An item of a link's own menu (`applyLinkMenusJSON:`) chosen, by its id. */

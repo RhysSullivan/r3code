@@ -11,6 +11,7 @@ import { type StackNavigationProp, useNavigation } from "nitro-ui-navigation";
 import { openUrl } from "../../platform/native.ts";
 import type { DetailRoutes } from "../../routes.ts";
 import { useWorkflowThreadTarget, type WorkflowThreadOpen } from "./WorkflowStepCard.tsx";
+import { openForgePage } from "../../navigation/forgePages.ts";
 
 /** What a subject is called in one line: its label, then its title when that says more. */
 export function workflowSubjectLine(subject: WorkflowRunSubject): string {
@@ -50,7 +51,7 @@ export function useWorkflowSubjectOpener(environmentId: EnvironmentId) {
     const issue = workflowReferenceIssue(subject);
     if (issue !== null) {
       return () =>
-        navigation.push("Issue", {
+        openForgePage(navigation, "Issue", {
           environmentId,
           projectId: issue.projectId,
           tracker: issue.tracker,
@@ -64,7 +65,7 @@ export function useWorkflowSubjectOpener(environmentId: EnvironmentId) {
     const pullRequest = workflowReferencePullRequest(subject);
     if (pullRequest !== null) {
       return () =>
-        navigation.push("PullRequest", {
+        openForgePage(navigation, "PullRequest", {
           environmentId,
           projectId: pullRequest.projectId,
           repository: pullRequest.repository,

@@ -2,7 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { PreviewSessionSnapshot } from "@t3tools/contracts/preview";
 import { previewPdfAssetUrl } from "@t3tools/shared/preview";
-import { useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import { View } from "nitro-ui-renderer";
 
 import { useThreadServerBrowserTabs } from "../../state/preview.ts";
@@ -30,6 +30,7 @@ export function ThreadBrowserFloat(props: {
   // Read here rather than by the thread screen, so a list read re-renders only the float.
   const { tabs, loaded } = useThreadServerBrowserTabs(props);
   const [tabId, setTabId] = useState<string | null>(null);
+  const [heldTabId, setHeldTabId] = useState<string | null>(null);
   // The reveal requests already seen, so only a tab revealed after the first list pops the player.
   const [seen, setSeen] = useState<{
     readonly tabs: ReadonlyArray<PreviewSessionSnapshot>;
@@ -38,11 +39,17 @@ export function ThreadBrowserFloat(props: {
   if (loaded && seen?.tabs !== tabs) {
     setSeen({ tabs, reveals: new Map(tabs.map((tab) => [tab.tabId, tab.revealRequest?.id])) });
     const previous = seen?.reveals;
+    // One that waits for the user opens where they can act, also when they only now come here.
+    const held = tabs.findLast(
+      (tab) => tab.userHold !== undefined && !previous?.has(tab.tabId) && tab.tabId !== heldTabId,
+    );
+    if (held !== undefined) setHeldTabId(held.tabId);
     const opened =
       previous === undefined
         ? undefined
         : tabs.findLast(
             (tab) =>
+              tab.userHold === undefined &&
               tab.reveal === true &&
               (tab.revealRequest
                 ? previous.get(tab.tabId) !== tab.revealRequest.id
@@ -50,6 +57,11 @@ export function ThreadBrowserFloat(props: {
           );
     if (opened !== undefined) setTabId(opened.tabId);
   }
+  const showHeld = useEffectEvent((held: string) => props.onOpen(held));
+  // Navigation is outside React; each held tab opens once.
+  useEffect(() => {
+    if (heldTabId !== null) showHeld(heldTabId);
+  }, [heldTabId]);
   const focused = useIsFocused();
   const foreground = useAppForeground();
   const tab = tabs.find((entry) => entry.tabId === tabId) ?? null;

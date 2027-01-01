@@ -64,6 +64,18 @@ function ReplyComposer(props: {
   );
 }
 
+/** The native List mounts this cell as it nears the viewport, under a new key per page. */
+function MoreReplies(props: { readonly busy: boolean; readonly onLoad: () => void }) {
+  const m = useMessages();
+  useEffect(() => {
+    props.onLoad();
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- once per mounted footer, not per render
+  }, []);
+  return (
+    <TextButton label={m(msg("Load more replies"))} busy={props.busy} onPress={props.onLoad} />
+  );
+}
+
 /** apps/mobile's PullRequestDiscussionScreen: one review thread, its replies, and resolve. */
 export function PullRequestDiscussionScreen() {
   const theme = useTheme();
@@ -254,10 +266,8 @@ export function PullRequestDiscussionScreen() {
   }
   if (nextCursor) {
     blocks.push({
-      key: "more",
-      node: (
-        <TextButton label={m(msg("Load more replies"))} busy={busy} onPress={() => void more()} />
-      ),
+      key: `more:${nextCursor}`,
+      node: <MoreReplies busy={busy} onLoad={() => void more()} />,
     });
   }
   blocks.push({

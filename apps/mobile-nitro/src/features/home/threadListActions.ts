@@ -31,6 +31,7 @@ import {
   getPendingThreadOrder,
   threadDropBusyAtom,
 } from "../../state/threadOrder.ts";
+import { clearThreadDrafts } from "../../state/threadDrafts.ts";
 import {
   environmentThreadShells,
   showLatestThreadRows,
@@ -185,6 +186,9 @@ async function executeAction(
       return false;
     }
     options.onSucceeded?.(result.value);
+    if (action === "delete") {
+      void clearThreadDrafts({ environmentId: thread.environmentId, threadId: thread.id });
+    }
     if (action === "archive" || action === "delete") {
       for (const kind of ["settle", "snooze", "pin"]) ThreadUndo.invalidate(kind, key);
     }
@@ -1612,6 +1616,7 @@ export async function confirmDeleteThreads(
           return;
         }
         for (const kind of ["settle", "snooze", "pin"]) ThreadUndo.invalidate(kind, key);
+        void clearThreadDrafts({ environmentId: thread.environmentId, threadId: thread.id });
         deletedKeys.add(key);
       }),
     );

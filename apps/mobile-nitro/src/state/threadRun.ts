@@ -1,3 +1,10 @@
+import { revealWaitingEdit } from "@t3tools/client-runtime/state/queued-edit-draft-key";
+import {
+  keptQueuedEditAttachments as keepAttachments,
+  referencedComposerContext,
+  resolveQueuedEditPayload,
+} from "@t3tools/client-runtime/state/queued-message";
+import { closeReply, shownDraftKey, shownDraftKeyAtom } from "./openReply.ts";
 import { useAtomValue } from "@effect/atom-react";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/models";
 import {
@@ -5,7 +12,6 @@ import {
   makeQueuedRunsAtom,
   pinnedQueuedEditModel,
   resolveQueuedEditExit,
-  withoutRemovedScreenshots,
 } from "@t3tools/client-runtime/queued-run-edit";
 import { resumeThread } from "@t3tools/client-runtime/state/resume-thread";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
@@ -45,7 +51,7 @@ import { msg } from "gt-i18n";
 import { useMemo } from "react";
 
 import { armLiveActivityForLocalWork } from "../features/notifications/pushRegistration.ts";
-import { inlineReferencedAttachmentIds } from "../features/thread/userMessageText.ts";
+
 import { globalVoiceSession } from "../features/voice/voiceSession.ts";
 import { m as mNow } from "../i18n/messages.ts";
 import { randomUUID } from "../platform/native.ts";
@@ -62,7 +68,9 @@ import {
   uploadAttachmentsForSend,
 } from "./composerAttachments.ts";
 import {
+  appendComposerDraft,
   clearComposerDraft,
+  type ComposerDraft,
   composerDraftsAtom,
   composerDraftsReadyAtom,
   isEmptyComposerDraft,
@@ -98,6 +106,7 @@ const threadKey = (ref: ThreadRef) => `${ref.environmentId}:${ref.threadId}`;
 /** What the composer offers while a thread works or waits: Stop, Steer, Resume and the queue. */
 export interface ThreadRunControls {
   readonly busy: boolean;
+  readonly setupRunning: boolean;
   readonly interruptibleRunId: RunId | null;
   readonly canSteer: boolean;
   readonly canResume: boolean;
@@ -106,6 +115,7 @@ export interface ThreadRunControls {
 
 const IDLE: ThreadRunControls = {
   busy: false,
+  setupRunning: false,
   interruptibleRunId: null,
   canSteer: false,
   canResume: false,
@@ -126,6 +136,10 @@ export function useThreadRunControls(ref: ThreadRef): ThreadRunControls {
       const activeRunId = busy ? (runtime?.activeRunId ?? null) : null;
       return {
         busy,
+        setupRunning:
+          runtime?.status === "preparing" ||
+          runtime?.status === "starting" ||
+          projection.runs.some((run) => run.status === "preparing" || run.status === "starting"),
         interruptibleRunId: threadRuntimeHasInterruptibleRun(runtime)
           ? (runtime?.activeRunId ?? null)
           : null,
@@ -281,7 +295,9 @@ const queuedRunEdits = makeQueuedRunEditStore<QueuedRunEdit>({
 
 const NO_EDIT = Atom.make<QueuedRunEdit | null>(null);
 const editAtomFamily = Atom.family((key: string) =>
-  Atom.make((get) => get(queuedRunEdits.atom)[key] ?? null),
+  Atom.make((get) =>
+    get(shownDraftKeyAtom(key)) === key ? (get(queuedRunEdits.atom)[key] ?? null) : null,
+  ),
 );
 const savingAtomFamily = Atom.family((key: string) =>
   Atom.make((get) => key in get(queuedRunEdits.savingAtom)),
@@ -328,7 +344,9 @@ export function useQueuedRunEditSaving(ref: ThreadRef): boolean {
 export function composerDraftKey(ref: ThreadRef): string {
   const key = threadKey(ref);
   const edit = queuedRunEdits.get(key);
-  return edit === null ? key : queuedEditDraftKey(key, edit.runId);
+  return edit === null || shownDraftKey(key) !== key
+    ? shownDraftKey(key)
+    : queuedEditDraftKey(key, edit.runId);
 }
 
 /** `text` without the chips of the queued message's attachments that `dropped` picks. */
@@ -347,32 +365,9 @@ function withoutAttachmentChips(
   );
 }
 
-// The composer reads the kept list on every keystroke; the edit's own text never changes.
-const startedChipIds = new WeakMap<QueuedRunEdit, ReadonlySet<string>>();
-
-/**
- * A server file that had a chip in the original text is dropped while the draft holds no chip for
- * it, and kept again once one is back. Images outlive their chips, as on web and in apps/mobile.
- */
-export function keptQueuedEditAttachments(
-  edit: QueuedRunEdit,
-  text: string,
-): ReadonlyArray<ChatAttachment> {
-  let started = startedChipIds.get(edit);
-  if (started === undefined) {
-    started = inlineReferencedAttachmentIds({ text: edit.originalText, context: edit.context });
-    startedChipIds.set(edit, started);
-  }
-  if (started.size === 0) return edit.existingAttachments;
-  const live = inlineReferencedAttachmentIds({ text, context: edit.context });
-  const kept = edit.existingAttachments.filter(
-    (attachment) =>
-      attachment.type !== "file" || !started.has(attachment.id) || live.has(attachment.id),
-  );
-  // Keep the array identity while nothing is dropped so the strip sees no change.
-  return kept.length === edit.existingAttachments.length ? edit.existingAttachments : kept;
+export function keptQueuedEditAttachments(edit: QueuedRunEdit, text: string) {
+  return keepAttachments(edit, referencedComposerContext(text, edit.context));
 }
-
 export function readQueuedEditAttachmentCount(ref: ThreadRef, draftKey: string): number {
   const key = threadKey(ref);
   const edit = queuedRunEdits.get(key);
@@ -489,9 +484,11 @@ export function installMovedThreadDrafts(): () => void {
 export function beginQueuedRunEdit(ref: ThreadRef, edit: QueuedRunEdit) {
   const key = threadKey(ref);
   if (isQueuedRunEditSaving(ref)) return;
+  const previous = queuedRunEdits.get(key);
+  if (revealWaitingEdit(shownDraftKey(key) !== key, previous !== null, closeReply)) return;
   // Only Save or Cancel ends an edit, so asking again, from its own row or another message's,
   // keeps what was typed and attached.
-  if (queuedRunEdits.get(key) !== null) return;
+  if (previous !== null) return;
   globalVoiceSession.cancel(key);
   clearQueuedEditExitNotice(ref);
   discardEditDraft(ref, edit.runId);
@@ -532,7 +529,8 @@ export function endQueuedRunEdit(ref: ThreadRef) {
 export function selectComposerModel(ref: ThreadRef, modelSelection: ModelSelection) {
   if (isQueuedRunEditSaving(ref)) return;
   const key = threadKey(ref);
-  if (queuedRunEdits.get(key) === null) selectThreadModel(ref, modelSelection);
+  if (shownDraftKey(key) !== key || queuedRunEdits.get(key) === null)
+    selectThreadModel(ref, modelSelection);
   else queuedRunEdits.update(key, (edit) => ({ ...edit, pickedModel: modelSelection }));
 }
 
@@ -559,13 +557,15 @@ export function removeQueuedRunEditAttachment(ref: ThreadRef, attachmentId: stri
 /**
  * Saves the composer's text over the queued message, its kept attachments followed by `added`,
  * with the mentions the composer sent, then drops the edit's draft; resolves an error to show, or
- * null.
+ * null. `later` was typed behind that text after Send was pressed: it stays in the edit while that is
+ * open and goes to the thread's draft with its end.
  */
 export async function saveQueuedRunEdit(
   ref: ThreadRef,
   text: string,
   added: ReadonlyArray<DraftAttachment>,
   addedRecords: ReadonlyArray<ComposerContextRecord>,
+  later: Pick<ComposerDraft, "text" | "records"> | null = null,
 ): Promise<string | null> {
   const key = threadKey(ref);
   const edit = queuedRunEdits.get(key);
@@ -580,9 +580,19 @@ export async function saveQueuedRunEdit(
       msg`Remove attachments until there are at most ${{ max: PROVIDER_SEND_TURN_MAX_ATTACHMENTS }}.`,
     );
   }
-  // Cancelling would discard the draft and its files while the upload is in flight.
-  const finish = queuedRunEdits.startSave(key);
-  if (finish === null) return null;
+  // Switching edits would discard the draft and its files while the upload is in flight.
+  const finishSave = queuedRunEdits.startSave(key);
+  if (finishSave === null) return null;
+  const finish = (succeeded: boolean) => {
+    const wasEmpty = isEmptyComposerDraft(readComposerDraft(key));
+    const isCurrent = finishSave(succeeded);
+    if (succeeded && isCurrent) discardEditDraft(ref, edit.runId);
+    const isStillOpen = !succeeded && isCurrent;
+    // Its message started meanwhile, and the whole edit moved there, see exitQueuedRunEdit.
+    const hasMoved = wasEmpty && !isEmptyComposerDraft(readComposerDraft(key));
+    if (later && !isStillOpen && !hasMoved) appendComposerDraft(key, later);
+    return isCurrent;
+  };
   const uploaded = await uploadAttachmentsForSend(ref.environmentId, added).catch(
     (error: unknown) => {
       finish(false);
@@ -597,8 +607,17 @@ export async function saveQueuedRunEdit(
       "attachmentId" in record &&
       attachments.some((attachment) => attachment.id === record.attachmentId),
   );
-  const recordsChanged =
-    addedRecords.length > 0 || keptRecords.length !== (edit.context?.records.length ?? 0);
+  const records = [
+    ...new Map(
+      [...keptRecords, ...addedRecords].map((record) => [record.contextId, record]),
+    ).values(),
+  ];
+  const payload = resolveQueuedEditPayload({
+    edit,
+    draftContext: { version: 1, records },
+    draftAttachments: added,
+    uploaded: uploaded.references,
+  });
   const modelSelection = pinnedQueuedEditModel(edit);
   const result = await runAtomCommand(appAtomRegistry, threadEnvironment.editQueuedRun, {
     environmentId: ref.environmentId,
@@ -610,25 +629,12 @@ export async function saveQueuedRunEdit(
       edit: {
         messageId: edit.messageId,
         attachments,
-        ...(recordsChanged
-          ? {
-              context: {
-                version: 1,
-                records: withoutRemovedScreenshots([
-                  ...new Map(
-                    [...keptRecords, ...addedRecords].map(
-                      (record) => [record.contextId, record] as const,
-                    ),
-                  ).values(),
-                ]),
-              },
-            }
-          : {}),
+        ...(payload.context ? { context: payload.context } : {}),
       },
     },
   });
   if (result._tag === "Success") {
-    if (finish(true)) discardEditDraft(ref, edit.runId);
+    finish(true);
     return null;
   }
   return finish(false)

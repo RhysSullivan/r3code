@@ -190,14 +190,76 @@ public final class T3AppEvents: NSObject, UNUserNotificationCenterDelegate, @unc
     }
   }
 
-  /// The relay puts `{ environmentId, threadId, deepLink }` under `body`.
-  private static func body(of notification: UNNotification) -> String? {
+  /// What an environment or the relay sent along, under `body`.
+  private static func body(of notification: UNNotification) -> [String: Any] {
+    notification.request.content.userInfo["body"] as? [String: Any] ?? [:]
+  }
+
+  /// The shape `expo-notifications` gives JavaScript, so both apps read it with the same code.
+  private static func describe(_ notification: UNNotification) -> [String: Any] {
+    let request = notification.request
+    return [
+      "date": notification.date.timeIntervalSince1970,
+      "request": [
+        "identifier": request.identifier,
+        "content": [
+          "title": request.content.title, "data": body(of: notification),
+        ] as [String: Any],
+      ] as [String: Any],
+    ]
+  }
+
+  private static func json(_ value: Any) -> String? {
     guard
-      let body = notification.request.content.userInfo["body"] as? [String: Any],
-      JSONSerialization.isValidJSONObject(body),
-      let data = try? JSONSerialization.data(withJSONObject: body)
+      JSONSerialization.isValidJSONObject(value),
+      let data = try? JSONSerialization.data(withJSONObject: value)
     else { return nil }
     return String(data: data, encoding: .utf8)
+  }
+
+  static func shownNotifications() async -> String {
+    let shown = await UNUserNotificationCenter.current().deliveredNotifications()
+    return json(shown.map(describe)) ?? "[]"
+  }
+
+  /// An environment says that alerts are done with, also while the app is in the background.
+  /// Call from `application(_:didReceiveRemoteNotification:fetchCompletionHandler:)`.
+  public func didReceiveRemoteNotification(
+    _ userInfo: [AnyHashable: Any],
+    completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+  ) {
+    guard let alertIds = userInfo["dismiss"] as? [String], !alertIds.isEmpty else {
+      completionHandler(.noData)
+      return
+    }
+    let center = UNUserNotificationCenter.current()
+    center.getDeliveredNotifications { delivered in
+      let done = delivered.filter { notification in
+        guard let alertId = Self.body(of: notification)["alertId"] as? String else { return false }
+        return alertIds.contains(alertId)
+      }
+      center.removeDeliveredNotifications(withIdentifiers: done.map(\.request.identifier))
+      // Removing goes on after the call returns, and iOS suspends the app once this is answered.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+        completionHandler(done.isEmpty ? .noData : .newData)
+      }
+    }
+  }
+
+  /// `/threads/<environment>/<thread>` as `threadDeepLinkOnScreen` writes it.
+  private static func threadDeepLink(_ body: [String: Any]) -> String? {
+    if let deepLink = body["deepLink"] as? String { return deepLink }
+    // What JavaScript's `encodeURIComponent` leaves as it is.
+    let plain = CharacterSet(
+      charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
+    guard
+      body["opens"] == nil,
+      let environmentId = (body["environmentId"] as? String)?
+        .addingPercentEncoding(withAllowedCharacters: plain),
+      let threadId = (body["threadId"] as? String)?
+        .addingPercentEncoding(withAllowedCharacters: plain)
+    else { return nil }
+    return "/threads/\(environmentId)/\(threadId)"
   }
 
   public func userNotificationCenter(
@@ -205,11 +267,12 @@ public final class T3AppEvents: NSObject, UNUserNotificationCenterDelegate, @unc
     willPresent notification: UNNotification,
     withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
   ) {
-    let deepLink = (notification.request.content.userInfo["body"] as? [String: Any])?["deepLink"]
+    let body = Self.body(of: notification)
     let suppressed = lock.withLock { suppressedDeepLink }
-    // The thread on screen already shows what the notification says.
-    if let deepLink = deepLink as? String, deepLink == suppressed {
-      completionHandler([])
+    if let deepLink = Self.threadDeepLink(body), deepLink == suppressed {
+      // The chat is open, but the message may be out of view. An environment's own alert leaves
+      // the list once it was seen; nothing would take back one from the relay.
+      completionHandler(body["alertId"] is String ? [.list] : [])
     } else {
       completionHandler([.banner, .list, .sound])
     }
@@ -221,10 +284,15 @@ public final class T3AppEvents: NSObject, UNUserNotificationCenterDelegate, @unc
     withCompletionHandler completionHandler: @escaping () -> Void
   ) {
     defer { completionHandler() }
-    guard
-      response.actionIdentifier == UNNotificationDefaultActionIdentifier,
-      let body = Self.body(of: response.notification)
-    else { return }
+    guard response.actionIdentifier != UNNotificationDismissActionIdentifier else { return }
+    var described: [String: Any] = [
+      "actionIdentifier": response.actionIdentifier,
+      "notification": Self.describe(response.notification),
+    ]
+    if let input = response as? UNTextInputNotificationResponse {
+      described["userText"] = input.userText
+    }
+    guard let body = Self.json(described) else { return }
     let listener: (any Callback<(String), Void>)? = lock.withLock {
       if responseListener == nil { pendingResponses.append(body) }
       return responseListener

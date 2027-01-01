@@ -1,3 +1,4 @@
+import { leadingAssistantCitation } from "@t3tools/shared/assistantCitations";
 import {
   type ComposerChip,
   type ComposerEditorState,
@@ -10,6 +11,8 @@ import {
   type SharedViewProps,
   viewPropsSetters,
 } from "nitro-ui-renderer";
+
+import { hasNative } from "../lib/nativeParts.ts";
 
 export type { ComposerChip, ComposerEditorState };
 
@@ -29,6 +32,7 @@ interface NativeProps extends SharedViewProps {
   alternateSubmitTitle?: string;
   textPasteThresholdBytes?: number;
   maxInputChars?: number;
+  clipboardFragment?: string;
 }
 
 declare module "nitro-ui-renderer" {
@@ -84,6 +88,9 @@ const NativeHost = registerView("ComposerEditorView", () => new NativeComposerEd
   maxInputChars: (view, value) => {
     view.maxInputChars = value ?? 0;
   },
+  clipboardFragment: (view, value) => {
+    if (hasNative(view, "clipboardFragment")) view.clipboardFragment = value ?? "";
+  },
 });
 
 /** Programmatic control of a mounted editor; calls on an unmounted one do nothing. */
@@ -105,6 +112,12 @@ export interface ComposerEditorHandle {
     hint: string,
     width: number,
   ) => { readonly width: number; readonly height: number };
+}
+
+export interface PastedContext {
+  readonly text: string;
+  readonly fragment: string;
+  readonly html: string;
 }
 
 export interface ComposerEditorProps extends Pick<SharedViewProps, "layout" | "style"> {
@@ -131,12 +144,13 @@ export interface ComposerEditorProps extends Pick<SharedViewProps, "layout" | "s
   readonly onSelectionChange: (state: ComposerEditorState) => void;
   readonly onFocusChange?: (focused: boolean) => void;
   readonly onSubmit?: (alternate: boolean) => void;
-  readonly onPasteImages?: (
-    urls: ReadonlyArray<string>,
-    loading: boolean,
-    providerFailed: boolean,
-  ) => void;
+  readonly beginImagePaste: () => (urls: readonly string[], failed: boolean) => Promise<void>;
   readonly onPasteText?: (text: string, state: ComposerEditorState) => void;
+  /** The records behind the draft's chips, encoded, which a copy takes along. */
+  readonly clipboardFragment?: string;
+  /** Text pasted with context records or a link to a thread, kept out of the draft. Without it,
+   * such a paste goes in as plain text. */
+  readonly onPasteContext?: (clipboard: PastedContext, state: ComposerEditorState) => void;
   readonly onChipPress?: (source: string, start: number, end: number) => void;
   readonly onContentSizeChange?: (width: number, height: number, viewWidth: number) => void;
   /** Called once the native view exists, with its handle; the cleanup runs when it goes away. */
@@ -158,30 +172,84 @@ export function ComposerEditor(props: ComposerEditorProps) {
     if (view === null) return;
     // Native edits queued before a transcript was applied are already in its snapshot.
     let documentId = 0;
+    // Selection offsets in JS include the reply line. Only the body is editable in UIKit.
+    let lead = "";
+    const complete = (state: ComposerEditorState) => ({
+      ...state,
+      text: lead + state.text,
+      selectionStart: lead.length + state.selectionStart,
+      selectionEnd: lead.length + state.selectionEnd,
+    });
+    const bodyChips = (chips: ReadonlyArray<ComposerChip>) =>
+      chips
+        .filter((chip) => chip.start >= lead.length)
+        .map((chip) => ({ ...chip, start: chip.start - lead.length, end: chip.end - lead.length }));
+    const bodyOffset = (at: number) => Math.max(0, at - lead.length);
     view.setOnChange((state) => {
-      if (state.documentId === documentId) handlers.current.onChange(state);
+      if (state.documentId === documentId) handlers.current.onChange(complete(state));
     });
     view.setOnSelectionChange((state) => {
-      if (state.documentId === documentId) handlers.current.onSelectionChange(state);
+      if (state.documentId === documentId) handlers.current.onSelectionChange(complete(state));
     });
     view.setOnFocusChange((focused) => handlers.current.onFocusChange?.(focused));
     view.setOnSubmit((alternate) => handlers.current.onSubmit?.(alternate));
-    view.setOnPasteImages((urls, loading, providerFailed) =>
-      handlers.current.onPasteImages?.(urls, loading, providerFailed),
+    view.setOnChipPress((source, start, end) =>
+      handlers.current.onChipPress?.(source, start + lead.length, end + lead.length),
     );
-    view.setOnPasteText((text, state) => handlers.current.onPasteText?.(text, state));
-    view.setOnChipPress((source, start, end) => handlers.current.onChipPress?.(source, start, end));
     view.setOnContentSizeChange((width, height, viewWidth) =>
       handlers.current.onContentSizeChange?.(width, height, viewWidth),
     );
     const detach = handlers.current.onAttach?.({
-      readDocument: () => view.readDocument(),
+      readDocument: () => complete(view.readDocument()),
       setDocument: (state, chips) => {
         documentId += 1;
-        view.setDocument({ ...state, documentId }, [...chips]);
+        lead = state.text.slice(0, leadingAssistantCitation(state.text).length);
+        // Bind each paste to the document that accepted it, including file providers
+        // which can finish after another answer has replaced the native text.
+        const initial = handlers.current;
+        const id = documentId;
+        const prefix = lead;
+        const pastes: Array<ReturnType<ComposerEditorProps["beginImagePaste"]>> = [];
+        view.setOnPasteImages((urls, loading, failed) => {
+          const owner = id === documentId ? handlers.current : initial;
+          if (loading) {
+            pastes.push(owner.beginImagePaste());
+            return;
+          }
+          const finish = pastes.shift() ?? owner.beginImagePaste();
+          void finish(urls, failed);
+        });
+        const whole = (state: ComposerEditorState) => ({
+          ...state,
+          text: prefix + state.text,
+          selectionStart: prefix.length + state.selectionStart,
+          selectionEnd: prefix.length + state.selectionEnd,
+        });
+        view.setOnPasteText((text, state) =>
+          (id === documentId ? handlers.current : initial).onPasteText?.(text, whole(state)),
+        );
+        if (hasNative(view, "setOnPasteContext")) {
+          view.setOnPasteContext(
+            initial.onPasteContext &&
+              ((text, fragment, html, state) =>
+                (id === documentId ? handlers.current : initial).onPasteContext?.(
+                  { text, fragment, html },
+                  whole(state),
+                )),
+          );
+        }
+        view.setDocument(
+          {
+            text: state.text.slice(lead.length),
+            selectionStart: bodyOffset(state.selectionStart),
+            selectionEnd: bodyOffset(state.selectionEnd),
+            documentId,
+          },
+          bodyChips(chips),
+        );
       },
-      setChips: (text, chips) => view.setChips(text, [...chips]),
-      setSelection: (start, end) => view.setSelection(start, end),
+      setChips: (text, chips) => view.setChips(text.slice(lead.length), bodyChips(chips)),
+      setSelection: (start, end) => view.setSelection(bodyOffset(start), bodyOffset(end)),
       focus: () => view.focusEditor(),
       blur: () => view.blurEditor(),
       measurePlaceholder: (placeholder, hint, width) =>
@@ -196,6 +264,7 @@ export function ComposerEditor(props: ComposerEditorProps) {
       view.setOnSubmit(undefined);
       view.setOnPasteImages(undefined);
       view.setOnPasteText(undefined);
+      if (hasNative(view, "setOnPasteContext")) view.setOnPasteContext(undefined);
       view.setOnChipPress(undefined);
       view.setOnContentSizeChange(undefined);
     };
@@ -220,6 +289,7 @@ export function ComposerEditor(props: ComposerEditorProps) {
       alternateSubmitTitle={props.alternateSubmitTitle}
       textPasteThresholdBytes={props.textPasteThresholdBytes}
       maxInputChars={props.maxInputChars}
+      clipboardFragment={props.clipboardFragment ?? ""}
     />
   );
 }

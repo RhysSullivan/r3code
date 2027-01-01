@@ -44,6 +44,7 @@ import {
   updateNewChat,
 } from "../../state/newChat.ts";
 import { formatQueryError } from "../../state/forge.ts";
+import { useFindThreadOutOfReach } from "../../state/peerLinks.ts";
 import { projectCloneAtom } from "../../state/projectClones.ts";
 import { projectEnvironment } from "../../state/projects.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
@@ -63,8 +64,14 @@ import { useIOSChromePosture } from "../../ui/chromePosture.ts";
 import { useTheme } from "../../ui/theme.ts";
 import { alert, dismissKeyboard } from "../../ui/uikit.ts";
 import { changeRequestTermKind } from "../pull-requests/pullRequestPresentation.ts";
+import { useSidebarDrag } from "../../navigation/SidebarDrawer.tsx";
 import { Composer } from "../thread/Composer.tsx";
+import {
+  nextEnvironmentId,
+  useHardwareKeyboardCommand,
+} from "../keyboard/hardwareKeyboardCommands.ts";
 import { useNewChatContext } from "./newChatContext.ts";
+import { switchNewChatEnvironment } from "./switchNewChatEnvironment.ts";
 import { ProjectCloneBanner } from "./ProjectCloneBanner.tsx";
 import { useDraftGitMenu } from "./useDraftGitMenu.ts";
 import { useBottomInset } from "../../ui/bottomInsets.ts";
@@ -182,6 +189,10 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
     project,
     projectLabel,
   } = context;
+  useHardwareKeyboardCommand(context.targets.length > 1 ? "cycleHost" : [], () => {
+    const next = nextEnvironmentId(context.targets, environmentId);
+    if (next !== null) switchNewChatEnvironment(draft, context, next);
+  });
   const {
     branchesResult,
     branchList,
@@ -345,6 +356,7 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
   };
 
   // Offline, the thread waits in the outbox (listed as Unsent) and its refs stay unread.
+  const findThreadOutOfReach = useFindThreadOutOfReach(environmentId);
   const send = async (
     text: string,
     attachments: ReadonlyArray<DraftAttachment>,
@@ -358,6 +370,20 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
       return branchesResult._tag === "Failure"
         ? formatQueryError(branchesResult.cause, m)
         : m(msg("Still reading the project's branches."));
+    const outOfReach = findThreadOutOfReach(text, mentions);
+    if (outOfReach !== undefined) {
+      const { title } = outOfReach;
+      const owner = context.targets.find(
+        (entry) => entry.environmentId === outOfReach.environmentId,
+      )?.label;
+      return owner === undefined
+        ? m(
+            msg`"${{ title }}" is on another machine. Switch back to its machine or remove it from the draft.`,
+          )
+        : m(
+            msg`"${{ title }}" is on another machine. Switch back to ${{ owner }} or remove it from the draft.`,
+          );
+    }
     setSubmitting(true);
     // An incoming share waits for this, so it never lands on the thread being sent.
     return sendNewChat(draft.threadId, async () => {
@@ -550,6 +576,7 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
       </>
     );
   const headingText = { fontSize: 24, fontWeight: "medium", color: theme.foreground } as const;
+  const sidebarDrag = useSidebarDrag();
   return (
     <KeyboardInset
       contentRise={HERO_RISE}
@@ -580,6 +607,7 @@ function NewChatContent(props: { readonly draft: NewChatDraft }) {
           // The native inset raises this as the composer and keyboard cover the screen.
           paddingBottom: 24,
         }}
+        gestureRecognizers={sidebarDrag}
       >
         <View layout={{ flexGrow: 1 }} />
         {target === null ? (

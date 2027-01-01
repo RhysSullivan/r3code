@@ -6,6 +6,7 @@ import {
   type PreviewStreamFileChooser,
   type PreviewStreamInput,
 } from "@t3tools/client-runtime/preview/server-browser-stream";
+import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { PreviewStreamHostSetup } from "@t3tools/contracts/preview";
 import { msg } from "gt-i18n";
@@ -22,12 +23,14 @@ import { Text, View } from "nitro-ui-renderer";
 
 import { m, m as resolveNow, useMessages } from "../../i18n/messages.ts";
 import { copyText, t3Platform } from "../../platform/native.ts";
+import { withPickedFiles } from "../../state/composerAttachments.ts";
 import { usePreviewStreamAccess } from "../../state/preview.ts";
 import { ActivityIndicator } from "../../ui/ActivityIndicator.tsx";
 import { Button } from "../../ui/Button.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { useTheme } from "../../ui/theme.ts";
-import { chooseOption, prompt, promptSecrets, shareUrl, showAlert } from "../../ui/uikit.ts";
+import { chooseOption, prompt, promptSecrets, showAlert } from "../../ui/uikit.ts";
+import { shareMediaUrl } from "../files/FilePreviews.tsx";
 import { type RunScript, WebView } from "../../ui/WebView.tsx";
 import previewStreamScript from "./previewStream.generated.ts";
 import {
@@ -36,6 +39,7 @@ import {
   type PreviewStreamConfiguration,
 } from "./previewStreamDocument.ts";
 import { previewPromptText } from "./previewPromptText.ts";
+import { type UserHold, UserHoldRow } from "./UserHoldRow.tsx";
 
 // apps/mobile's PreviewStreamWebView: the server browser tab's frames, drawn by
 // preview-stream.browser.ts in a WebView, with its control, dialogs and menus in native UI.
@@ -63,6 +67,8 @@ type StreamBridge = {
   readonly onStreamingChange?: (streaming: boolean) => void;
   readonly compact?: boolean;
   readonly pdfUri?: string | null;
+  /** A step only the user may do. Its row replaces the control row. */
+  readonly userHold?: UserHold | undefined;
 };
 
 type StreamProps = StreamBridge & {
@@ -76,20 +82,38 @@ type StreamProps = StreamBridge & {
 
 const MAX_REFUSALS = 3;
 
-// The page's file input. Picking files to upload is not ported yet, so the page hears a cancel.
+/** Sends the page's file input what the user picks. An empty form tells it that they cancelled. */
 async function answerFileChooser(chooser: PreviewStreamFileChooser) {
-  await showAlert(
+  const send = async (files: ReadonlyArray<object>) => {
+    const body = new FormData();
+    // Nitro's fetch reads a file by its address, so none of it passes through JavaScript.
+    for (const file of files) body.append("file", file as Blob);
+    const response = await fetch(chooser.uploadUrl, {
+      method: "POST",
+      body,
+      credentials: chooser.credentials ? "include" : "omit",
+    });
+    if (!response.ok) {
+      throw new Error((await response.text()) || m(msg("The upload was refused.")));
+    }
+  };
+  const choice = await showAlert(
     chooser.multiple ? m(msg("The page asks for files.")) : m(msg("The page asks for a file.")),
-    m(msg("Choosing files for a page is not available in this app yet.")),
-    [{ title: m(msg("Cancel")), style: "cancel" }],
+    "",
+    [
+      { title: m(msg("Cancel")), style: "cancel" },
+      { title: chooser.multiple ? m(msg("Choose files")) : m(msg("Choose file")) },
+    ],
   );
-  const response = await fetch(chooser.uploadUrl, {
-    method: "POST",
-    body: new FormData(),
-    credentials: chooser.credentials ? "include" : "omit",
-  }).catch(() => null);
-  if (response !== null && !response.ok) {
-    void showAlert(m(msg("Could not send the files to the page")), await response.text());
+  try {
+    await (choice === 1 ? withPickedFiles(chooser.multiple, send) : send([]));
+  } catch (cause) {
+    await showAlert(
+      m(msg("Could not send the files to the page")),
+      cause instanceof Error ? (errorDisplayMessage(cause, m) ?? cause.message) : "",
+    );
+    // The page's picker stays open after a refused upload, so it is offered again.
+    if (choice === 1) await answerFileChooser(chooser);
   }
 }
 
@@ -98,7 +122,7 @@ async function offerDownload(download: PreviewStreamDownload) {
     { title: m(msg("Not now")), style: "cancel" },
     { title: m(msg("Save or share")) },
   ]);
-  if (index === 1) shareUrl(download.url);
+  if (index === 1) await shareMediaUrl(download.url, { name: download.fileName }, m);
 }
 
 export function PreviewStream(props: StreamProps) {
@@ -162,6 +186,7 @@ function AuthorizedPreviewStream(
     threadId: props.threadId,
     tabId: props.tabId,
     interactive: props.interactive,
+    userHold: props.userHold !== undefined,
     background: props.background,
     labels: {
       page: m(msg("Browser page")),
@@ -443,7 +468,9 @@ function PreviewStreamDocumentView(
   return (
     <View layout={{ flex: 1 }} style={{ background }}>
       {/* With control, the bar's menu offers releasing it, so the row would only take space. */}
-      {!compact && control?.controller !== "you" ? (
+      {props.userHold ? (
+        <UserHoldRow hold={props.userHold} control={control} onInput={command} />
+      ) : !compact && control?.controller !== "you" ? (
         <View
           layout={{
             flexDirection: "row",
@@ -494,6 +521,31 @@ function PreviewStreamDocumentView(
           </View>
         ) : null}
       </View>
+      {/* With control the dialog is a native alert. Without it, say why the page is waiting. */}
+      {!compact && control?.dialog && control.controller !== "you" ? (
+        <View
+          layout={{
+            position: "absolute",
+            top: 64,
+            left: 12,
+            right: 12,
+            gap: 12,
+            borderWidth: 1,
+            paddingLeft: 16,
+            paddingRight: 16,
+            paddingTop: 16,
+            paddingBottom: 16,
+          }}
+          style={{ background: theme.card, borderColor: theme.border, cornerRadius: 12 }}
+        >
+          <Text fontSize={14} color={theme.foreground} numberOfLines={0}>
+            {control.dialog.message}
+          </Text>
+          <Text fontSize={12} color={theme.muted} numberOfLines={0}>
+            {m(msg("Take control to respond."))}
+          </Text>
+        </View>
+      ) : null}
       {status !== "streaming" ? (
         <View
           layout={{

@@ -12,6 +12,7 @@ import {
 import { onAppStateChange } from "../../platform/deviceSignals.ts";
 import { t3Platform } from "../../platform/native.ts";
 import { addSharedAttachmentFiles } from "../../state/composerAttachments.ts";
+import { cancelHeldSend } from "../../state/heldSend.ts";
 import { readComposerDraft, waitForComposerDraftsLoaded } from "../../state/composerDrafts.ts";
 import { environmentCatalog } from "../../state/environments.ts";
 import { beginNewChat, newChatDraftAtom, newChatSent, updateNewChat } from "../../state/newChat.ts";
@@ -53,6 +54,7 @@ async function applyShareToTarget(
   const key = `${target.environmentId}:${target.threadId}`;
   // The user did not include this share when they pressed Send. Keep it with the transcript for review.
   globalVoiceSession.cancelPendingSend(key);
+  cancelHeldSend(key);
   if (share.text) {
     const merged = mergeSharedText(readComposerDraft(key).text, share.text);
     queueComposerDraft(target, merged, "append");
@@ -61,6 +63,7 @@ async function applyShareToTarget(
     key,
     environmentId: target.environmentId,
     fileURLs: share.fileURLs,
+    originalNames: share.originalNames,
   });
   const warnings = [
     ...share.oversizedNames.map((name) =>

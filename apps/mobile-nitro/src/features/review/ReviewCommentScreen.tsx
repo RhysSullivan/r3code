@@ -1,26 +1,44 @@
 import { useAtomValue } from "@effect/atom-react";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   getReviewUnifiedLineNumber,
   getSelectedReviewCommentLines,
   isFileReviewSectionId,
 } from "@t3tools/shared/reviewCommentFormat";
 import { msg, plural, part } from "gt-i18n";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Platform } from "nitro-ui-core";
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
-import { Text, TextInput, View } from "nitro-ui-renderer";
+import { Text, View } from "nitro-ui-renderer";
 
 import { useMessages } from "../../i18n/messages.ts";
 import type { DetailRoutes } from "../../routes.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
+import {
+  beginNativePaste,
+  clearDraftAttachments,
+  moveDraftAttachments,
+  pickDraftAttachments,
+  previewDraftAttachments,
+  readDraftAttachments,
+  removeDraftAttachment,
+  useDraftAttachments,
+  useDraftImportsPending,
+} from "../../state/composerAttachments.ts";
+import { reviewCommentDraftKey } from "../../state/composerDrafts.ts";
+import { shownDraftKey } from "../../state/openReply.ts";
 import { addReviewComment } from "../../state/reviewComments.ts";
+import { serverEnvironment } from "../../state/server.ts";
 import { Button } from "../../ui/Button.tsx";
+import { ComposerEditor } from "../../ui/ComposerEditor.tsx";
+import { useAppearanceTypography } from "../../ui/fonts.ts";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import { alert, dismissKeyboard } from "../../ui/uikit.ts";
 import { ListMessage } from "../forge/ForgeUI.tsx";
 import { PrimaryButton } from "../pull-requests/PullRequestUI.tsx";
+import { AttachButton, AttachmentStrip } from "../thread/AttachmentStrip.tsx";
 import { useNativeReviewDiffTheme } from "./useDiffColors.ts";
 import {
   EMPTY_REVIEW_COMMENT_SELECTION,
@@ -28,10 +46,13 @@ import {
 } from "./reviewCommentSelection.ts";
 
 const PREVIEW_MAX_LINES = 8;
+const LINE_HEIGHT = 22;
+const MIN_FIELD_HEIGHT = 132;
+const MAX_FIELD_HEIGHT = 320;
 
 /**
  * apps/mobile's ReviewCommentComposerSheet: the selected lines and a comment, added to the
- * thread's next message. Image attachments are not ported.
+ * thread's next message with the pictures attached to it.
  */
 export function ReviewCommentScreen() {
   const m = useMessages();
@@ -41,6 +62,21 @@ export function ReviewCommentScreen() {
   const target = useAtomValue(reviewCommentSelectionAtom).target;
   const [comment, setComment] = useState("");
   const diffTheme = useNativeReviewDiffTheme();
+  const { uiFonts } = useAppearanceTypography();
+  const { environmentId } = params;
+  const [textHeight, setTextHeight] = useState(LINE_HEIGHT);
+  const attachmentKey = reviewCommentDraftKey(params);
+  const attachments = useDraftAttachments(attachmentKey);
+  const importing = useDraftImportsPending(attachmentKey);
+  const supportsFiles = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    (config) => config?.environment.capabilities.fileAttachments !== undefined,
+  );
+  // Added pictures move to the message; the rest belong to the sheet and go when it closes.
+  useEffect(
+    () => () => clearDraftAttachments(attachmentKey, environmentId),
+    [attachmentKey, environmentId],
+  );
 
   if (target === null) {
     return (
@@ -69,7 +105,9 @@ export function ReviewCommentScreen() {
             msg`${plural({ count: lines.length }, { one: part`${{ count: lines.length }} lines selected`, other: part`${{ count: lines.length }} lines selected` })}`,
           );
   const isFileTarget = isFileReviewSectionId(target.sectionId);
-  const canSubmit = comment.trim().length > 0;
+  const canSubmit = !importing && comment.trim().length > 0;
+  const messageKey = () => shownDraftKey(scopedThreadKey(params));
+  const countOthers = () => readDraftAttachments(messageKey()).length;
   const quoteIcon = Platform.OS === "ios" ? "quote.bubble" : "text.bubble";
 
   const commit = (text: string) => {
@@ -81,6 +119,7 @@ export function ReviewCommentScreen() {
       );
       return;
     }
+    moveDraftAttachments(attachmentKey, messageKey(), environmentId);
     appAtomRegistry.set(reviewCommentSelectionAtom, EMPTY_REVIEW_COMMENT_SELECTION);
     navigation.goBack();
   };
@@ -170,23 +209,78 @@ export function ReviewCommentScreen() {
         <View
           key="input"
           style={{ background: theme.groupedCard, cornerRadius: 20 }}
-          layout={{ paddingLeft: 16, paddingRight: 16, paddingTop: 8, paddingBottom: 8 }}
+          layout={{ paddingLeft: 16, paddingRight: 16, paddingTop: 8, paddingBottom: 8, gap: 8 }}
         >
-          <TextInput
-            multiline
-            defaultValue=""
+          <ComposerEditor
             placeholder={m(msg("Leave a comment..."))}
-            onTextChanged={(change) => setComment(change.text)}
-            layout={{ height: undefined, minHeight: 132, maxHeight: 320 }}
+            textColor={theme.foreground}
+            placeholderColor={theme.muted}
+            fontSize={16}
+            font={uiFonts.regular}
+            lineHeight={LINE_HEIGHT}
+            contentInsetVertical={0}
+            editable
+            scrollEnabled={textHeight > MAX_FIELD_HEIGHT}
+            enterBehavior="newline"
+            submitTitle={m(msg({ context: "verb, submit button" })`Comment`)}
+            alternateSubmitTitle={m(msg({ context: "verb, submit button" })`Comment`)}
+            onSubmit={submit}
+            textPasteThresholdBytes={0}
+            maxInputChars={0}
+            layout={{
+              height: Math.min(MAX_FIELD_HEIGHT, Math.max(MIN_FIELD_HEIGHT, textHeight)),
+            }}
+            onAttach={(editor) =>
+              editor.setDocument(
+                { text: comment, selectionStart: comment.length, selectionEnd: comment.length },
+                [],
+              )
+            }
+            onChange={(state) => setComment(state.text)}
+            onSelectionChange={() => {}}
+            onContentSizeChange={(_width, next) => setTextHeight(next)}
+            beginImagePaste={() => {
+              const finish = beginNativePaste({
+                key: attachmentKey,
+                environmentId,
+                existingCount: countOthers(),
+                onFailure: () => {},
+              });
+              return async (urls, failed) => void (await finish(urls, failed));
+            }}
+          />
+          <AttachmentStrip
+            environmentId={environmentId}
+            attachments={attachments}
+            queued={[]}
+            enabled
+            onRemove={(id) => removeDraftAttachment(attachmentKey, environmentId, id)}
+            onRemoveQueued={() => {}}
+            onPreview={(id) => void previewDraftAttachments(attachments, id)}
+            onPreviewQueued={() => {}}
           />
         </View>
-        <View key="actions" layout={{ flexDirection: "row", gap: 8 }}>
+        <View key="actions" layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <AttachButton
+            size={44}
+            enabled={!importing}
+            supportsFiles={supportsFiles}
+            onPick={(source) =>
+              void pickDraftAttachments({
+                key: attachmentKey,
+                environmentId,
+                source,
+                readExistingCount: countOthers,
+              })
+            }
+          />
           <View layout={{ flex: 1 }}>
             <Button
               label={m(msg({ context: "verb, quotes selected code into the prompt" })`Quote`)}
               icon={quoteIcon}
               tone="secondary"
               fullWidth
+              disabled={importing}
               onPress={quote}
             />
           </View>

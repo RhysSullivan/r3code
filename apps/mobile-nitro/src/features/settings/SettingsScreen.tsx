@@ -6,9 +6,12 @@ import { useNavigation } from "nitro-ui-navigation";
 import type { StackNavigationProp } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
 
+import { CLOUD_ENABLED } from "../../cloud/config.ts";
 import { SUPPORTED_LOCALES, useMessages, type MessageResolver } from "../../i18n/messages.ts";
 import {
+  isHomePage,
   NAVIGATION_TAB_SETTINGS_LABELS,
+  NAVIGATION_TAB_SYMBOLS,
   overflowNavigationTabs,
   type NavigationTab,
 } from "../../navigation/navigationTabs.ts";
@@ -30,9 +33,9 @@ import { ScrollPage } from "../../ui/ScrollPage.tsx";
 import { NavigationBar, useSearchField } from "../../ui/NavigationBar.tsx";
 import { useListBottomPadding } from "../../ui/bottomInsets.ts";
 import { useTheme } from "../../ui/theme.ts";
+import { canReadAloud } from "../read-aloud/playback.ts";
 import { NOT_AVAILABLE_YET } from "./controls.tsx";
 import { useSettingsEnvironmentMenu } from "./EnvironmentPicker.tsx";
-import { NAVIGATION_TAB_ICONS } from "./NavigationTabsScreen.tsx";
 import { selectedSettingsRowId } from "./selectedSettingsRow.ts";
 import { filterSettingsSections } from "./settingsSearch.ts";
 import { openAccount } from "./T3ConnectProfilePage.tsx";
@@ -75,17 +78,18 @@ const openPage =
 const serverPage = (page: SettingsRoutes["ServerSettings"]["page"]) =>
   openPage("ServerSettings", { page });
 
-const OVERFLOW_ROUTE: Readonly<
-  Record<
-    NavigationTab,
-    "OverflowChats" | "OverflowPullRequests" | "OverflowIssues" | "OverflowUsage"
-  >
-> = {
-  threads: "OverflowChats",
-  pullRequests: "OverflowPullRequests",
-  issues: "OverflowIssues",
-  usage: "OverflowUsage",
-};
+/** Opens a section that has no room in the tab bar. */
+function openOverflowTab(tab: NavigationTab): SettingsListRow["open"] {
+  if (isHomePage(tab)) return openPage("OverflowChats", { page: tab });
+  switch (tab) {
+    case "pullRequests":
+      return openPage("OverflowPullRequests");
+    case "issues":
+      return openPage("OverflowIssues");
+    case "usage":
+      return openPage("OverflowUsage");
+  }
+}
 
 /** apps/mobile's settings list, in its groups. Terms mirror its settings search keywords. */
 function settingsSections(input: {
@@ -106,9 +110,9 @@ function settingsSections(input: {
           {
             rows: input.overflowTabs.map((tab) => ({
               id: `overflow-${tab}`,
-              icon: NAVIGATION_TAB_ICONS[tab],
+              icon: NAVIGATION_TAB_SYMBOLS[tab].icon,
               title: m(NAVIGATION_TAB_SETTINGS_LABELS[tab]),
-              open: openPage(OVERFLOW_ROUTE[tab]),
+              open: openOverflowTab(tab),
             })),
           },
         ];
@@ -117,21 +121,25 @@ function settingsSections(input: {
     {
       title: m(msg("Connections")),
       rows: [
-        {
-          id: "account",
-          icon: "person.crop.circle",
-          title: m(msg("T3 Account")),
-          detail: input.accountLabel,
-          disabled: !input.accountLoaded,
-          terms: [
-            msg({ context: "settings search keyword" })`sign in`,
-            msg({ context: "settings search keyword" })`sign out`,
-            msg({ context: "settings search keyword" })`login`,
-            "clerk",
-            msg({ context: "settings search keyword" })`connect`,
-          ],
-          open: () => openAccount(),
-        },
+        ...(CLOUD_ENABLED
+          ? [
+              {
+                id: "account",
+                icon: "person.crop.circle",
+                title: m(msg("T3 Account")),
+                detail: input.accountLabel,
+                disabled: !input.accountLoaded,
+                terms: [
+                  msg({ context: "settings search keyword" })`sign in`,
+                  msg({ context: "settings search keyword" })`sign out`,
+                  msg({ context: "settings search keyword" })`login`,
+                  "clerk",
+                  msg({ context: "settings search keyword" })`connect`,
+                ],
+                open: () => openAccount(),
+              },
+            ]
+          : []),
         {
           id: "environments",
           icon: "desktopcomputer",
@@ -169,7 +177,7 @@ function settingsSections(input: {
         {
           id: "notifications",
           icon: "bell.badge",
-          title: m(msg("Notifications")),
+          title: m(msg("Push notifications")),
           terms: [
             msg({ context: "settings search keyword" })`push`,
             msg({ context: "settings search keyword" })`alerts`,
@@ -266,19 +274,6 @@ function settingsSections(input: {
           open: openPage("ThreadRows"),
         },
         {
-          id: "navigation-tabs",
-          icon: "line.3.horizontal",
-          title: m(msg("Navigation tabs")),
-          terms: [
-            msg({ context: "settings search keyword" })`tab bar`,
-            msg({ context: "settings search keyword" })`tab order`,
-            msg({ context: "settings search keyword" })`bottom tabs`,
-            msg({ context: "settings search keyword" })`hide tab`,
-            msg({ context: "settings search keyword" })`issues tab`,
-          ],
-          open: openPage("NavigationTabs"),
-        },
-        {
           id: "chat",
           icon: "bubble.left.and.bubble.right",
           title: m(msg("Chat")),
@@ -304,6 +299,19 @@ function settingsSections(input: {
           open: openPage("Chat"),
         },
         {
+          id: "navigation-tabs",
+          icon: "line.3.horizontal",
+          title: m(msg("Navigation tabs")),
+          terms: [
+            msg({ context: "settings search keyword" })`tab bar`,
+            msg({ context: "settings search keyword" })`tab order`,
+            msg({ context: "settings search keyword" })`bottom tabs`,
+            msg({ context: "settings search keyword" })`hide tab`,
+            msg({ context: "settings search keyword" })`issues tab`,
+          ],
+          open: openPage("NavigationTabs"),
+        },
+        {
           id: "keyboard",
           icon: "keyboard",
           title: m(msg("Keyboard")),
@@ -323,6 +331,7 @@ function settingsSections(input: {
             msg("Model memory"),
             msg("Unload now"),
             msg("Raw audio"),
+            ...(canReadAloud ? [msg("Read aloud"), msg("Speech provider")] : []),
             msg({ context: "settings search keyword" })`microphone`,
             msg({ context: "settings search keyword" })`dictation`,
             msg({ context: "settings search keyword" })`transcription`,

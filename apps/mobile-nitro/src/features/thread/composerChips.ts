@@ -68,6 +68,7 @@ const PRESENTATIONS = {
   skill: { accent: "#b261be", symbol: "cube", icon: "skill" },
   thread: { accent: "#009c96", symbol: "bubble.left.and.bubble.right", icon: "messages-square" },
   environment: { accent: "#3f9a4f", symbol: "server.rack", icon: "server" },
+  project: { accent: "#7079e4", symbol: "square.stack.3d.up", icon: "layers" },
   secret: { accent: "#009f6e", symbol: "lock", icon: "lock" },
   response: { accent: "#7f8793", symbol: "", icon: null },
 } as const satisfies Record<string, Look>;
@@ -82,13 +83,15 @@ const PULL_REQUEST_PRESENTATIONS = {
 const UNAVAILABLE: Look = { accent: "", symbol: "circle.dashed", icon: "circle-dashed" };
 
 /** A record of a kind this client knows; newer servers' kinds carry an opaque `payload`. */
-type KnownRecord = Exclude<ComposerContextRecord, { readonly payload: unknown }>;
+export type KnownRecord = Exclude<ComposerContextRecord, { readonly payload: unknown }>;
 
-function knownRecord(record: ComposerContextRecord | undefined): KnownRecord | undefined {
+export function knownRecord(record: ComposerContextRecord | undefined): KnownRecord | undefined {
   return record === undefined || "payload" in record ? undefined : record;
 }
 
-function presentation(kind: string, record: KnownRecord | undefined) {
+/** How a chip of `kind` looks; one whose record is missing says so by its dashed circle. */
+export function contextChipLook(kind: string, record: KnownRecord | undefined): Look {
+  if (kind === "secret") return PRESENTATIONS.secret;
   if (record === undefined) return UNAVAILABLE;
   if (record.kind === "file" && videoMimeType(record) !== null) return PRESENTATIONS.video;
   if (record.kind === "file" && imageMimeType(record) !== null) return PRESENTATIONS.image;
@@ -136,7 +139,14 @@ function chipColor(theme: Theme, accent: string): string {
   return color;
 }
 
-function sizeDetail(
+/** The file whose icon a chip without a glyph of its own shows. */
+export function contextRecordFileName(record: KnownRecord | undefined): string {
+  if (record === undefined) return "";
+  if ("path" in record) return record.path;
+  return "name" in record ? record.name : "";
+}
+
+export function contextSizeDetail(
   record: KnownRecord | undefined,
   resolve: MessageResolver,
   locale: string,
@@ -246,13 +256,9 @@ export function composerChips(input: ComposerChipInputs): {
               })`${{ label: reference.label }} · unavailable`,
             )
           : reference.label,
-        presentation(reference.kind, known),
-        sizeDetail(known, resolve, locale),
-        known !== undefined && "path" in known && typeof known.path === "string"
-          ? known.path
-          : known !== undefined && "name" in known && typeof known.name === "string"
-            ? known.name
-            : "",
+        contextChipLook(reference.kind, known),
+        contextSizeDetail(known, resolve, locale),
+        contextRecordFileName(known),
       );
     }),
     ...models.map((mention) =>

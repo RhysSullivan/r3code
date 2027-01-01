@@ -1,8 +1,10 @@
 import { appLinkIcon } from "@t3tools/client-runtime/app-links";
+import { resolveCodeFenceRenderer } from "@t3tools/client-runtime/markdown-code-fences";
 import type { CodexArtifactTemplate } from "@t3tools/shared/codexArtifactTemplates";
 import { splitCodexArtifactTemplateMarkdown } from "@t3tools/shared/codexMarkdownDirectives";
 import { fileLinkLabel } from "@t3tools/shared/fileLinks";
 import { markdownWithWholeDisplayMath, mayContainMath } from "@t3tools/shared/markdownDisplayMath";
+import { isMarkdownMediaRow } from "@t3tools/shared/markdownMediaRows";
 import { markdownMathRanges } from "@t3tools/shared/markdownMath";
 import { resolveMarkdownFileIcon } from "@t3tools/shared/markdownFileIcon";
 import {
@@ -26,6 +28,8 @@ import {
 } from "@t3tools/shared/markdownNativeAutolinks";
 import { markdownWithProseFileLinks } from "@t3tools/shared/markdownProseFileLinks";
 import { createMarkdownBlockFold } from "@t3tools/shared/markdownStreamBlocks";
+
+import { resolveHighlightLanguage } from "../../lib/highlightLanguage.ts";
 
 // apps/mobile's useEnrichedLinkVariants pill geometry.
 const PILL = { radius: 6, paddingHorizontal: 5, paddingVertical: 2 };
@@ -383,7 +387,22 @@ export type MarkdownPart =
       readonly kind: "image";
       readonly line: number;
       readonly slot?: number;
+      /** One of several that stand on a line of their own, which a chat draws side by side. */
+      readonly row?: true;
       readonly image: MarkdownImage;
+    }
+  | {
+      readonly kind: "diagram";
+      readonly line: number;
+      readonly code: string;
+    }
+  | {
+      /** A closed fence in a language the renderer has no colors for. */
+      readonly kind: "code";
+      readonly line: number;
+      readonly fence: string;
+      readonly language: string;
+      readonly code: string;
     }
   | {
       readonly kind: "template";
@@ -415,6 +434,8 @@ export function markdownCitationRange(
 const FENCE = /^ {0,3}((?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*)(?:(`{3,})(?=[^`]*$)|(~{3,}))/;
 const CLOSING_FENCE = /^( *)(`{3,}|~{3,})[ \t]*$/;
 const BLOCK_PREFIX = /^(?: {4,}|\t|[ \t]{0,3}(?:>|[-*+] |\d+[.)] |#{1,6}(?: |$)|\|))/;
+const FENCE_LANGUAGE = /^ {0,3}(?:`{3,}|~{3,})[ \t]*([^\s`]+)/;
+const FENCE_LANGUAGES = /(?:`{3}|~{3})[ \t]*([^\s`~]+)/g;
 const LINK_REF_DEF = /^ {0,3}\[([^\]]+)\]:[ \t]*(?:<([^>\n]+)>|(\S+))/;
 const HTML_IMG_OPEN = /<img\b/iy;
 const HTML_TAG_OPEN = /<\/?[a-z][a-z0-9-]*(?=[\s/>])/iy;
@@ -961,12 +982,77 @@ export function markdownWithReadOnlyTasks(markdown: string): string {
   return result + markdown.slice(cursor);
 }
 
+/** How this app draws a fence the renderer does not: as a diagram, or in the colors of its language. */
+const ownFence = (fence: string) => {
+  // Without math: the renderer has it, or shows its source.
+  const renderer = resolveCodeFenceRenderer(fence, false, (language) =>
+    resolveHighlightLanguage({ language }),
+  );
+  return renderer.kind === "mermaid" || renderer.kind === "highlight" ? renderer : null;
+};
+
+function mayHoldOwnFence(markdown: string): boolean {
+  if (!markdown.includes("```") && !markdown.includes("~~~")) return false;
+  for (const match of markdown.matchAll(FENCE_LANGUAGES)) {
+    if (ownFence(match[1]!) !== null) return true;
+  }
+  return false;
+}
+
+const NESTED_FENCE =
+  /^(?=[ \t>]|[-+*][ \t]|\d{1,9}[.)][ \t])((?:[ \t]*>)*)((?:[ \t]*(?:[-+*]|\d{1,9}[.)])[ \t])*[ \t]*)(`{3,}|~{3,})[ \t]*([^\s`]+)/;
+
+/** The closed fences inside lists and quotes whose language the renderer has no colors for. */
+export const nestedCodeBlocks = cached(
+  (markdown: string): ReadonlyArray<{ readonly code: string; readonly language: string }> => {
+    if (!mayHoldOwnFence(markdown)) return [];
+    const blocks: Array<{ readonly code: string; readonly language: string }> = [];
+    let open: { quotes: number; indent: number; marker: string; language: string | null } | null =
+      null;
+    let code: string[] = [];
+    for (const line of markdown.split(/\r?\n/)) {
+      if (open === null) {
+        const fence = NESTED_FENCE.exec(line);
+        if (fence === null) continue;
+        const renderer = ownFence(fence[4]!);
+        const quotes = fence[1]!.split(">").length - 1;
+        open = {
+          quotes,
+          // The space after a quote's mark belongs to the mark.
+          indent: Math.max(0, fence[2]!.length - (quotes > 0 ? 1 : 0)),
+          marker: fence[3]!,
+          language: renderer?.kind === "highlight" ? renderer.language : null,
+        };
+        code = [];
+        continue;
+      }
+      let rest = line;
+      for (let quote = 0; quote < open.quotes; quote++) rest = rest.replace(/^[ \t]*> ?/, "");
+      const indent = /^[ \t]*/.exec(rest)![0].length;
+      rest = rest.slice(Math.min(open.indent, indent));
+      const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(rest)?.[1];
+      if (closing === undefined || !closing.startsWith(open.marker)) {
+        code.push(rest);
+        continue;
+      }
+      // The renderer drops the blank lines at the end, and finds the colors by the code it shows.
+      const shown = code.join("\n").replace(/\n+$/, "");
+      if (open.language !== null && shown !== "") {
+        blocks.push({ code: shown, language: open.language });
+      }
+      open = null;
+    }
+    return blocks;
+  },
+);
+
 /**
- * The document split around block & trailing images outside code, the ones apps/mobile draws
- * with its own image renderer (left aligned, at most 480 pt, tappable). One part when none.
+ * The document split around block & trailing images outside code and around closed fences drawn by
+ * this app, the ones apps/mobile draws itself (an image left aligned, at most 480 pt, tappable). One part
+ * when there are none.
  */
 export const markdownParts = cached((markdown: string): ReadonlyArray<MarkdownPart> => {
-  if (!markdown.includes("![") && !/<img\b/i.test(markdown)) {
+  if (!markdown.includes("![") && !/<img\b/i.test(markdown) && !mayHoldOwnFence(markdown)) {
     return [{ kind: "markdown", line: 0, text: markdown }];
   }
   const rawLines = markdown.split(/\r?\n/);
@@ -987,6 +1073,12 @@ export const markdownParts = cached((markdown: string): ReadonlyArray<MarkdownPa
   let lines: string[] = [];
   let start = 0;
   let fence: OpenFence | null = null;
+  /** An open fence of this app's and the lines before it; the renderer has it until it closes. */
+  let own: {
+    at: number;
+    fence: string;
+    renderer: NonNullable<ReturnType<typeof ownFence>>;
+  } | null = null;
   const flush = () => {
     const text = lines.join("\n");
     if (text.trim().length > 0) parts.push({ kind: "markdown", line: start, text });
@@ -999,9 +1091,32 @@ export const markdownParts = cached((markdown: string): ReadonlyArray<MarkdownPa
     if (fence !== null) {
       if (marker !== undefined) {
         fence = null;
+        if (own !== null) {
+          const { at, renderer } = own;
+          const code = lines.slice(at + 1).join("\n");
+          const line = index - (lines.length - at);
+          lines.length = at;
+          flush();
+          parts.push(
+            renderer.kind === "highlight"
+              ? { kind: "code", line, fence: own.fence, language: renderer.language, code }
+              : { kind: "diagram", line, code },
+          );
+          own = null;
+          continue;
+        }
       }
     } else if (marker !== undefined) {
       fence = marker;
+      const name = FENCE_LANGUAGE.exec(line)?.[1];
+      const renderer = name === undefined ? null : ownFence(name);
+      // Code that belongs to a list item stays in its list.
+      own =
+        name === undefined ||
+        renderer === null ||
+        (renderer.kind === "highlight" && /^\s/.test(line))
+          ? null
+          : { at: lines.length, fence: name, renderer };
     } else {
       const split = splitParagraphLineImages(scanLines[index]!, definitions);
       if (split !== null) {
@@ -1009,11 +1124,16 @@ export const markdownParts = cached((markdown: string): ReadonlyArray<MarkdownPa
           lines.push(line.slice(0, split.prefix.length));
         }
         flush();
+        const row =
+          split.prefix.length === 0 &&
+          split.images.length > 1 &&
+          isMarkdownMediaRow(scanLines[index]!, rawLines[index - 1], rawLines[index + 1]);
         for (const [slot, image] of split.images.entries()) {
           parts.push({
             kind: "image",
             line: index,
             ...(slot > 0 ? { slot } : {}),
+            ...(row ? { row } : {}),
             image,
           });
         }
@@ -1052,6 +1172,16 @@ export function markdownReferenceDefinitions(markdown: string): string[] {
     }
   }
   return definitions;
+}
+
+/** A piece of a reply that is drawn as its own document, with the link definitions of the reply. */
+export function withReferenceDefinitions(
+  fragment: string,
+  replyDefinitions: ReadonlyArray<string>,
+): string {
+  if (replyDefinitions.length === 0 || !fragment.includes("[")) return fragment;
+  const definitions = new Set([...markdownReferenceDefinitions(fragment), ...replyDefinitions]);
+  return `${[...definitions].join("\n")}\n\n${fragment}`;
 }
 
 const TEMPLATE_DIRECTIVE = "::artifact-template{";
@@ -1110,10 +1240,9 @@ const templateParts = cached((markdown): ReadonlyArray<MarkdownPart> => {
   // Each piece renders as its own document, so it carries the reply's link definitions.
   const definitions = markdownReferenceDefinitions(markdown);
   if (definitions.length === 0) return parts;
-  const prefix = `${definitions.join("\n")}\n\n`;
   return parts.map((part) =>
-    part.kind === "markdown" && part.text.includes("[")
-      ? { ...part, text: prefix + part.text }
+    part.kind === "markdown"
+      ? { ...part, text: withReferenceDefinitions(part.text, definitions) }
       : part,
   );
 });
@@ -1558,7 +1687,39 @@ export const markdownWithHtmlImages = cached((markdown: string): string =>
 const HTML_IMAGE = /<img\b/i;
 
 /** For the iOS renderer, whose md4c reads display math only inside a paragraph. */
-export const markdownWithWholeMath = cached((text) => markdownWithWholeDisplayMath(text, true));
+const MATH_FENCE = /^ {0,3}(?:`{3,}|~{3,})[ \t]*math[ \t]*\r?$/;
+
+/**
+ * A closed `math` fence as the display formula it holds, like apps/mobile: md4c reads one only
+ * inside a paragraph, so its blank lines go.
+ */
+function markdownWithMathFences(markdown: string): string {
+  if (!/(?:`{3}|~{3})[ \t]*math\b/.test(markdown)) return markdown;
+  const lines: string[] = [];
+  let fence: OpenFence | null = null;
+  let mathAt: number | null = null;
+  for (const line of markdown.split("\n")) {
+    fence = fenceSurvives(line, fence);
+    const marker = fenceMarker(line, fence);
+    lines.push(line);
+    if (marker === undefined) continue;
+    if (fence === null) {
+      fence = marker;
+      mathAt = MATH_FENCE.test(line) ? lines.length - 1 : null;
+      continue;
+    }
+    fence = null;
+    if (mathAt === null) continue;
+    const tex = lines.slice(mathAt + 1, -1).filter((texLine) => texLine.trim() !== "");
+    if (tex.length > 0) lines.splice(mathAt, lines.length, "", "$$", ...tex, "$$", "");
+    mathAt = null;
+  }
+  return lines.join("\n");
+}
+
+export const markdownWithWholeMath = cached((text) =>
+  markdownWithWholeDisplayMath(markdownWithMathFences(text), true),
+);
 
 export function markdownWithoutFileLinks(text: string, nativeAutolinks: boolean) {
   const markdown = markdownWithHtmlImages(markdownWithHtmlScriptNumbers(text));

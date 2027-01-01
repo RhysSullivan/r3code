@@ -9,6 +9,12 @@ import * as NodePath from "node:path";
 
 import { nativeFingerprint } from "./native-fingerprint.ts";
 
+function initRepo(cwd: string) {
+  NodeChildProcess.execFileSync("git", ["init", "--quiet"], { cwd });
+  // Git still reads the user's XDG ignore file with GIT_CONFIG_GLOBAL disabled.
+  NodeChildProcess.execFileSync("git", ["config", "core.excludesFile", "/dev/null"], { cwd });
+}
+
 it("changes only for the platform whose native inputs changed", () => {
   const repo = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "nitro-fingerprint-"));
   const write = (file: string, contents: string) => {
@@ -31,7 +37,7 @@ it("changes only for the platform whose native inputs changed", () => {
       "../../../mobile/modules/terminal",
       NodePath.join(repo, "apps/mobile-nitro/Modules/Kit/core"),
     );
-    NodeChildProcess.execFileSync("git", ["init", "--quiet"], { cwd: repo });
+    initRepo(repo);
     const [ios, android] = both();
 
     write("apps/mobile-nitro/src/App.tsx", "two");
@@ -86,7 +92,7 @@ it("ignores git-ignored files inside symlinked directories and follows nested li
       NodePath.join(repo, "apps/mobile-nitro/Modules/Kit/core"),
     );
     NodeFS.symlinkSync("../shared", NodePath.join(repo, "apps/mobile/modules/terminal/nested"));
-    NodeChildProcess.execFileSync("git", ["init", "--quiet"], { cwd: repo });
+    initRepo(repo);
 
     const [ios, android] = both();
     write("apps/mobile/modules/terminal/build/x.o", "ignored");

@@ -53,6 +53,7 @@ import {
   pullRequestStatus,
   toneColor,
 } from "../pull-requests/pullRequestPresentation.ts";
+import { openForgePage } from "../../navigation/forgePages.ts";
 
 const isOpenLink = (link: ThreadPullRequestLink) =>
   link.snapshot === null || link.snapshot.state === "open";
@@ -293,7 +294,7 @@ export function ThreadPullRequestsScreen() {
 
   const open = (link: ThreadPullRequestLink) => {
     if (thread === null) return;
-    navigation.push("PullRequest", {
+    openForgePage(navigation, "PullRequest", {
       environmentId: thread.environmentId,
       projectId: thread.projectId,
       fromLinkedList: true,

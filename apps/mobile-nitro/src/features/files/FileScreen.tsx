@@ -76,6 +76,7 @@ import { SvgFilePreview } from "./SvgFilePreview.tsx";
 import { useThreadWorkspace } from "./threadWorkspace.ts";
 import { VideoFilePreview } from "./VideoFilePreview.tsx";
 import { ZipArchiveView } from "./ZipArchiveView.tsx";
+import { useFullFileText } from "./useFullFileText.ts";
 import { isZipFile } from "./zipFile.ts";
 
 const isProjectReadFileError = Schema.is(ProjectReadFileError);
@@ -270,12 +271,7 @@ function AssetFile(props: FileProps & { readonly view: AssetViewKind }) {
               icon: "doc.on.doc",
               onPress: () => copyText(props.path),
             },
-            ...urlMenuItems(
-              url,
-              m,
-              props.view === "image" || props.view === "video" ? { name: props.title } : undefined,
-              player,
-            ),
+            ...urlMenuItems(url, m, { name: props.title }, player),
           ],
         }}
       />
@@ -290,7 +286,7 @@ function AssetFile(props: FileProps & { readonly view: AssetViewKind }) {
       ) : props.view === "epub" ? (
         <EpubFilePreview url={url} name={props.title} />
       ) : (
-        <ZipArchiveView name={props.title} url={url} />
+        <ZipArchiveView name={props.title} url={url} threadRef={props.threadRef} />
       )}
     </View>
   );
@@ -325,7 +321,21 @@ function TextFile(props: FileProps & { readonly kind: TextView; readonly line?: 
   const fileResult: Atom.Type<typeof fileAtom> = useAtomValue(
     previewsHtml ? IDLE_FILE_ATOM : fileAtom,
   );
-  const file = AsyncResult.getOrElse(fileResult, () => null);
+  const preview = AsyncResult.getOrElse(fileResult, () => null);
+  const fullText = useFullFileText({
+    environmentId: threadRef.environmentId,
+    threadId: threadRef.threadId,
+    absolutePath: resolveWorkspaceFilePath(path, cwd),
+    preview,
+  });
+  // Until the full text arrives, the 1 MB preview shows with its partial-file notice.
+  const file = useMemo(
+    () =>
+      preview === null || fullText === null
+        ? preview
+        : { ...preview, contents: fullText, truncated: false },
+    [preview, fullText],
+  );
   const delimiter = filePreviewDelimiter({ name: path });
   const table =
     file && delimiter
@@ -472,7 +482,9 @@ function TextFile(props: FileProps & { readonly kind: TextView; readonly line?: 
       icon: "doc.on.doc",
       onPress: () => copyText(path),
     },
-    ...(previewsHtml ? urlMenuItems(htmlUrl, m) : []),
+    ...(previewsHtml
+      ? urlMenuItems(htmlUrl, m, { name: fileBasename(path), mimeType: "text/html" })
+      : []),
     ...(file === null
       ? []
       : [

@@ -42,7 +42,7 @@ import { useWorkflowSubjectOpener, workflowSubjectLine } from "./WorkflowSubject
 const TABS = [
   {
     value: "needs-you",
-    label: msg({ context: "tab, workflow runs waiting on the user" })`Needs you`,
+    label: msg({ context: "tab, workflow runs waiting on the user" })`Questions`,
   },
   { value: "running", label: msg({ context: "tab, workflow runs under way" })`Running` },
   { value: "all", label: msg({ context: "tab, all workflow runs" })`All` },
@@ -59,7 +59,7 @@ const NOTHING: Record<WorkflowListTab, string> = {
 
 const TAB_ORDER: ReadonlyArray<WorkflowListTab> = ["needs-you", "running", "all"];
 
-const needsYouSources = (snapshots: ReadonlyArray<WorkflowRunsSnapshot>) =>
+const questionSources = (snapshots: ReadonlyArray<WorkflowRunsSnapshot>) =>
   snapshots.map((snapshot) => ({
     workflows: snapshot.workflows,
     nodes: workflowRunLists(
@@ -330,7 +330,7 @@ export function WorkflowsScreen(props?: { readonly standalone?: boolean }) {
   const kind = shown === "needs-you" ? preferences.workflowQuestionKind : null;
   const kinds =
     shown === "needs-you"
-      ? workflowQuestionKinds(needsYouSources(withRuns.map(({ snapshot }) => snapshot)), kind)
+      ? workflowQuestionKinds(questionSources(withRuns.map(({ snapshot }) => snapshot)), kind)
       : [];
   const pickKind = (next: string | null) => {
     setTab("needs-you");

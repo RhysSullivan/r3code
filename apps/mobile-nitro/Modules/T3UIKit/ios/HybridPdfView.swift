@@ -49,7 +49,9 @@ final class HybridPdfView: HybridPdfViewSpec {
 
 final class PdfHostView: UIView, PDFViewDelegate {
   private let pdfView = PDFView()
-  private var downloadTask: URLSessionDataTask?
+  private var downloadTask: URLSessionDownloadTask?
+  /// PDFKit reads pages from it while the document is shown, so a large PDF stays on disk.
+  private var downloadedFile: URL?
   private var lockedDocument: PDFDocument?
   private var loadGeneration: UInt64 = 0
 
@@ -75,6 +77,7 @@ final class PdfHostView: UIView, PDFViewDelegate {
 
   deinit {
     downloadTask?.cancel()
+    removeDownloadedFile()
   }
 
   override func layoutSubviews() {
@@ -87,6 +90,7 @@ final class PdfHostView: UIView, PDFViewDelegate {
     downloadTask = nil
     lockedDocument = nil
     pdfView.document = nil
+    removeDownloadedFile()
     loadGeneration &+= 1
     let generation = loadGeneration
 
@@ -94,32 +98,42 @@ final class PdfHostView: UIView, PDFViewDelegate {
 
     if url.isFileURL {
       DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-        let data = try? Data(contentsOf: url)
+        let readable = FileManager.default.isReadableFile(atPath: url.path)
         DispatchQueue.main.async {
           guard let self, self.loadGeneration == generation else { return }
-          guard let data else {
+          guard readable else {
             self.onError?.callAndForget("Could not read PDF file.")
             return
           }
-          self.openDocument(data: data, password: password, initialPage: initialPage)
+          self.openDocument(at: url, password: password, initialPage: initialPage)
         }
       }
       return
     }
 
-    let task = URLSession.shared.dataTask(with: url) { [weak self] data, response, error in
+    let task = URLSession.shared.downloadTask(with: url) { [weak self] location, response, error in
+      // The system deletes the download as soon as this returns.
+      let file = location.flatMap { location -> URL? in
+        let kept = FileManager.default.temporaryDirectory
+          .appendingPathComponent("t3-pdf-\(UUID().uuidString).pdf")
+        return (try? FileManager.default.moveItem(at: location, to: kept)) == nil ? nil : kept
+      }
       DispatchQueue.main.async {
-        guard let self, self.loadGeneration == generation else { return }
+        guard let self, self.loadGeneration == generation else {
+          if let file { try? FileManager.default.removeItem(at: file) }
+          return
+        }
+        self.downloadedFile = file
         if let error = error as NSError?, error.code == NSURLErrorCancelled { return }
         if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
           self.onError?.callAndForget("HTTP \(http.statusCode)")
           return
         }
-        guard let data, error == nil else {
+        guard let file, error == nil else {
           self.onError?.callAndForget(error?.localizedDescription ?? "Could not download PDF.")
           return
         }
-        self.openDocument(data: data, password: password, initialPage: initialPage)
+        self.openDocument(at: file, password: password, initialPage: initialPage)
       }
     }
     downloadTask = task
@@ -140,8 +154,14 @@ final class PdfHostView: UIView, PDFViewDelegate {
     }
   }
 
-  private func openDocument(data: Data, password: String, initialPage: Int) {
-    guard let document = PDFDocument(data: data) else {
+  private func removeDownloadedFile() {
+    guard let downloadedFile else { return }
+    try? FileManager.default.removeItem(at: downloadedFile)
+    self.downloadedFile = nil
+  }
+
+  private func openDocument(at file: URL, password: String, initialPage: Int) {
+    guard let document = PDFDocument(url: file) else {
       onError?.callAndForget("The PDF could not be opened. It may be damaged.")
       return
     }

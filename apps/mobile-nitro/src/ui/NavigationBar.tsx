@@ -9,6 +9,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { Platform } from "nitro-ui-core";
 import { registerView, type SharedViewProps, viewPropsSetters } from "nitro-ui-renderer";
 
+import { useHardwareKeyboardCommand } from "../features/keyboard/hardwareKeyboardCommands.ts";
 import { useMessages } from "../i18n/messages.ts";
 import { useInspectorPane } from "../navigation/splitView.ts";
 import { useTheme } from "./theme.ts";
@@ -394,7 +395,12 @@ export function NavigationBar(props: {
     (view: NavigationBarItems | null) => {
       if (view === null) return;
       view.setOnSearchTextChanged(
-        hasSearch ? (text) => handlersRef.current.onSearch?.(text) : undefined,
+        hasSearch
+          ? (text) => {
+              searchField?.note(text);
+              handlersRef.current.onSearch?.(text);
+            }
+          : undefined,
       );
       view.setOnSearchActiveChanged(
         hasSearchActive ? (active) => handlersRef.current.onSearchActive?.(active) : undefined,
@@ -473,11 +479,15 @@ export interface SearchField {
    * takes and reports it on opening.
    */
   readonly setText: (text: string) => void;
+  /** Takes in what the field holds, which opening it again keeps. */
+  readonly note: (text: string) => void;
 }
 
+/** A page's search field, which ⌘F on a hardware keyboard opens. */
 export function useSearchField(): SearchField {
   const [field] = useState(() => {
     let current: NavigationBarItems | null = null;
+    let shown = "";
     return {
       attach: (view: NavigationBarItems) => {
         current = view;
@@ -486,8 +496,16 @@ export function useSearchField(): SearchField {
         if (current === view) current = null;
       },
       setText: (text: string) => current?.setSearchText(text),
+      note: (text: string) => {
+        shown = text;
+      },
+      open: () => {
+        current?.setSearchText(shown);
+        return current !== null;
+      },
     };
   });
+  useHardwareKeyboardCommand("focusSearch", field.open);
   return field;
 }
 

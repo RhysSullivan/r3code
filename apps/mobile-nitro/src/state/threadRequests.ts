@@ -26,6 +26,12 @@ import * as Atom from "effect/reactivity/Atom";
 
 import { queueComposerDraft } from "../features/thread/Composer.tsx";
 import { readComposerDraft, waitForComposerDraftsLoaded } from "./composerDrafts.ts";
+import {
+  clearQuestionAttachments,
+  readAnswerDrafts,
+  setQuestionAttachmentsAside,
+  uploadedQuestionAttachments,
+} from "./questionAttachments.ts";
 import { appAtomRegistry } from "./registry.ts";
 import {
   composerSettingsAtom,
@@ -98,6 +104,11 @@ export function selectUserInputOption(
   question: ThreadUserInputQuestion,
   value: string,
 ) {
+  if (
+    question.allowCustomAnswer !== false &&
+    !setQuestionAttachmentsAside(ref, request, question.id)
+  )
+    return;
   let displaced = "";
   updateDraft(ref, request, question, (draft) => {
     const next = togglePendingUserInputOptionSelection(question, draft, value);
@@ -184,7 +195,11 @@ export async function declineForSend(
 export function submitUserInput(ref: ThreadRef, request: ThreadPendingUserInput) {
   const answers = buildPendingUserInputAnswers(
     request.questions,
-    userInputDrafts(appAtomRegistry.get(userInputDraftsAtom), ref, request),
+    readAnswerDrafts(
+      ref,
+      request,
+      userInputDrafts(appAtomRegistry.get(userInputDraftsAtom), ref, request),
+    ),
   );
   if (answers === null || request.responseCapability === "not_resumable") {
     return Promise.resolve(undefined);
@@ -193,6 +208,8 @@ export function submitUserInput(ref: ThreadRef, request: ThreadPendingUserInput)
   const pick = appAtomRegistry.get(composerSettingsAtom(ref)).modelSelection;
   const selection = questionAnswerModel(request, thread?.projection.thread.modelSelection, pick);
   return whileResponding(request.requestId, async () => {
+    const attachmentsByQuestionId = await uploadedQuestionAttachments(ref, request);
+    if (attachmentsByQuestionId === null) return undefined;
     const result = await runAtomCommand(appAtomRegistry, threadEnvironment.respondToUserInput, {
       environmentId: ref.environmentId,
       input: {
@@ -200,8 +217,10 @@ export function submitUserInput(ref: ThreadRef, request: ThreadPendingUserInput)
         requestId: request.requestId,
         answers,
         ...selection,
+        ...(Object.keys(attachmentsByQuestionId).length > 0 ? { attachmentsByQuestionId } : {}),
       },
     });
+    if (result._tag === "Success") clearQuestionAttachments(ref, request);
     if (result._tag === "Success" && selection.modelSelection) {
       reconcileAnswerModel(ref, selection.modelSelection, result.value.sequence);
     }

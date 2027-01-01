@@ -284,8 +284,7 @@ export function WorkflowTimeline(props: {
   const { run } = node;
   const m = useMessages();
   const locale = useLocale();
-  const needsYou = () =>
-    m(msg({ context: "workflow run status: it waits on a person" })`Needs you`);
+  const waiting = () => m(msg({ context: "workflow run status: it waits on a person" })`Waiting`);
   const asks = (beat: WorkflowBeat) =>
     beat.status === "running" && (beat.kind === "ask" || props.question(beat) !== null);
 
@@ -301,7 +300,7 @@ export function WorkflowTimeline(props: {
           : "done";
   const verbOf = (beat: WorkflowBeat): string | null => {
     if (beat.status !== "running") return null;
-    if (asks(beat)) return props.question(beat) === null ? null : needsYou();
+    if (asks(beat)) return props.question(beat) === null ? null : waiting();
     switch (beat.kind) {
       case "agent":
         return m(msg("working"));
@@ -506,7 +505,7 @@ export function WorkflowTimeline(props: {
             tone="input"
             name={asked.name}
             aside={null}
-            verb={needsYou()}
+            verb={waiting()}
             verbTone="input"
             time={null}
           />

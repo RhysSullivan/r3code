@@ -204,6 +204,7 @@ export const pierreSymbolIcons: Record<string, ImageLoader> = {
   "arrow.triangle.merge": pierre_merge,
   "arrow.triangle.pull": pierre_pull_request,
   "arrow.turn.left.up": pierre_arrow_uturn_left,
+  "arrowshape.turn.up.left": pierre_arrow_uturn_left,
   "arrow.up": pierre_arrow_up,
   "arrow.up.arrow.down": pierre_arrow_up_down,
   "arrow.up.circle": pierre_squircle_arrow_up,

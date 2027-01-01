@@ -70,6 +70,11 @@ export declare class ComposerEditorView extends View {
   /** 0 keeps every paste inline. */
   textPasteThresholdBytes: number;
   maxInputChars: number;
+  /**
+   * The context records behind the draft's chips as JSON (an encoded
+   * `ComposerContextClipboardFragment`), which copying or cutting takes along; empty for none.
+   */
+  clipboardFragment: string;
 
   /**
    * What an empty draft with this placeholder and hint would report through `onContentSizeChange`
@@ -99,6 +104,15 @@ export declare class ComposerEditorView extends View {
   ): void;
   /** A long paste that was kept out of the draft, with the draft and selection it would replace. */
   setOnPasteText(listener: ((text: string, state: ComposerEditorState) => void) | undefined): void;
+  /**
+   * Text pasted with context records (`fragment`, or inside `html`) or with a link to a thread, kept
+   * out of the draft, with the draft and selection it would replace.
+   */
+  setOnPasteContext(
+    listener:
+      | ((text: string, fragment: string, html: string, state: ComposerEditorState) => void)
+      | undefined,
+  ): void;
   setOnChipPress(
     listener: ((source: string, start: number, end: number) => void) | undefined,
   ): void;

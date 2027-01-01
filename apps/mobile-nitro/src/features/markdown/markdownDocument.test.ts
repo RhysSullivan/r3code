@@ -15,6 +15,7 @@ import {
   markdownLinksJson,
   markdownLinkUrls,
   markdownParts,
+  nestedCodeBlocks,
   markdownPartsWithTemplates,
   markdownCitationRange,
   markdownWithMultilineFileLinks,
@@ -326,6 +327,22 @@ describe("markdownParts", () => {
     ).toContain("![outside](<https://signed>)");
   });
 
+  it("splits out closed fences that the renderer does not draw as this app wants", () => {
+    const fence = (name: string, code: string) => `\`\`\`${name}\n${code}\n\`\`\``;
+    const kept = `${fence("ts", "a")}\n\n${fence("", "b")}\n\n${fence("math", "c")}\n\n- d\n  ${fence("swift", "  d")}`;
+    expect(markdownParts(kept)).toEqual([{ kind: "markdown", line: 0, text: kept }]);
+    expect(
+      markdownParts(
+        `One:\n${fence("Swift title=x", "let a = 1\n\n# b")}\n${fence("mermaid", "graph")}\n\`\`\`sql\nopen`,
+      ),
+    ).toEqual([
+      { kind: "markdown", line: 0, text: "One:" },
+      { kind: "code", line: 1, fence: "Swift", language: "swift", code: "let a = 1\n\n# b" },
+      { kind: "diagram", line: 6, code: "graph" },
+      { kind: "markdown", line: 9, text: "```sql\nopen" },
+    ]);
+  });
+
   it("splits consecutive absolute-path images directly under a heading/caption line", () => {
     const markdown = [
       "**Duo Landscape Timeline — Before vs After**",
@@ -410,6 +427,39 @@ describe("markdownParts", () => {
     expect(markdownParts(markdown)).toEqual([
       { kind: "image", line: 0, image: { alt: "My Shot", url: "/Users/julius/My Shots/a.png" } },
       { kind: "markdown", line: 1, text: "Next line" },
+    ]);
+  });
+});
+
+describe("nestedCodeBlocks", () => {
+  it("finds the code of closed fences in lists and quotes as the renderer shows it", () => {
+    const markdown = [
+      "1. Run:",
+      "   ```elixir",
+      "   def a do",
+      "     :ok",
+      "   ```",
+      "- ```elixir",
+      "  x = 1",
+      "",
+      "  y = 2",
+      "",
+      "  ```",
+      "> - ~~~elixir",
+      ">   z = 3",
+      ">   ```",
+      ">   ~~~",
+      "",
+      "```elixir",
+      "top = 1",
+      "```",
+      "  ```elixir",
+      "  open = 1",
+    ].join("\n");
+    expect(nestedCodeBlocks(markdown)).toEqual([
+      { code: "def a do\n  :ok", language: "elixir" },
+      { code: "x = 1\n\ny = 2", language: "elixir" },
+      { code: "z = 3\n```", language: "elixir" },
     ]);
   });
 });

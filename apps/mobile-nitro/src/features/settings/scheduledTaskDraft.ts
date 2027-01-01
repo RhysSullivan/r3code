@@ -1,14 +1,9 @@
-import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
-import {
-  scheduledTaskThreadMode,
-  type ScheduledTask,
-  type ScheduledTaskSendMode,
-  type ScheduledTaskThreadMode,
-} from "@t3tools/contracts/scheduledTask";
+import type { ScheduledTask } from "@t3tools/contracts/scheduledTask";
 import type { ServerProviderModel } from "@t3tools/contracts/server";
+import { editDraft, type ScheduledTaskDraft } from "@t3tools/client-runtime/scheduled-task-draft";
 import { rebaseMobileScheduledTaskDraft } from "@t3tools/client-runtime/scheduled-task-draft-rebase";
 import { withImplicitFastModeDefault } from "@t3tools/shared/model";
 import * as Atom from "effect/reactivity/Atom";
@@ -16,29 +11,6 @@ import { msg } from "gt-i18n";
 
 import type { MessageResolver } from "../../i18n/messages.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
-import { DEFAULT_SCHEDULE, scheduleDraftForTask, type ScheduleDraft } from "./scheduledTaskForm.ts";
-
-export type ScheduledTaskWorkspace = "worktree" | "root" | "existing_worktree";
-
-export type ScheduledTaskDraft = {
-  readonly task: ScheduledTask | null;
-  readonly title: string;
-  readonly prompt: string;
-  readonly projectId: ProjectId | null;
-  readonly threadId: ThreadId | null;
-  readonly modelSelection: ModelSelection | null;
-  readonly modelSelectionIsExplicit: boolean;
-  readonly schedule: ScheduleDraft;
-  readonly threadMode: ScheduledTaskThreadMode;
-  readonly sendMode: ScheduledTaskSendMode;
-  readonly workspace: ScheduledTaskWorkspace;
-  readonly baseRef: string;
-  readonly checkoutPath: string;
-  readonly enabled: boolean;
-  readonly startFromOrigin: boolean;
-  readonly runtimeMode: RuntimeMode;
-  readonly gateScript: string;
-};
 
 export type ScheduledTaskEditorSession = {
   readonly key: string;
@@ -100,130 +72,6 @@ export function resolveWorktreeBranchLabel(
   const branch = input.branchName?.trim() ?? "";
   if (!branch) return resolve(msg("Loading…"));
   return input.startFromOrigin ? resolve(msg`${{ branch }} · from origin`) : branch;
-}
-
-function draftSignature(draft: ScheduledTaskDraft): string {
-  return JSON.stringify([
-    draft.title,
-    draft.prompt,
-    draft.projectId,
-    draft.threadId,
-    draft.modelSelection?.instanceId,
-    draft.modelSelection?.model,
-    [...(draft.modelSelection?.options ?? [])]
-      .sort((a, b) => a.id.localeCompare(b.id))
-      .map((option) => [option.id, option.value]),
-    draft.schedule.mode,
-    draft.schedule.timeOfDay,
-    draft.schedule.runAt,
-    [...draft.schedule.weekdays].sort((a, b) => a - b),
-    draft.schedule.intervalMinutes,
-    draft.schedule.maxDeliveryAgeMinutes,
-    draft.schedule.replayKey,
-    draft.schedule.coalesceKey,
-    draft.schedule.coalesceWindowSeconds,
-    draft.schedule.filters.map(({ path, op, value }) => [path, op, value]),
-    draft.threadMode,
-    draft.sendMode,
-    draft.workspace,
-    draft.baseRef,
-    draft.checkoutPath,
-    draft.enabled,
-    draft.startFromOrigin,
-    draft.runtimeMode,
-    draft.gateScript,
-  ]);
-}
-
-export function hasScheduledTaskDraftChanges(
-  initial: ScheduledTaskDraft,
-  current: ScheduledTaskDraft,
-): boolean {
-  return draftSignature(initial) !== draftSignature(current);
-}
-
-/** Leaves the thread but keeps the mode. Matches MCP: new threads stay out of the shared checkout. */
-export function unbindDraftFromThread(draft: ScheduledTaskDraft): ScheduledTaskDraft {
-  if (draft.threadId === null) return draft;
-  return {
-    ...draft,
-    threadId: null,
-    ...(draft.workspace === "root"
-      ? { workspace: "worktree" as const, startFromOrigin: true }
-      : {}),
-  };
-}
-
-function workspaceDraft(strategy: ScheduledTask["workspaceStrategy"]) {
-  return {
-    workspace: strategy.type,
-    baseRef: strategy.type === "worktree" ? strategy.baseRef : "",
-    checkoutPath: strategy.type === "existing_worktree" ? strategy.worktreePath : "",
-    startFromOrigin: strategy.type === "worktree" ? (strategy.startFromOrigin ?? false) : true,
-  } satisfies Partial<ScheduledTaskDraft>;
-}
-
-/** Back in the task's own project, its saved thread and workspace return; a read-only picker can't offer them. */
-export function changeDraftProject(
-  draft: ScheduledTaskDraft,
-  projectId: ProjectId,
-): ScheduledTaskDraft {
-  if (projectId === draft.projectId) return draft;
-  const saved = draft.task;
-  if (saved && projectId === saved.projectId) {
-    const restored = {
-      ...draft,
-      ...workspaceDraft(saved.workspaceStrategy),
-      projectId,
-      threadId: saved.threadId,
-    };
-    return draft.threadMode === "new_thread" ? unbindDraftFromThread(restored) : restored;
-  }
-  return { ...unbindDraftFromThread(draft), projectId, baseRef: "", checkoutPath: "" };
-}
-
-export function createDraft(
-  projectId: ProjectId | null,
-  modelSelection: ModelSelection | null,
-): ScheduledTaskDraft {
-  return {
-    task: null,
-    title: "",
-    prompt: "",
-    projectId,
-    threadId: null,
-    modelSelection,
-    modelSelectionIsExplicit: false,
-    schedule: DEFAULT_SCHEDULE,
-    threadMode: "new_thread",
-    sendMode: "queue",
-    workspace: "worktree",
-    baseRef: "",
-    checkoutPath: "",
-    enabled: true,
-    startFromOrigin: true,
-    runtimeMode: "full-access",
-    gateScript: "",
-  };
-}
-
-export function editDraft(task: ScheduledTask): ScheduledTaskDraft {
-  return {
-    task,
-    title: task.title,
-    prompt: task.prompt,
-    projectId: task.projectId,
-    threadId: task.threadId,
-    modelSelection: task.modelSelection,
-    modelSelectionIsExplicit: true,
-    schedule: scheduleDraftForTask(task),
-    threadMode: scheduledTaskThreadMode(task),
-    sendMode: task.sendMode,
-    ...workspaceDraft(task.workspaceStrategy),
-    enabled: task.enabled,
-    runtimeMode: task.runtimeMode,
-    gateScript: task.gateScript ?? "",
-  };
 }
 
 /** Takes a live update of the task being edited: what the user changed stays, the rest follows. */

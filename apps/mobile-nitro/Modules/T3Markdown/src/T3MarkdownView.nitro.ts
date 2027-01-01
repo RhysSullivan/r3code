@@ -35,6 +35,29 @@ export declare class T3MarkdownView extends View {
   linkMenusJson: string;
   /** Active block slot heights as JSON (`{ [slotId]: heightPt }`); empty string disables slots. */
   blockSlotsJson: string;
+  /**
+   * Tints behind parts of the shown text as JSON (`[{ start, end, color, borderRadius, padding? }]`),
+   * with offsets into `renderedText()`; empty string for none.
+   */
+  highlightsJson: string;
+  /**
+   * Colors for code inside lists and quotes in languages the renderer has none for, as JSON
+   * (`[{ code, tokens: [{ start, end, color }] }]`); empty string for none.
+   */
+  nestedCodeJson: string;
+  /** The shown text as JSON: `{ text, blocks: [{ start, end, kind: "text" | "code" | "table" }] }`. */
+  renderedText(): string;
+  /** The last highlight moved: its place in the content of the outermost scroll view. */
+  setOnHighlightLayout(listener?: (y: number, height: number) => void): void;
+  /**
+   * Plain text tapped: the place in its block, and the text of that block. The number comes first
+   * because `(string, number)` is a callback of NitroUIRenderer, and defining it twice fails to build.
+   */
+  setOnTextPress(listener?: (index: number, text: string) => void): void;
+  /** Adds an item to the menu of selected text; called with its place in its block, and that text. */
+  setOnReadFromSelection(label: string, listener?: (start: number, text: string) => void): void;
+  /** Selected text was copied: `format` is `plain`, `markdown` or `imageUrls`. */
+  setOnSelectionCopy(listener?: (text: string, format: string) => void): void;
   /** Called when the content height changed without a prop change, such as an image loading. */
   setOnLayoutInvalidated(listener?: () => void): void;
   /** A link tapped, or opened from the default menu; without a listener, web links open in Safari. */

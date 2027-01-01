@@ -62,25 +62,34 @@ final class MenuButtonView: UIButton {
 
   private func makeMenuSections() -> [UIMenuElement] {
     var groups: [String] = []
-    for item in items where !groups.contains(item.group) { groups.append(item.group) }
+    let rows = items.filter { $0.parent == nil }
+    for item in rows where !groups.contains(item.group) { groups.append(item.group) }
     return groups.map { group in
       UIMenu(
         title: groups.count > 1 ? group : "", options: .displayInline,
-        children: items.filter { $0.group == group }.map { item in
-          let action = UIAction(
-            title: item.title, subtitle: item.subtitle,
-            image: item.systemImage.flatMap { UIImage(systemName: $0) },
-            state: item.on ? .on : .off
-          ) { [weak self] action in
-            // A menu kept open shows the toggle at once; the next open reads it from `items`.
-            if item.keepsMenuOpen == true { action.state = action.state == .on ? .off : .on }
-            self?.onSelect?.callAndForget(item.id)
-          }
-          if item.destructive == true { action.attributes.insert(.destructive) }
-          if item.disabled == true { action.attributes.insert(.disabled) }
-          if item.keepsMenuOpen == true { action.attributes.insert(.keepsMenuPresented) }
-          return action
-        })
+        children: rows.filter { $0.group == group }.map { makeMenuElement($0) })
     }
+  }
+
+  /// A row others name as their `parent` opens them as its submenu.
+  private func makeMenuElement(_ item: NavigationFilter) -> UIMenuElement {
+    let image = item.systemImage.flatMap { UIImage(systemName: $0) }
+    let children = items.filter { $0.parent == item.id }
+    if !children.isEmpty {
+      return UIMenu(title: item.title, image: image, children: children.map { makeMenuElement($0) })
+    }
+    let action = UIAction(
+      title: item.title, subtitle: item.subtitle,
+      image: image,
+      state: item.on ? .on : .off
+    ) { [weak self] action in
+      // A menu kept open shows the toggle at once; the next open reads it from `items`.
+      if item.keepsMenuOpen == true { action.state = action.state == .on ? .off : .on }
+      self?.onSelect?.callAndForget(item.id)
+    }
+    if item.destructive == true { action.attributes.insert(.destructive) }
+    if item.disabled == true { action.attributes.insert(.disabled) }
+    if item.keepsMenuOpen == true { action.attributes.insert(.keepsMenuPresented) }
+    return action
   }
 }

@@ -1,3 +1,4 @@
+import { usagePlans } from "@t3tools/client-runtime/state/usage-plans";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { minuteTick } from "@t3tools/client-runtime/clock";
 import { providerClients } from "@t3tools/client-runtime/provider-clients";
@@ -5,8 +6,6 @@ import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/prov
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   collectHttpQuotaSources,
-  collectLimitAccounts,
-  collectLimitPools,
   displayLimitWindows,
   paceRemainingPercent,
   remainingPercent,
@@ -415,6 +414,7 @@ const EMPTY_PRESENTATIONS_ATOM = Atom.make<
 >(new Map());
 
 const LimitPoolCard = memo(function LimitPoolCard(props: {
+  readonly detail: string;
   readonly pool: LimitPool;
   readonly now: number;
   readonly environmentIds: readonly string[] | null;
@@ -454,6 +454,9 @@ const LimitPoolCard = memo(function LimitPoolCard(props: {
         style={{ background: theme.groupedCard, cornerRadius: 24, cornerCurve: "continuous" }}
       >
         {inlineHeading ? null : <View layout={{ flexDirection: "row" }}>{heading}</View>}
+        <Text fontSize={12} color={theme.secondary} numberOfLines={0}>
+          {props.detail}
+        </Text>
         {rows.map(({ window, details }) => (
           <PoolWindowRow
             key={`${window.kind}:${window.id}`}
@@ -617,6 +620,7 @@ export function useUsageLimitBlocks(props: {
   readonly selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null;
 }): readonly { readonly key: string; readonly node: ReactNode; readonly signature: string }[] {
   const { enabled, now, failedLabels, selectedEnvironmentIds } = props;
+  const showUsed = useAtomValue(preferencesAtom, (preferences) => preferences.usageLimitsShowUsed);
   const theme = useTheme();
   const m = useMessages();
   const presentations = useAtomValue(
@@ -629,9 +633,11 @@ export function useUsageLimitBlocks(props: {
   return useMemo(() => {
     if (!enabled) return [];
     const selected = selectPresentations(presentations, selectedEnvironmentIds);
-    const pools = collectLimitPools(collectLimitAccounts(selected), now);
+
+    const plans = usagePlans(selected, now, showUsed);
+    const pools = plans.pools;
     const quotaSources = collectHttpQuotaSources(selected);
-    const notices = collectLimitNotices(selected, m);
+    const notices = [...plans.warnings, ...collectLimitNotices(selected, m)];
     const externalLinks = collectExternalUsageLinks(selected, m);
     const blocks: { readonly key: string; readonly node: ReactNode; readonly signature: string }[] =
       [];
@@ -640,6 +646,7 @@ export function useUsageLimitBlocks(props: {
       notices.length === 0 &&
       failedLabels.length === 0 &&
       externalLinks.length === 0 &&
+      plans.sections.length === 0 &&
       quotaSources.length === 0
     ) {
       const emptyText =
@@ -665,6 +672,44 @@ export function useUsageLimitBlocks(props: {
       });
       return blocks;
     }
+    for (const section of plans.sections) {
+      blocks.push({
+        key: "plans:" + section.title,
+        signature: JSON.stringify([section, theme.groupedCard, theme.foreground, theme.secondary]),
+        node: (
+          <View layout={CARD_SLOT_LAYOUT}>
+            <View
+              layout={{ gap: 12, padding: 16 }}
+              style={{ background: theme.groupedCard, cornerRadius: 24 }}
+            >
+              <Text fontSize={16} fontWeight="medium" color={theme.foreground} numberOfLines={0}>
+                {section.title}
+              </Text>
+              {section.rows.map((row) => (
+                <View key={row.title + row.detail} layout={{ gap: 4 }}>
+                  <View layout={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
+                    <Text
+                      fontSize={14}
+                      color={theme.foreground}
+                      layout={{ flexShrink: 1 }}
+                      numberOfLines={0}
+                    >
+                      {row.title}
+                    </Text>
+                    <Text fontSize={14} fontWeight="medium" color={theme.foreground}>
+                      {row.value}
+                    </Text>
+                  </View>
+                  <Text fontSize={12} color={theme.secondary} numberOfLines={0}>
+                    {row.detail}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          </View>
+        ),
+      });
+    }
     for (const source of quotaSources) {
       blocks.push({
         key: `limits:quota:${source.key}`,
@@ -675,8 +720,15 @@ export function useUsageLimitBlocks(props: {
     for (const pool of pools) {
       blocks.push({
         key: `limits:pool:${pool.driver}`,
-        signature: JSON.stringify([pool, now, environmentIds]),
-        node: <LimitPoolCard pool={pool} now={now} environmentIds={environmentIds} />,
+        signature: JSON.stringify([pool, now, environmentIds, plans.details(pool)]),
+        node: (
+          <LimitPoolCard
+            detail={plans.details(pool)}
+            pool={pool}
+            now={now}
+            environmentIds={environmentIds}
+          />
+        ),
       });
     }
     for (const link of externalLinks) {
@@ -701,7 +753,8 @@ export function useUsageLimitBlocks(props: {
     now,
     m,
     failedLabels,
-    theme.secondary,
+    theme,
+    showUsed,
     environmentIds,
   ]);
 }

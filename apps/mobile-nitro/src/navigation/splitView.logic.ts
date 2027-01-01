@@ -136,6 +136,37 @@ export function reconcileMountedInspectorPanes(
 /** Minimum viewport width (pt) to host the side-by-side 3rd Inspector column; narrower windows present it in a bottom sheet. Matches apps/mobile's FILE_INSPECTOR_MIN_VIEWPORT_WIDTH. */
 export const FILE_INSPECTOR_MIN_VIEWPORT_WIDTH = 820;
 
+/** The same for a list of short lines, which leaves a chat room beside it on an unfolded phone held upright. */
+const NARROW_INSPECTOR_MIN_VIEWPORT_WIDTH = 600;
+
+/** The inspector keeps its own width, so the sidebar steps aside once the page would get narrower than this. */
+export const INSPECTOR_MIN_DETAIL_WIDTH = 320;
+
+/** The inspector's width until the user resizes it, in a window of this width. */
+export const inspectorColumnWidth = (viewportWidth: number): number =>
+  Math.round(viewportWidth * (viewportWidth < FILE_INSPECTOR_MIN_VIEWPORT_WIDTH ? 0.44 : 0.4));
+
+/**
+ * Whether the inspector column shows with the sidebar as it is. One that is kept open waits where
+ * there is room for only one of the two, until the user asks for it. A sidebar that floats in
+ * covers it for as long as it is there.
+ */
+export function showsInspectorColumn(input: {
+  readonly displayMode: Exclude<SplitDisplayMode, "automatic">;
+  readonly isAskedFor: boolean;
+  readonly isKeptOpen: boolean;
+  readonly hasRoomForBoth: boolean;
+}): boolean {
+  switch (input.displayMode) {
+    case "detailOnly":
+      return input.isAskedFor || input.isKeptOpen;
+    case "sidebarOverDetail":
+      return false;
+    case "sidebarBesideDetail":
+      return input.isAskedFor || (input.isKeptOpen && input.hasRoomForBoth);
+  }
+}
+
 export interface InspectorVisibilityState {
   /** Root detail route key (`base[1]?.key ?? null`) the inspector was opened under; a different one resets visibility. */
   readonly rootDetailKey: string | null;
@@ -271,10 +302,17 @@ export function supportsInspectorColumn(input: {
   readonly isCollapsed: boolean;
   readonly containerWidth: number;
   readonly fallback: boolean;
+  /** Its pane is a list of short lines. */
+  readonly readsNarrow?: boolean;
 }): boolean {
   if (input.isCollapsed) return false;
   if (input.containerWidth > 0) {
-    return input.containerWidth >= FILE_INSPECTOR_MIN_VIEWPORT_WIDTH;
+    return (
+      input.containerWidth >=
+      (input.readsNarrow === true
+        ? NARROW_INSPECTOR_MIN_VIEWPORT_WIDTH
+        : FILE_INSPECTOR_MIN_VIEWPORT_WIDTH)
+    );
   }
   return input.fallback;
 }
@@ -309,6 +347,11 @@ export function shouldHideComposeTabBar(input: {
     return input.platform === "ios" && input.splitLayout.displayMode === "detailOnly";
   }
   return input.visibleBaseRouteCount > 1;
+}
+
+/** Beside the open chat, one sidebar lists all of Home. It then has no tabs: its footer has the rest. */
+export function showsHomeSidebar(layout: TabSplitLayoutState | null): boolean {
+  return layout !== null && !layout.isCollapsed;
 }
 
 interface SelectableNavigation {

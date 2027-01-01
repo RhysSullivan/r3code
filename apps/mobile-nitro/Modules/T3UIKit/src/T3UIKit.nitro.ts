@@ -23,6 +23,12 @@ export interface AttachmentPickerOptions {
   readonly includeVideos: boolean;
   /** Images over this, or of another format, are rendered again as JPEG until they fit. */
   readonly maxImageBytes: number;
+  /**
+   * Pictures over `maxImageBytes` up to this stay as they are, as a `file` with its size and
+   * thumbnail. A photo or paste in none of `imageMimeTypes` is followed by its `converted` JPEG.
+   * With 0, none stays.
+   */
+  readonly maxOriginalImageBytes: number;
   /** Longer PNG and JPEG edges are scaled down to this. */
   readonly maxImageEdge: number;
   /** MIME types an image may keep its own bytes in. */
@@ -45,9 +51,9 @@ export interface PickedAttachment {
   readonly name: string;
   readonly mimeType: string;
   readonly sizeBytes: number;
-  /** `image` (fitted to the options), `video` or `file`. */
+  /** `image` (fitted to the options), `video`, `file`, or `converted`: the JPEG of the one before. */
   readonly kind: string;
-  /** Pixel size of an image or video; 0 otherwise. */
+  /** Pixel size of a picture or video; 0 otherwise. */
   readonly width: number;
   readonly height: number;
   /** A small JPEG of an image or video's first frame, relative to the cache; empty if none. */
@@ -83,6 +89,11 @@ export interface ImageViewerItem {
   readonly title: string;
   /** The thumbnail the viewer opens from and closes into; its pixels show until the original loads. */
   readonly source?: View;
+  /**
+   * `url` is a smaller copy. The original, whose address {@linkcode T3UIKit.updateImageViewerOriginal}
+   * delivers, loads only on zooming in, saving, sharing or dragging.
+   */
+  readonly isSmallerCopy?: boolean;
 }
 
 /** The viewer's copy, translated in JS. `counter` holds `{position}` and `{total}`. */
@@ -146,6 +157,12 @@ export declare class T3UIKit extends HybridObject {
   setComposeTabHidden(hidden: boolean): void;
 
   /**
+   * iOS: takes the tab bar away in every form, the iPhone Duo's rail included, while a sidebar
+   * leads to everything that the tabs do.
+   */
+  setTabBarReplaced(replaced: boolean): void;
+
+  /**
    * Android's compose FAB above the docked tab bar belongs to the Chats tab, so it shows only while
    * that tab is selected. iOS keeps its compose button beside the tab bar and ignores this.
    */
@@ -176,6 +193,9 @@ export declare class T3UIKit extends HybridObject {
 
   /** The system share sheet for a link. */
   shareURL(url: string): void;
+
+  /** The system share sheet for plain text. */
+  shareText(text: string): void;
 
   /**
    * The system share sheet for base64 `data` as a file named `fileName`; resolves whether it was
@@ -241,6 +261,18 @@ export declare class T3UIKit extends HybridObject {
   ): void;
 
   /**
+   * Copies `text` together with the context records it names (`fragment`, an encoded
+   * `ComposerContextClipboardFragment`), so that pasting it brings their chips along.
+   */
+  copyWithContext(text: string, fragment: string): void;
+
+  /**
+   * Adds the records that `text` names to what was just copied, and makes `text` its plain text.
+   * Does nothing once the clipboard no longer holds `expectedText`.
+   */
+  attachContextToCopy(text: string, fragment: string, expectedText: string): void;
+
+  /**
    * apps/mobile's toast: `message`, an optional `actionTitle` button, swipe to dismiss. Showing
    * another replaces it without its `onDismiss`. `inSidebar` keeps it in a visible sidebar column.
    */
@@ -292,7 +324,8 @@ export declare class T3UIKit extends HybridObject {
   /**
    * apps/mobile's full-screen image gallery (iOS only): it grows out of the tapped thumbnail,
    * pages, pinch- and double-tap-zooms, hides its bars on tap, closes on a vertical swipe and
-   * saves or shares the original. `onDismiss` fires once it is gone.
+   * saves or shares the original. A page loads when it is first looked at. `onDismiss` fires once
+   * the viewer is gone.
    */
   presentImageViewer(
     items: ImageViewerItem[],
@@ -303,9 +336,12 @@ export declare class T3UIKit extends HybridObject {
 
   /** Delivers the open viewer a URL that was still resolving; an empty one marks the page failed. */
   updateImageViewer(index: number, url: string): void;
+  /** Delivers the address of the original behind a page's smaller copy, and each newer one. */
+  updateImageViewerOriginal(index: number, url: string): void;
 
   /** A light impact haptic, like apps/mobile's on list actions. */
   impactHaptic(): void;
+  announceStatus(message: string): void;
 
   /** Whether frame hitch recording is on; it persists across launches. */
   isHitchRecording(): boolean;
@@ -327,6 +363,17 @@ export declare class T3UIKit extends HybridObject {
    * cannot decode SVG. Rejects when CoreSVG cannot read it.
    */
   rasterizeSvg(svg: string, pixelSize: number): Promise<ArrayBuffer>;
+
+  /**
+   * Draws an emoji, or with colors one or two bold letters on a rounded tile, as the PNG bytes of
+   * a square: a project's icon where only a picture fits, as in a line of text.
+   */
+  rasterizeGlyph(
+    text: string,
+    foreground: string,
+    background: string,
+    pixelSize: number,
+  ): Promise<ArrayBuffer>;
 
   /**
    * A video's first frame as JPEG bytes, at most `maxEdge` pixels on its longer edge, for an inline

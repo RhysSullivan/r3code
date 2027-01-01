@@ -28,6 +28,7 @@ const photo = {
   thumbnailPath: "",
 };
 
+vi.mock("../ui/uikit.ts", () => ({ showAlert: vi.fn() }));
 vi.mock("../platform/native.ts", () => ({
   randomUUID: () => "thread",
   t3Platform: () => ({

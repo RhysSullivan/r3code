@@ -1,5 +1,7 @@
 // Must stay first: installs the globals the shared runtime expects.
 import "./platform/globals.ts";
+// And this second: it ends an update that already failed to start, before anything else of it runs.
+import { start } from "./features/updates/start.ts";
 import {
   Component,
   type ComponentType,
@@ -8,8 +10,9 @@ import {
   useLayoutEffect,
   useSyncExternalStore,
 } from "react";
-import { registerApp, ScrollView, ScrollViewContent, Text } from "nitro-ui-renderer";
+import { ScrollView, ScrollViewContent, Text } from "nitro-ui-renderer";
 
+import { registerAppWindow } from "./features/updates/rootWindow.ts";
 import {
   markPerf,
   markStartupPhase,
@@ -46,6 +49,7 @@ class Boundary extends Component<{ readonly children: ReactNode }, { error: unkn
     return { error };
   }
   override componentDidCatch(error: unknown, info: { readonly componentStack?: string | null }) {
+    start.failed(error);
     void import("./features/settings/crashLog.ts")
       .then(({ recordStartupCrash }) => recordStartupCrash(error, info.componentStack ?? undefined))
       .catch(() => undefined);
@@ -211,6 +215,7 @@ let settledAppLoad: AppLoad | null = null;
 const appLoadListeners = new Set<() => void>();
 void appLoad.then((result) => {
   settledAppLoad = result;
+  if ("error" in result) start.failed(result.error);
   for (const listener of appLoadListeners) listener();
 });
 const subscribeAppLoad = (listener: () => void) => {
@@ -246,4 +251,4 @@ function Root() {
   );
 }
 
-registerApp(Root);
+registerAppWindow(Root);

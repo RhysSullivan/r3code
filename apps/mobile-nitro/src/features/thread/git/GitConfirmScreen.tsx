@@ -2,6 +2,7 @@ import {
   changeRequestTerminologyFor,
   resolveDefaultBranchActionDialogCopy,
 } from "@t3tools/client-runtime/state/vcs";
+import { gitRepositoryTargetFromRoute } from "@t3tools/client-runtime/state/thread-repositories";
 import { msg } from "gt-i18n";
 import { useState } from "react";
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
@@ -25,7 +26,8 @@ export function GitConfirmScreen() {
     environmentId: params.environmentId,
     threadId: params.threadId,
   }));
-  const git = useThreadGit(threadRef);
+  const [repository] = useState(() => gitRepositoryTargetFromRoute(params));
+  const git = useThreadGit(threadRef, repository);
   const { status, target } = git;
   const action = params.confirmAction;
   // The route only names the action; what the sheet says about it comes from the checkout.

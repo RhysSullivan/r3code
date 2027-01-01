@@ -47,6 +47,7 @@ import { SettingsPage } from "./controls.tsx";
 import { runEnvironmentAction, useEnvironmentAccess } from "./environmentActions.ts";
 import { toneColor } from "./EnvironmentHeader.tsx";
 import { phaseColor } from "./environmentStatus.ts";
+import { LinkSeveralAction } from "./LinkSeveralScreen.tsx";
 import { refreshServerUpdates, UpdateAllServersSection } from "./UpdateAllServersSection.tsx";
 
 /** apps/mobile's Environments page: every machine once, pinned ones first. */
@@ -121,6 +122,16 @@ export function EnvironmentsScreen() {
           </GroupedSection>
         )}
         {signedIn ? <AccountSection key="account" /> : null}
+        {presentations
+          .filter(({ connection }) => connection.phase === "connected")
+          .map(({ entry }) => (
+            <LinkSeveralAction
+              key={`link:${entry.target.environmentId}`}
+              environmentId={entry.target.environmentId}
+              environmentLabel={entry.target.label}
+              machineCount={presentations.length}
+            />
+          ))}
         {catalog.entries.size < 2 ? null : (
           <GroupedSection
             key="all"

@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { isDirectUploadConnection } from "@t3tools/client-runtime/connection";
 import {
   createOutdatedServerDescriptionCommand,
   createOutdatedServerUpdateCommand,
@@ -7,14 +8,12 @@ import { createServerEnvironmentAtoms } from "@t3tools/client-runtime/state/serv
 import {
   createEnvironmentSessionAtoms,
   sessionDeniesScope,
+  sessionHasScope,
 } from "@t3tools/client-runtime/state/session";
-import {
-  type AuthEnvironmentScope,
-  type AuthSessionState,
-  sessionGrantsScope,
-} from "@t3tools/contracts/auth";
+import type { AuthEnvironmentScope, AuthSessionState } from "@t3tools/contracts/auth";
 import type { EnvironmentId, ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
 import type { ScheduledTaskListResult } from "@t3tools/contracts/scheduledTask";
+import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 
@@ -35,14 +34,7 @@ export const serverEnvironment = createServerEnvironmentAtoms(connectionAtomRunt
 export const describeOutdatedServer = createOutdatedServerDescriptionCommand(connectionAtomRuntime);
 export const updateOutdatedServer = createOutdatedServerUpdateCommand(connectionAtomRuntime);
 
-/** Whether the host has answered and grants this session `scope`. */
-export function sessionHasScope(
-  result: AsyncResult.AsyncResult<AuthSessionState, unknown>,
-  scope: AuthEnvironmentScope,
-): boolean {
-  const session = AsyncResult.getOrElse(result, () => null);
-  return result._tag !== "Failure" && session !== null && sessionGrantsScope(session, scope);
-}
+export { sessionHasScope };
 
 export function readEnvironmentScope(
   environmentId: EnvironmentId,
@@ -52,6 +44,16 @@ export function readEnvironmentScope(
     appAtomRegistry.get(environmentSession.sessionStateAtom(environmentId)),
     scope,
   );
+}
+
+export function readDirectUploadRoute(
+  environmentId: EnvironmentId,
+  tailscalePeer?: boolean,
+): boolean {
+  const connection = appAtomRegistry.get(
+    environmentSession.preparedConnectionValueAtom(environmentId),
+  );
+  return isDirectUploadConnection(Option.getOrNull(connection), tailscalePeer);
 }
 
 const NO_SESSION_STATE_ATOM = Atom.make(AsyncResult.initial<AuthSessionState>()).pipe(

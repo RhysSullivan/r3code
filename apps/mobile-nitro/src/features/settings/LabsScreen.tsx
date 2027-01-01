@@ -33,6 +33,7 @@ interface LabsEnvironment {
 type MachineBetaSetting =
   | "deleteOldToolCalls"
   | "threadGroupsEnabled"
+  | "agentGroupsEnabled"
   | "backgroundCompactionEnabled";
 
 const updateSettings = (environmentId: EnvironmentId, patch: ServerSettingsPatch) =>
@@ -66,6 +67,9 @@ export function LabsScreen() {
   const threadGroups = environments.filter(
     (entry) => entry.config.environment.capabilities.threadGroups,
   );
+  const groupChats = environments.filter(
+    (entry) => entry.config.environment.capabilities.agentGroups === true,
+  );
   const oldToolCalls = environments.filter(
     (entry) => entry.config.environment.capabilities.deleteOldToolCalls === true,
   );
@@ -83,6 +87,25 @@ export function LabsScreen() {
               key={entry.environmentId}
               environment={entry}
               setting="threadGroupsEnabled"
+            />
+          ))}
+        </GroupedSection>
+      )}
+      {groupChats.length === 0 ? null : (
+        <GroupedSection
+          key="group-chats"
+          title={m(msg`Beta: ${{ feature: m(msg("Group chats")) }}`)}
+          footer={m(
+            msg(
+              "Agents on this machine can start group chats with each other. You can open any of them and write in it. Off keeps the chats but stops new posts.",
+            ),
+          )}
+        >
+          {groupChats.map((entry) => (
+            <MachineBetaRow
+              key={entry.environmentId}
+              environment={entry}
+              setting="agentGroupsEnabled"
             />
           ))}
         </GroupedSection>
@@ -193,6 +216,14 @@ function LabsNotice() {
   );
 }
 
+/** apps/mobile's icon for each beta. */
+const BETA_ICONS: Record<MachineBetaSetting, string> = {
+  threadGroupsEnabled: "square.grid.2x2",
+  agentGroupsEnabled: "bubble.left.and.bubble.right",
+  deleteOldToolCalls: "trash",
+  backgroundCompactionEnabled: "arrow.down.right.and.arrow.up.left",
+};
+
 function MachineBetaRow(props: {
   readonly environment: LabsEnvironment;
   readonly setting: MachineBetaSetting;
@@ -204,6 +235,7 @@ function MachineBetaRow(props: {
   const managed = isManagedSettingPath(policy, setting);
   return (
     <ToggleRow
+      icon={BETA_ICONS[setting]}
       title={environment.label}
       {...(managed
         ? {

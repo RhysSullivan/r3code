@@ -11,6 +11,10 @@ import {
   createSteadyShellAtoms,
   type EnvironmentProject,
 } from "@t3tools/client-runtime/state/shell";
+import { createResponsibilityThreadsAtom } from "@t3tools/client-runtime/responsibilities";
+import { createRunningCaptainAtom } from "@t3tools/client-runtime/state/captain";
+import { createCaptainMessageThreadAtoms } from "@t3tools/client-runtime/state/captain-message-threads";
+import { createThreadMessageKeeper } from "@t3tools/client-runtime/state/message-opening-keeper";
 import { createChildThreadApprovalsAtom } from "@t3tools/client-runtime/state/thread-requests";
 import {
   createEnvironmentThreadDetailAtoms,
@@ -117,6 +121,9 @@ export const threadEnvironment = createThreadEnvironmentAtoms(
   environmentShell.commandHistoryAtom,
 );
 
+/** Keeps the messages that listed rows lead to ready to open. */
+export const keepMessagesReady = createThreadMessageKeeper(appAtomRegistry, threadEnvironment);
+
 /** When the app was last opened: null in the background, 0 since its launch. */
 const appOpenedAtAtom = Atom.make((get) => {
   let openedAt = currentAppState() === "background" ? null : 0;
@@ -153,7 +160,8 @@ export const projectHasThreadsAtom = createProjectHasThreadsAtom({
 
 // Kept outside the atom, so a rebuild of it does not look like a return to the steady rows.
 let foregroundReturns = 0;
-const foregroundReturnsAtom = Atom.make((get) => {
+/** Changes whenever the app comes back from the background. */
+export const foregroundReturnsAtom = Atom.make((get) => {
   const returned = createForegroundReturnTracker(currentAppState());
   get.addFinalizer(
     onAppStateChange((state) => {
@@ -276,6 +284,21 @@ export const environmentProjects = createEnvironmentProjectAtoms({
   snapshotAtom: threadEnvironment.snapshotAtom,
 });
 
+export const responsibilityThreadsAtom = createResponsibilityThreadsAtom({
+  threadShellAtom: environmentThreadShells.quietThreadShellAtom,
+});
+export const runningCaptainAtom = createRunningCaptainAtom({
+  threadShellAtom: environmentThreadShells.quietThreadShellAtom,
+});
+export const { captainMessageThreadsAtom, captainSentElsewhereAtom } =
+  createCaptainMessageThreadAtoms({
+    turnItemsAtom: environmentThreadDetails.isolatedTimelineVisibleTurnItemsAtom,
+    threadOutlineAtom: environmentThreadDetails.threadOutlineAtom,
+    threadStatusAtom: environmentThreadDetails.statusAtom,
+    threadShellAtom: environmentThreadShells.quietThreadShellAtom,
+    runningCaptainAtom,
+    serverConfigValueAtom: serverEnvironment.configValueAtom,
+  });
 export const childThreadApprovalsAtom = createChildThreadApprovalsAtom({
   childThreadInputsAtom: environmentThreadShells.childThreadInputsAtom,
   pendingRequestsAtom: environmentThreadDetails.pendingRequestsAtom,
@@ -320,6 +343,8 @@ function updateComposerSettings(
   const atom = composerSettingsAtom(ref);
   appAtomRegistry.set(atom, patch(appAtomRegistry.get(atom)));
 }
+
+export const clearComposerSettings = (ref: ThreadRef) => updateComposerSettings(ref, () => ({}));
 
 /** Stores a composer pick without applying it to the live thread. */
 export function setComposerModelSelection(ref: ThreadRef, modelSelection: ModelSelection) {
@@ -441,7 +466,8 @@ export function sendMessage(
       : resolveComposerDispatchMode({
           running,
           alternateModifier: false,
-          activeTurnDefault: readPreferences().followUpBehavior,
+          activeTurnDefault:
+            thread.projection.thread.captain != null ? "steer" : readPreferences().followUpBehavior,
           ...(input.canSteer === undefined ? {} : { canSteer: input.canSteer }),
         });
   const runtimeMode = settings.runtimeMode ?? thread.projection.thread.runtimeMode;

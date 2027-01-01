@@ -1,6 +1,15 @@
 import NitroUIRuntime
 import T3Platform
+import T3Updates
 import UIKit
+
+extension UIWindow {
+  func showLaunchBackground() {
+    let background = UIColor(named: "LaunchBackground")
+    backgroundColor = background
+    rootViewController?.view.backgroundColor = background
+  }
+}
 
 final class SceneDelegate: NitroUISceneDelegate {
   override func scene(
@@ -9,11 +18,10 @@ final class SceneDelegate: NitroUISceneDelegate {
     options connectionOptions: UIScene.ConnectionOptions
   ) {
     AppDelegate.markStartupPhase("Scene connecting")
+    T3AppUpdates.shared.sceneWillConnect()
     super.scene(scene, willConnectTo: session, options: connectionOptions)
     // Matches the launch screen, so nothing flashes white before the first screen draws.
-    let background = UIColor(named: "LaunchBackground")
-    window?.backgroundColor = background
-    window?.rootViewController?.view.backgroundColor = background
+    window?.showLaunchBackground()
     // A link or quick action that launched the app arrives here rather than in runtime callbacks.
     for context in connectionOptions.urlContexts { T3AppEvents.shared.open(context.url) }
     for activity in connectionOptions.userActivities { openUniversalLink(activity) }

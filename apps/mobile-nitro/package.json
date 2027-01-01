@@ -13,7 +13,9 @@
     "pierre-symbols": "node scripts/pierre-symbols.ts && vp fmt src/ui/icons/pierreSymbols.ts",
     "provider-icons": "node scripts/provider-icons.ts",
     "source-control-icons": "node scripts/source-control-icons.ts",
-    "preview-stream": "node scripts/preview-stream.ts"
+    "preview-stream": "node scripts/preview-stream.ts",
+    "update-build-info": "bun scripts/update-build-info.ts",
+    "update-export": "bun scripts/update-export.ts"
   },
   "dependencies": {
     "@effect/atom-react": "catalog:",
@@ -32,6 +34,7 @@
     "app-t3reviewdiff": "workspace:*",
     "app-t3terminal": "workspace:*",
     "app-t3uikit": "workspace:*",
+    "app-t3updates": "workspace:*",
     "app-t3voice": "workspace:*",
     "diff": "8.0.3",
     "effect": "catalog:",

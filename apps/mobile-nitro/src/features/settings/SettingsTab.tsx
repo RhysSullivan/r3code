@@ -7,11 +7,13 @@ import { Platform } from "nitro-ui-core";
 import { useMessages } from "../../i18n/messages.ts";
 import { createSheetSplitNavigator } from "../../navigation/createSheetSplitNavigator.tsx";
 import { detailScreens } from "../../navigation/detailScreens.tsx";
+import { NAVIGATION_TAB_LABELS } from "../../navigation/navigationTabs.ts";
 import { routePresentation } from "../../navigation/routePresentations.ts";
 import { SplitEmptyDetail } from "../../navigation/SplitEmptyDetail.tsx";
 import type { DetailRoutes, SettingsRoutes, UsageRoutes } from "../../routes.ts";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
-import { HomeScreen } from "../home/HomeScreen.tsx";
+import { HomeRouteScreen } from "../home/HomeRouteScreen.tsx";
+import { CLOUD_ENABLED } from "../../cloud/config.ts";
 import { IssuesScreen } from "../issues/IssuesScreen.tsx";
 import { PullRequestsScreen } from "../pull-requests/PullRequestsScreen.tsx";
 import { UsageAccountScreen } from "../usage/UsageAccountScreen.tsx";
@@ -38,6 +40,7 @@ import { EnvironmentsScreen } from "./EnvironmentsScreen.tsx";
 import { LabsScreen } from "./LabsScreen.tsx";
 import { LinkedEnvironmentsScreen } from "./LinkedEnvironmentsScreen.tsx";
 import { LinkEnvironmentScreen } from "./LinkEnvironmentScreen.tsx";
+import { LinkSeveralScreen } from "./LinkSeveralScreen.tsx";
 import { PullRequestRoutingScreen } from "./PullRequestRoutingScreen.tsx";
 import { ThemeEditorScreen } from "./ThemeEditorScreen.tsx";
 import {
@@ -48,6 +51,7 @@ import {
 import { UsageSourceFormScreen, UsageSourceScreen } from "./UsageSourceScreens.tsx";
 import { McpServerScreen, McpServerVariableScreen } from "./McpServerScreen.tsx";
 import { NavigationTabsScreen } from "./NavigationTabsScreen.tsx";
+import { DirectNotificationsScreen } from "./DirectNotificationsScreen.tsx";
 import { NotificationsScreen } from "./NotificationsScreen.tsx";
 import { PairingLinkScreen } from "./PairingLinkScreen.tsx";
 import { ChatScreen, GeneralScreen, KeyboardScreen, LanguageScreen } from "./PreferencePages.tsx";
@@ -73,6 +77,7 @@ import { ProviderModelsScreen } from "./ProviderModelsScreen.tsx";
 import { ProviderScreen } from "./ProviderScreen.tsx";
 import { ProviderSessionsScreen } from "./ProviderSessionsScreen.tsx";
 import { ProvidersScreen } from "./ProvidersScreen.tsx";
+import { ReadAloudChoiceScreen, ReadAloudProviderScreen } from "./ReadAloudScreens.tsx";
 import { ScheduledTaskBranchScreen, ScheduledTaskThreadScreen } from "./ScheduledTaskPickers.tsx";
 import { ScheduledTaskScreen, ScheduledTasksScreen } from "./ScheduledTasksScreen.tsx";
 import { HomeWidgetsScreen } from "./HomeWidgetsScreen.tsx";
@@ -115,8 +120,11 @@ function standardSettings<P extends object>(Component: ComponentType<P>): Compon
 
 const StandardEnvironmentDiagnosisScreen = standardSettings(EnvironmentDiagnosisScreen);
 const StandardLinkedEnvironmentsScreen = standardSettings(LinkedEnvironmentsScreen);
+const StandardLinkSeveralScreen = standardSettings(LinkSeveralScreen);
 const StandardPullRequestRoutingScreen = standardSettings(PullRequestRoutingScreen);
-const StandardNotificationsScreen = standardSettings(NotificationsScreen);
+const StandardNotificationsScreen = standardSettings(
+  CLOUD_ENABLED ? NotificationsScreen : DirectNotificationsScreen,
+);
 const StandardGeneralScreen = standardSettings(GeneralScreen);
 const StandardLanguageScreen = standardSettings(LanguageScreen);
 const StandardAppearanceScreen = standardSettings(AppearanceScreen);
@@ -127,12 +135,12 @@ const StandardKeyboardScreen = standardSettings(KeyboardScreen);
 const StandardVoiceScreen = standardSettings(VoiceScreen);
 const StandardVoiceAdvancedScreen = standardSettings(VoiceAdvancedScreen);
 const StandardVoiceModelsScreen = standardSettings(VoiceModelsScreen);
+const StandardReadAloudProviderScreen = standardSettings(ReadAloudProviderScreen);
 const StandardCloudVoiceScreen = standardSettings(CloudVoiceScreen);
 const StandardSourceControlHostScreen = standardSettings(SourceControlHostScreen);
 const StandardSourceControlProviderScreen = standardSettings(SourceControlProviderScreen);
 const StandardIssueTrackerOverviewScreen = standardSettings(IssueTrackerOverviewScreen);
 const StandardIssueTrackerScreen = standardSettings(IssueTrackerScreen);
-const StandardScheduledTasksScreen = standardSettings(ScheduledTasksScreen);
 const StandardHomeWidgetsScreen = standardSettings(HomeWidgetsScreen);
 const StandardScheduledTaskScreen = standardSettings(ScheduledTaskScreen);
 const StandardProjectsScreen = standardSettings(ProjectsScreen);
@@ -218,6 +226,11 @@ export function SettingsTab() {
         options={{ title: m(msg("Link an environment")) }}
       />
       <SettingsStack.Screen
+        name="LinkSeveral"
+        component={StandardLinkSeveralScreen}
+        options={{ title: m(msg("Link several environments")) }}
+      />
+      <SettingsStack.Screen
         name="AddEnvironment"
         component={AddEnvironmentScreen}
         getId={() => "AddEnvironment"}
@@ -231,7 +244,7 @@ export function SettingsTab() {
         name="Notifications"
         component={StandardNotificationsScreen}
         getId={() => "Notifications"}
-        options={{ title: m(msg("Notifications")) }}
+        options={{ title: m(msg("Push notifications")) }}
       />
       <SettingsStack.Screen
         name="General"
@@ -295,6 +308,17 @@ export function SettingsTab() {
         name="CloudVoice"
         component={StandardCloudVoiceScreen}
         options={{ title: m(msg("Cloud providers")) }}
+      />
+      <SettingsStack.Screen
+        name="ReadAloudProvider"
+        component={StandardReadAloudProviderScreen}
+        getId={() => "ReadAloudProvider"}
+        options={{ title: m(msg("Speech provider")) }}
+      />
+      <SettingsStack.Screen
+        name="ReadAloudChoice"
+        component={ReadAloudChoiceScreen}
+        options={{ title: m(msg("Read aloud")) }}
       />
       <SettingsStack.Screen
         name="Providers"
@@ -469,9 +493,9 @@ export function SettingsTab() {
       />
       <SettingsStack.Screen
         name="ScheduledTasks"
-        component={StandardScheduledTasksScreen}
+        component={ScheduledTasksScreen}
         getId={() => "ScheduledTasks"}
-        options={{ title: m(msg("Scheduled tasks")) }}
+        options={{ title: m(msg("Automations")) }}
       />
       <SettingsStack.Screen
         name="Tools"
@@ -584,9 +608,11 @@ export function SettingsTab() {
       />
       <SettingsStack.Screen
         name="OverflowChats"
-        component={HomeScreen}
-        getId={() => "OverflowChats"}
-        options={{ title: m(msg({ context: "navigation tab, list of chat threads" })`Chats`) }}
+        component={HomeRouteScreen}
+        getId={({ params }) => `OverflowChats:${params.page}`}
+        options={({ route }) => ({
+          title: m(NAVIGATION_TAB_LABELS[route.params.page]),
+        })}
       />
       <SettingsStack.Screen
         name="OverflowPullRequests"

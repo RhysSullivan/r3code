@@ -427,6 +427,7 @@ class HybridT3Platform : HybridT3PlatformSpec() {
       systemVersion = Build.VERSION.SDK_INT.toString(),
       deviceName = Build.MODEL ?: "Android device",
       apsEnvironment = "",
+      vendorId = "",
     )
   }
 
@@ -500,9 +501,26 @@ class HybridT3Platform : HybridT3PlatformSpec() {
       }
     }
 
-  override fun setNotificationResponseListener(listener: Callback<(body: String) -> Unit>?) {
+  override fun setNotificationResponseListener(listener: Callback<(response: String) -> Unit>?) {
     AndroidAppEvents.setNotificationResponseListener(listener)
   }
+
+  // Only iPhones get alerts straight from an environment.
+  override fun offerNotificationReply(
+    category: String,
+    action: String,
+    title: String,
+    sendTitle: String,
+  ) = Unit
+
+  override fun getShownNotifications(): Promise<String> = Promise.resolved("[]")
+
+  override fun dismissNotifications(identifiers: Array<String>): Promise<Unit> =
+    Promise.resolved(Unit)
+
+  override fun clearBadge(): Promise<Unit> = Promise.resolved(Unit)
+
+  override fun setTouchListener(listener: Callback<() -> Unit>?) = Unit
 
   override fun setForegroundSuppressedDeepLink(deepLink: String?) {
     AndroidAppEvents.setForegroundSuppressedDeepLink(deepLink)

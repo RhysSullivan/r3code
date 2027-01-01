@@ -1,6 +1,9 @@
 import { canShareWithGuest } from "@t3tools/client-runtime/state/guest-share";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
-import { threadCanChangeProject } from "@t3tools/client-runtime/state/peerLinks";
+import {
+  threadCanChangeProject,
+  threadCanStartHandoff,
+} from "@t3tools/client-runtime/state/peerLinks";
 import { homeProjectGroupOrder } from "@t3tools/client-runtime/state/home-project-scopes";
 import {
   sameProjectGroupOrder,
@@ -20,20 +23,26 @@ import {
 } from "@t3tools/client-runtime/state/thread-search";
 import { pickTriageEnvironment } from "@t3tools/client-runtime/state/triage-target";
 import { requestThreadMessageJump } from "@t3tools/client-runtime/thread-message-jump";
+import {
+  projectCoordinatorThreadKeys,
+  topicProjectIcon,
+} from "@t3tools/client-runtime/topic-projects";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { THREAD_JUMP_KEYBINDING_COMMANDS } from "@t3tools/contracts/keybindings";
 import {
+  findSearchTokenRanges,
   foldSearchQuery,
   isMessageWordMatch,
   PALETTE_MESSAGE_LIMIT,
   pickedQuery,
   projectSearchPathTerm,
   rankMessageMatches,
+  type SearchTextPart,
+  splitSearchText,
   threadRecentUse,
 } from "@t3tools/shared/paletteSearch";
 import { searchMatchHintLabel } from "@t3tools/shared/paletteSearchCopy";
-import { POP_DIRECTIONAL_ISOLATE, textDirectionIsolate } from "@t3tools/shared/textDirection";
 import { T3UIKit } from "app-t3uikit";
 import * as Atom from "effect/reactivity/Atom";
 import { msg } from "gt-i18n";
@@ -71,6 +80,7 @@ import {
 import { environmentPresentations } from "../../state/environments.ts";
 import { beginNewChat, newChatDraftAtom, selectNewChatProject } from "../../state/newChat.ts";
 import { readNewThreadProject } from "../../state/newThreadProject.ts";
+import { useCanMoveThreads } from "../../state/peerLinks.ts";
 import { preferencesAtom, savePreferences } from "../../state/preferences.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { serverEnvironment } from "../../state/server.ts";
@@ -82,6 +92,7 @@ import {
   threadEnvironment,
 } from "../../state/threads.ts";
 import { launchingChatsAtom, withLaunchingThreads } from "../../state/threadOutbox.ts";
+import { topicProjectsAtom } from "../../state/topicProjects.ts";
 import { Icon } from "../../ui/Icon.tsx";
 import { Pressable, useTouchStart } from "../../ui/Pressable.tsx";
 import { ProjectFavicon } from "../../ui/ProjectFavicon.tsx";
@@ -89,6 +100,8 @@ import { useBottomInset } from "../../ui/bottomInsets.ts";
 import { useSafeArea } from "../../ui/safeArea.ts";
 import { useTheme } from "../../ui/theme.ts";
 import { useCanMoveThreadWorkspace } from "../thread/useThreadWorkspace.ts";
+import { showProjectChatEnd } from "../topicProjects/showProjectChatEnd.ts";
+import { TopicProjectIcon } from "../topicProjects/TopicProjectIcon.tsx";
 import { startTriage } from "../triage/useStartTriage.ts";
 import {
   type CommandPaletteItem,
@@ -144,9 +157,25 @@ const ACTION_ICONS: Readonly<Record<string, string>> = {
 
 const ROW_MIN_HEIGHT = 50;
 
-function itemIcon(item: CommandPaletteItem): string {
-  if (item.kind === "thread") return "text.bubble";
-  return ACTION_ICONS[item.key] ?? "ellipsis";
+function ItemIcon({ item }: { readonly item: CommandPaletteItem }) {
+  const theme = useTheme();
+  const isThread = item.kind === "thread";
+  // A project's main chat is the project, so it has the same icon here as in the list of projects.
+  const project = useAtomValue(topicProjectsAtom, (projects) =>
+    isThread
+      ? projects.find((candidate) => projectCoordinatorThreadKeys([candidate]).has(item.key))
+      : undefined,
+  );
+  if (project) {
+    return <TopicProjectIcon icon={topicProjectIcon(project)} size={20} color={theme.icon} />;
+  }
+  return (
+    <Icon
+      name={isThread ? "text.bubble" : (ACTION_ICONS[item.key] ?? "ellipsis")}
+      size={20}
+      color={theme.icon}
+    />
+  );
 }
 
 function scopedKey(environmentId: EnvironmentId, id: string): string {
@@ -159,7 +188,8 @@ type PaletteListRow = {
     readonly item: CommandPaletteResult;
     readonly index: number;
     readonly selected: boolean;
-    readonly detail: string | null;
+    readonly match: EnvironmentThreadSearchMatch | undefined;
+    readonly query: string;
   };
   /** `footer` is the note under results that more may still arrive. */
   status: { readonly text: string; readonly footer: boolean };
@@ -171,12 +201,108 @@ type PaletteHandlers = {
 
 const PaletteHandlersContext = createContext<React.RefObject<PaletteHandlers> | null>(null);
 
+/** One line of text with what the search found in bold. */
+function HighlightedLine(props: {
+  readonly parts: ReadonlyArray<SearchTextPart>;
+  readonly fontSize: number;
+  readonly color: string;
+  readonly highlightColor: string;
+}) {
+  return props.parts.map((part) => (
+    <Text
+      key={part.start}
+      fontSize={props.fontSize}
+      fontWeight={part.highlighted ? "bold" : "regular"}
+      color={part.highlighted ? props.highlightColor : props.color}
+      numberOfLines={1}
+      // The parts meet at spaces, and core-text gives a trailing space no width.
+      iosRenderer="label"
+      layout={{ flexShrink: part.highlighted ? 0 : 1 }}
+    >
+      {part.text}
+    </Text>
+  ));
+}
+
+/** The second line: the message that was found, why the row is here, or where it lives. */
+function PaletteRowDetail(props: Pick<PaletteListRow["item"], "item" | "match" | "query">) {
+  const theme = useTheme();
+  const m = useMessages();
+  const { item, match, query } = props;
+  if (match) {
+    const isUser = match.source === "user";
+    return (
+      <>
+        <Text
+          fontSize={14}
+          fontWeight="medium"
+          color={isUser ? theme.secondary : theme.online}
+          numberOfLines={1}
+          iosRenderer="label"
+          layout={{ flexShrink: 0 }}
+        >
+          {isUser
+            ? m(msg({ context: "label before a search snippet the user wrote" })`You:`)
+            : m(msg({ context: "label before a search snippet the agent wrote" })`Agent:`)}{" "}
+        </Text>
+        <HighlightedLine
+          parts={splitSearchText(match.snippet, findSearchTokenRanges(match.snippet, query))}
+          fontSize={14}
+          color={theme.muted}
+          highlightColor={theme.foreground}
+        />
+      </>
+    );
+  }
+  if (item.matchHint) {
+    return (
+      <>
+        <Text
+          fontSize={14}
+          color={theme.muted}
+          numberOfLines={1}
+          iosRenderer="label"
+          layout={{ flexShrink: 0 }}
+        >
+          {`${searchMatchHintLabel(item.matchHint.field, m)}: `}
+        </Text>
+        <HighlightedLine
+          parts={splitSearchText(item.matchHint.text, item.matchHint.ranges)}
+          fontSize={14}
+          color={theme.muted}
+          highlightColor={theme.muted}
+        />
+      </>
+    );
+  }
+  return (
+    <Text
+      fontSize={14}
+      color={theme.muted}
+      numberOfLines={1}
+      iosRenderer="label"
+      ellipsizeMode="tail"
+      layout={{ flexShrink: 1 }}
+    >
+      {item.detail ?? ""}
+    </Text>
+  );
+}
+
 function PaletteRowView(props: PaletteListRow["item"]) {
   const theme = useTheme();
   const handlers = useContext(PaletteHandlersContext);
-  const { item, index, selected, detail } = props;
+  const { item, index, selected, match } = props;
   const fg = theme.foreground;
   const muted = theme.muted;
+  // The second line shows the snippet or hint, so keep where the thread lives, unless the hint
+  // already names it.
+  const showsPlace =
+    item.detail !== undefined &&
+    (match !== undefined ||
+      (item.matchHint !== undefined &&
+        item.matchHint.field !== "project" &&
+        item.matchHint.field !== "environment"));
 
   return (
     <View layout={{ paddingLeft: 8, paddingRight: 8 }}>
@@ -213,31 +339,48 @@ function PaletteRowView(props: PaletteListRow["item"]) {
                   workspaceRoot={item.project.workspaceRoot}
                 />
               ) : (
-                <Icon name={itemIcon(item)} size={20} color={theme.icon} />
+                <ItemIcon item={item} />
               )}
             </View>
-            <Text
-              fontSize={16}
-              color={fg}
-              numberOfLines={1}
-              iosRenderer="label"
-              ellipsizeMode="tail"
-              layout={{ flex: 1 }}
+            <View
+              layout={{ flex: 1, flexDirection: "row", alignItems: "center", overflow: "hidden" }}
             >
-              {item.title}
-            </Text>
+              {item.titleRanges?.length ? (
+                <HighlightedLine
+                  parts={splitSearchText(item.title, item.titleRanges)}
+                  fontSize={16}
+                  color={fg}
+                  highlightColor={fg}
+                />
+              ) : (
+                <Text
+                  fontSize={16}
+                  color={fg}
+                  numberOfLines={1}
+                  iosRenderer="label"
+                  ellipsizeMode="tail"
+                  layout={{ flexShrink: 1 }}
+                >
+                  {item.title}
+                </Text>
+              )}
+              {showsPlace ? (
+                <Text
+                  fontSize={14}
+                  color={muted}
+                  numberOfLines={1}
+                  iosRenderer="label"
+                  ellipsizeMode="tail"
+                  layout={{ flexShrink: 0, maxWidth: "45%", paddingLeft: 8 }}
+                >
+                  {item.detail}
+                </Text>
+              ) : null}
+            </View>
           </View>
-          {detail ? (
-            <View layout={{ paddingLeft: 40 }}>
-              <Text
-                fontSize={14}
-                color={muted}
-                numberOfLines={1}
-                iosRenderer="label"
-                ellipsizeMode="tail"
-              >
-                {detail}
-              </Text>
+          {match || item.matchHint || item.detail ? (
+            <View layout={{ flexDirection: "row", overflow: "hidden", paddingLeft: 40 }}>
+              <PaletteRowDetail item={item} match={match} query={props.query} />
             </View>
           ) : null}
         </View>
@@ -391,6 +534,7 @@ function OpenCommandPaletteContent() {
     serverEnvironment.configValueAtom(activeThreadRef?.environmentId ?? null),
     (config) => canShareWithGuest(guestSharePermitted, config ?? undefined),
   );
+  const canMoveThreads = useCanMoveThreads(activeThreadRef?.environmentId ?? null);
   const canMoveWorkspace = useCanMoveThreadWorkspace(activeThreadRef?.environmentId ?? null);
 
   const contentMatchByKey = useMemo(
@@ -617,6 +761,20 @@ function OpenCommandPaletteContent() {
             openTabDetail("Chats", "ThreadWorkspace", { ...activeThreadRef, mode: "project" }),
         });
       }
+      if (
+        canMoveThreads &&
+        activeThread != null &&
+        threadCanStartHandoff(activeThread.handoff) &&
+        threadRuntimeCanArchive(activeThread.runtime)
+      ) {
+        actions.push({
+          key: "continueElsewhere",
+          kind: "action",
+          title: m(msg("Continue on another machine")),
+          searchTerms: ["continue", "move", "hand off", "handoff", "machine", "environment"],
+          run: () => openTabDetail("Chats", "ThreadHandoff", activeThreadRef),
+        });
+      }
     }
 
     const projectItems: CommandPaletteItem[] = sortProjectsByGroupOrder(projects, projectOrder)
@@ -681,6 +839,7 @@ function OpenCommandPaletteContent() {
     activeThread,
     activeThreadRef,
     boringSidebarEnabled,
+    canMoveThreads,
     canMoveWorkspace,
     shareWithGuestAllowed,
     canTriage,
@@ -755,6 +914,7 @@ function OpenCommandPaletteContent() {
     // A message result opens the thread at that message.
     const messageId = item.fromMessages ? contentMatchByKey.get(item.key)?.messageId : undefined;
     if (messageId) requestThreadMessageJump(item.key, messageId);
+    else if (item.kind === "thread") showProjectChatEnd(item.key);
     if (thread && !item.secondary) {
       claimThreadOpen(thread.environmentId, thread.id, Date.now());
     }
@@ -834,9 +994,12 @@ function OpenCommandPaletteContent() {
           item: (left, right) =>
             left.data.item.key === right.data.item.key &&
             left.data.item.title === right.data.item.title &&
+            left.data.item.detail === right.data.item.detail &&
+            left.data.item.matchHint?.text === right.data.item.matchHint?.text &&
             left.data.index === right.data.index &&
             left.data.selected === right.data.selected &&
-            left.data.detail === right.data.detail,
+            left.data.match?.snippet === right.data.match?.snippet &&
+            left.data.query === right.data.query,
         },
       }),
   );
@@ -870,11 +1033,6 @@ function OpenCommandPaletteContent() {
           });
         }
         const match = item.fromMessages ? contentMatchByKey.get(item.key) : undefined;
-        const detail = match
-          ? match.snippet
-          : item.matchHint
-            ? `${searchMatchHintLabel(item.matchHint.field, m)}: ${textDirectionIsolate(item.matchHint.text)}${item.matchHint.text}${POP_DIRECTIONAL_ISOLATE}`
-            : (item.detail ?? null);
         rows.push({
           type: "item",
           key: item.key,
@@ -882,7 +1040,8 @@ function OpenCommandPaletteContent() {
             item,
             index,
             selected: index === selectedIndex,
-            detail,
+            match,
+            query,
           },
         });
       });

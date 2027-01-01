@@ -16,7 +16,12 @@ import { useTheme } from "../../ui/theme.ts";
 import { alert } from "../../ui/uikit.ts";
 import { BrowserChrome, browserInk, RoundButton } from "./BrowserChrome.tsx";
 import { BrowserTabMenu } from "./BrowserTabMenu.tsx";
-import { browserTabTitle, browserTabUrl, latestBrowserTab } from "./browserTabs.ts";
+import {
+  browserTabTitle,
+  browserTabUrl,
+  browserTabUserHold,
+  latestBrowserTab,
+} from "./browserTabs.ts";
 import { openLocalPreview } from "./openLocalPreview.ts";
 import {
   type PreviewPictureInPictureState,
@@ -83,10 +88,14 @@ export function BrowserPreviewScreen(props?: {
     if (inspector === undefined) navigation.setParams({ tabId: next });
   };
   const live = (focused && foreground) || pictureInPicture.active;
-  const ready = streaming && canControl;
+  const userHold = browserTabUserHold(tab);
+  // The address of a held tab is fixed, and its page stays on this screen.
+  const ready = streaming && canControl && userHold === undefined;
   const command: PreviewStreamRef["command"] = (input) => streamRef.current?.command(input);
   const showPictureInPicture =
-    pictureInPicture.supported && (pictureInPicture.active || pdfUri === null);
+    userHold === undefined &&
+    pictureInPicture.supported &&
+    (pictureInPicture.active || pdfUri === null);
   const { ink, scheme } = browserInk(theme.sheet);
 
   return (
@@ -121,6 +130,11 @@ export function BrowserPreviewScreen(props?: {
             {showPictureInPicture ? (
               <RoundButton
                 icon={pictureInPicture.active ? "pip.exit" : "pip.enter"}
+                label={
+                  pictureInPicture.active
+                    ? m(msg("Exit picture in picture"))
+                    : m(msg("Picture in picture"))
+                }
                 ink={ink}
                 scheme={scheme}
                 onPress={() => streamRef.current?.togglePictureInPicture()}
@@ -141,7 +155,7 @@ export function BrowserPreviewScreen(props?: {
                 />
               </RoundButton>
             ) : null}
-            {tab ? (
+            {tab && userHold === undefined ? (
               <BrowserTabMenu
                 environmentId={environmentId}
                 tab={tab}
@@ -171,6 +185,7 @@ export function BrowserPreviewScreen(props?: {
             threadId={threadId}
             tabId={tab.tabId}
             pdfUri={pdfUri}
+            userHold={userHold}
             ref={streamRef}
             interactive
             background={theme.sheet}

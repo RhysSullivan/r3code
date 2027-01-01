@@ -44,7 +44,6 @@ import { GitOverviewScreen } from "../features/thread/git/GitOverviewScreen.tsx"
 import { HtmlRenderScreen } from "../features/thread/HtmlRender.tsx";
 import { LinkedThreadScreen } from "../features/thread/LinkedThreadScreen.tsx";
 import { McpAppScreen } from "../features/thread/McpApp.tsx";
-import { ThreadAgentsScreen } from "../features/thread/ThreadAgentsScreen.tsx";
 import { ThreadBackgroundWorkScreen } from "../features/thread/ThreadBackgroundWorkScreen.tsx";
 import { NativeChildWorkSheet } from "../features/thread/NativeChildWorkSheet.tsx";
 import { ThreadGuestShareScreen } from "../features/thread/ThreadGuestShareScreen.tsx";
@@ -52,6 +51,8 @@ import { ThreadHandoffSheet } from "../features/thread/ThreadHandoffSheet.tsx";
 import { ThreadPullRequestsScreen } from "../features/thread/ThreadPullRequestsScreen.tsx";
 import { ThreadScreen } from "../features/thread/ThreadScreen.tsx";
 import { ThreadWorkspaceSheet } from "../features/thread/ThreadWorkspaceSheet.tsx";
+import { ProjectAgentsScreen } from "../features/topicProjects/ProjectAgentsScreen.tsx";
+import { topicProjectScreens } from "../features/topicProjects/topicProjectScreens.tsx";
 import { WorkflowsScreen } from "../features/workflows/WorkflowsScreen.tsx";
 import { WorkflowRunScreen } from "../features/workflows/WorkflowRunScreen.tsx";
 import { WorkflowStepScreen } from "../features/workflows/WorkflowStepScreen.tsx";
@@ -274,9 +275,10 @@ export function detailScreens(m: MessageResolver) {
       />
       <DetailStack.Screen
         name="ThreadAgents"
-        component={ThreadAgentsScreen}
+        component={ProjectAgentsScreen}
         options={{ title: m(msg("Agents")) }}
       />
+      {topicProjectScreens(m)}
       <DetailStack.Screen
         name="ThreadBackgroundWork"
         component={ThreadBackgroundWorkScreen}

@@ -116,7 +116,9 @@ private struct AgentActivityWidgetView: View {
       if attentionCount > 0 {
         let table = small ? text?.needYou : text?.needAttention
         return table?[String(attentionCount)]
-          ?? "\(attentionCount) need\(attentionCount == 1 ? "s" : "") \(small ? "you" : "attention")"
+          ?? (small
+            ? "\(attentionCount) waiting"
+            : "\(attentionCount) need\(attentionCount == 1 ? "s" : "") attention")
       }
       if workingCount > 0 {
         return text?.active?[String(activeCount)] ?? "\(activeCount) active"

@@ -75,6 +75,8 @@ private enum AttachmentPicker {
   @MainActor static var delegate: AnyObject?
 
   static let thumbnailEdge: Double = 216
+  /// A large original is drawn from its thumbnail in the chat too, so it never loads whole.
+  static let originalPreviewEdge: Double = 1280
   static let jpegQuality: CGFloat = 0.85
 
   @MainActor
@@ -183,7 +185,7 @@ private enum AttachmentPicker {
       do {
         try await pick.copy(destination)
         attachments.append(
-          try describe(
+          contentsOf: try describe(
             destination, name: pick.name, id: id, directory: directory, options: options,
             fromDocuments: fromDocuments || pick.isDocument))
       } catch {
@@ -197,7 +199,7 @@ private enum AttachmentPicker {
   private static func describe(
     _ file: URL, name: String, id: String, directory: URL, options: AttachmentPickerOptions,
     fromDocuments: Bool
-  ) throws -> PickedAttachment {
+  ) throws -> [PickedAttachment] {
     let type = UTType(filenameExtension: file.pathExtension)
     let mimeType = type?.preferredMIMEType ?? "application/octet-stream"
     let size = fileSize(file)
@@ -206,26 +208,58 @@ private enum AttachmentPicker {
     if type?.conforms(to: .movie) == true {
       let dimensions = videoSize(file)
       let thumbnailPath = writeVideoThumbnail(file, to: thumbnail) ? relativePath(thumbnail) : ""
-      return PickedAttachment(
-        path: relativePath(file), name: name, mimeType: mimeType, sizeBytes: Double(size),
-        kind: "video", width: dimensions.width,
-        height: dimensions.height, thumbnailPath: thumbnailPath)
+      return [
+        PickedAttachment(
+          path: relativePath(file), name: name, mimeType: mimeType, sizeBytes: Double(size),
+          kind: "video", width: dimensions.width,
+          height: dimensions.height, thumbnailPath: thumbnailPath)
+      ]
     }
     let isImage = type?.conforms(to: .image) == true
     let keepsFormat = options.imageMimeTypes.contains(mimeType)
+    let keepsOriginal =
+      Double(size) > options.maxImageBytes && Double(size) <= options.maxOriginalImageBytes
     // The document picker keeps an unsupported or oversized picture a plain file, like apps/mobile.
-    if !isImage || (fromDocuments && (!keepsFormat || Double(size) > options.maxImageBytes)) {
-      return PickedAttachment(
-        path: relativePath(file), name: name, mimeType: mimeType, sizeBytes: Double(size),
-        kind: "file", width: 0, height: 0, thumbnailPath: "")
+    if !isImage
+      || (fromDocuments && !keepsOriginal
+        && (!keepsFormat || Double(size) > options.maxImageBytes))
+    {
+      return [
+        PickedAttachment(
+          path: relativePath(file), name: name, mimeType: mimeType, sizeBytes: Double(size),
+          kind: "file", width: 0, height: 0, thumbnailPath: "")
+      ]
     }
-    let fitted = try fitImage(
-      file, name: name, mimeType: mimeType, keepsFormat: keepsFormat, options: options)
+    var attachments: [PickedAttachment] = []
+    if keepsOriginal {
+      let dimensions =
+        CGImageSourceCreateWithURL(file as CFURL, nil).map(orientedSize) ?? (width: 0, height: 0)
+      let preview = directory.appendingPathComponent("\(id)-preview.jpg")
+      let hasPreview = writeImageThumbnail(file, to: preview, maxEdge: originalPreviewEdge)
+      attachments.append(
+        PickedAttachment(
+          path: relativePath(file), name: name, mimeType: mimeType, sizeBytes: Double(size),
+          kind: "file", width: dimensions.width, height: dimensions.height,
+          thumbnailPath: hasPreview ? relativePath(preview) : ""))
+      if keepsFormat || fromDocuments { return attachments }
+    }
+    let fitted: FittedImage
+    do {
+      fitted = try fitImage(
+        file, name: name, mimeType: mimeType, keepsFormat: keepsFormat,
+        keepsOriginal: keepsOriginal, options: options)
+    } catch {
+      // The original goes along either way.
+      if keepsOriginal { return attachments }
+      throw error
+    }
     let thumbnailPath = writeImageThumbnail(fitted.url, to: thumbnail) ? relativePath(thumbnail) : ""
-    return PickedAttachment(
-      path: relativePath(fitted.url), name: fitted.name, mimeType: fitted.mimeType,
-      sizeBytes: Double(fileSize(fitted.url)), kind: "image", width: fitted.width,
-      height: fitted.height, thumbnailPath: thumbnailPath)
+    attachments.append(
+      PickedAttachment(
+        path: relativePath(fitted.url), name: fitted.name, mimeType: fitted.mimeType,
+        sizeBytes: Double(fileSize(fitted.url)), kind: keepsOriginal ? "converted" : "image",
+        width: fitted.width, height: fitted.height, thumbnailPath: thumbnailPath))
+    return attachments
   }
 
   private struct FittedImage {
@@ -239,7 +273,7 @@ private enum AttachmentPicker {
   /// apps/mobile's composer image fit: a supported original under the byte cap keeps its bytes
   /// unless a PNG or JPEG edge is over the limit; anything else renders as JPEG until it fits.
   private static func fitImage(
-    _ file: URL, name: String, mimeType: String, keepsFormat: Bool,
+    _ file: URL, name: String, mimeType: String, keepsFormat: Bool, keepsOriginal: Bool,
     options: AttachmentPickerOptions
   ) throws -> FittedImage {
     guard let source = CGImageSourceCreateWithURL(file as CFURL, nil) else {
@@ -280,7 +314,7 @@ private enum AttachmentPicker {
           throw RuntimeError("\(name) exceeds the attachment limit.")
         }
         try data.write(to: output, options: .atomic)
-        try? FileManager.default.removeItem(at: file)
+        if !keepsOriginal { try? FileManager.default.removeItem(at: file) }
         return FittedImage(
           url: output, name: outputName, mimeType: outputMime, width: Double(image.width),
           height: Double(image.height))
@@ -321,9 +355,11 @@ private enum AttachmentPicker {
     return orientation >= 5 ? (height, width) : (width, height)
   }
 
-  private static func writeImageThumbnail(_ file: URL, to destination: URL) -> Bool {
+  private static func writeImageThumbnail(
+    _ file: URL, to destination: URL, maxEdge: Double = thumbnailEdge
+  ) -> Bool {
     guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
-      let image = render(source, maxEdge: thumbnailEdge),
+      let image = render(source, maxEdge: maxEdge),
       let data = encode(image, png: false)
     else { return false }
     return (try? data.write(to: destination, options: .atomic)) != nil

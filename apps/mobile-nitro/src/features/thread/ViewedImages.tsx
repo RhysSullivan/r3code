@@ -21,6 +21,7 @@ import { svgImageLoaderFor } from "../../ui/RemoteImage.tsx";
 import { useTheme } from "../../ui/theme.ts";
 import type { ImageGalleryItem } from "../files/FilePreviews.tsx";
 import { TIMELINE_GUTTER, useTimelineEmbedWidth } from "./embedWidth.ts";
+import { ImageCaption } from "./MessageMarkdown.tsx";
 import { openImagePreview } from "../files/openImagePreview.ts";
 
 const GAP = 8;
@@ -170,7 +171,7 @@ export function ViewedImages(props: {
                   item.resource.path === asset.resource.path,
               );
         return (
-          <View key={path} layout={{ width }}>
+          <View key={path} layout={{ width, gap: 6 }}>
             {asset !== null ? (
               <Pressable
                 onPress={() => {
@@ -211,6 +212,7 @@ export function ViewedImages(props: {
                 <ActivityIndicator />
               </View>
             ) : null}
+            <ImageCaption alt={asset?.alt ?? ""} />
           </View>
         );
       })}

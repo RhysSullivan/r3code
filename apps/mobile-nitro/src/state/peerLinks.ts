@@ -1,3 +1,5 @@
+import { environmentThreadShells } from "./threads.ts";
+import { createCaptainReachAtom } from "@t3tools/client-runtime/state/captain";
 import { useAtomValue } from "@effect/atom-react";
 import {
   linkableMachines,
@@ -16,13 +18,15 @@ import { createPeerPairingCodeCommand } from "@t3tools/client-runtime/state/peer
 import { runAtomCommand, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationMessageContext } from "@t3tools/contracts/composerContext";
+import { threadContextsOutsideEnvironment } from "@t3tools/shared/composerContextReferences";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import * as Result from "effect/Result";
 import { useState } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime.ts";
-import { buildPairingUrl } from "../features/settings/pairing.ts";
+import { buildPairingUrl } from "@t3tools/client-runtime/pairing-links";
 import { relayEnvironmentDiscovery } from "./cloud.ts";
 import {
   connectExpectedPairingUrl,
@@ -33,11 +37,20 @@ import { appAtomRegistry } from "./registry.ts";
 import { environmentServerConfigsAtom } from "./threadList.ts";
 
 export const peerLinkEnvironment = createPeerLinkEnvironmentAtoms(connectionAtomRuntime);
+
+/** Where else the listed captains can take over threads. */
+export const captainReachAtom = createCaptainReachAtom({
+  listedCaptainsAtom: environmentThreadShells.listedCaptainsAtom,
+  linkNamesAtom: (environmentId) => peerLinkEnvironment.names({ environmentId, input: {} }),
+});
 export const threadHandoffEnvironment = createThreadHandoffEnvironmentAtoms(connectionAtomRuntime);
 
 const mintPairingCode = createPeerPairingCodeCommand(connectionAtomRuntime);
 
 const NO_LINKS = Atom.make(AsyncResult.initial<{ readonly links: ReadonlyArray<never> }>());
+const NO_LINK_NAMES: ReturnType<typeof peerLinkEnvironment.names> = Atom.make(
+  AsyncResult.initial(),
+);
 const NO_PERMISSION = Atom.make(false);
 
 /** Whether `environmentId` offers links and this app may move its threads over one. */
@@ -53,6 +66,36 @@ export function useCanMoveThreads(environmentId: EnvironmentId | null): boolean 
       permitted &&
       offersLinkedEnvironments(environmentId === null ? undefined : configs.get(environmentId)),
   );
+}
+
+/**
+ * The first thread a draft names that no agent on `environmentId` can read, as it is neither there
+ * nor on a machine that one links to. Undefined also while its links are being read.
+ */
+export function useFindThreadOutOfReach(environmentId: EnvironmentId | null) {
+  const offered = useAtomValue(
+    environmentServerConfigsAtom,
+    (configs) => environmentId !== null && offersLinkedEnvironments(configs.get(environmentId)),
+  );
+  const names = useAtomValue(
+    offered && environmentId !== null
+      ? peerLinkEnvironment.names({ environmentId, input: {} })
+      : NO_LINK_NAMES,
+  );
+  return (text: string, context: OrchestrationMessageContext | undefined) =>
+    environmentId === null || context === undefined || (offered && AsyncResult.isInitial(names))
+      ? undefined
+      : threadContextsOutsideEnvironment({
+          text,
+          records: context.records,
+          environmentId,
+          linkedEnvironments: new Map(
+            (AsyncResult.getOrElse(names, () => null)?.links ?? []).map((link) => [
+              link.environmentId,
+              link.label,
+            ]),
+          ),
+        })[0];
 }
 
 /** apps/mobile's useLinkableMachines: the user's other machines, Connect-only ones included. */

@@ -1,8 +1,11 @@
+import type { HomeSection as HomePage } from "@t3tools/client-runtime/home-sections";
 import type { GuideDiffFocus } from "@t3tools/client-runtime/review-guide-tour";
 import type { ScheduledTaskTemplate } from "@t3tools/client-runtime/scheduled-task-templates";
 import type { IssueCandidatesTarget } from "@t3tools/client-runtime/state/issues";
 import type { TextSettingKey } from "@t3tools/client-runtime/settings-text";
+import type { GitRepositoryRouteParams } from "@t3tools/client-runtime/state/thread-repositories";
 import type { DefaultBranchConfirmableAction } from "@t3tools/client-runtime/state/vcs";
+import type { TopicProjectTarget } from "@t3tools/client-runtime/topic-project-details";
 import type { AssetResource } from "@t3tools/contracts/assets";
 import type {
   EnvironmentId,
@@ -11,6 +14,7 @@ import type {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { IssueListEntry } from "@t3tools/contracts/issue";
 import type { ThreadGroup } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -21,6 +25,7 @@ import type {
   PullRequestSummary,
 } from "@t3tools/contracts/pullRequest";
 import type { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+import type { TopicProjectDocKind } from "@t3tools/contracts/topicProject";
 
 /** The root stack: just the tabs. `Tabs` params open a screen in a tab's stack. */
 export type RootRoutes = {
@@ -155,9 +160,8 @@ export type DetailRoutes = AddProjectRoutes & {
   ThreadReview: {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
-    /** A turn's diff to open on, at its changed file `path`, from a chat file link's Open diff. */
-    readonly turnCount?: number;
-    readonly path?: string;
+    /** A tracked repository to open the review on, from that repository's git page. */
+    readonly repositoryPath?: string;
   };
   /** An agent's HTML render full screen. */
   HtmlRender: {
@@ -234,18 +238,42 @@ export type DetailRoutes = AddProjectRoutes & {
         readonly items: ReadonlyArray<
           { readonly title: string } & (
             | { readonly url: string }
-            | { readonly resource: AssetResource }
+            | {
+                readonly resource: AssetResource;
+                /** Shown first where the viewer can fetch the original later, as on iOS. */
+                readonly smallerCopy?: AssetResource;
+              }
           )
         >;
         readonly initialIndex?: number;
       }
   );
+  /** A project's page: its texts and files, its other chats and the start of its main one. */
+  TopicProject: TopicProjectTarget & {
+    /** The chat it was opened from. */
+    readonly from?: ScopedThreadRef;
+  };
+  TopicProjectText: TopicProjectTarget & { readonly file: "instructions" | "memory" };
+  TopicProjectFiles: TopicProjectTarget;
+  TopicProjectNote: TopicProjectTarget;
+  TopicProjectDoc: TopicProjectTarget & {
+    readonly kind: TopicProjectDocKind;
+    readonly fileName: string;
+  };
+  TopicProjectForm: TopicProjectTarget & { readonly name: string; readonly summary: string };
+  NewTopicProject: { readonly environmentId: EnvironmentId };
   /** apps/mobile's git overview sheet for the thread's checkout. */
-  GitOverview: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
-  GitCommit: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
+  GitOverview: GitRepositoryRouteParams & {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+  };
+  GitCommit: GitRepositoryRouteParams & {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+  };
   GitBranches: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
   /** apps/mobile's GitConfirmSheet: `confirmAction` was asked for on the default branch. */
-  GitConfirm: {
+  GitConfirm: GitRepositoryRouteParams & {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
     readonly confirmAction: DefaultBranchConfirmableAction;
@@ -338,6 +366,7 @@ export type SettingsRoutes = {
   AccessClient: { readonly clientKey: string; readonly everywhere?: boolean };
   PairingLink: { readonly environmentId: EnvironmentId };
   LinkEnvironment: { readonly environmentId: EnvironmentId };
+  LinkSeveral: { readonly environmentId: EnvironmentId };
   LinkedEnvironments: { readonly environmentId: EnvironmentId };
   EnvironmentRoute: { readonly environmentId: EnvironmentId; readonly routeId: string };
   EnvironmentDiagnosis: { readonly environmentId: EnvironmentId };
@@ -363,6 +392,8 @@ export type SettingsRoutes = {
   VoiceAdvanced: undefined;
   VoiceModels: { readonly environmentId: EnvironmentId };
   CloudVoice: { readonly environmentId: EnvironmentId };
+  ReadAloudProvider: undefined;
+  ReadAloudChoice: { readonly kind: "model" | "voice" };
   Providers: undefined;
   /** One provider account on several environments, by the keys of its row. */
   ProviderEnvironments: { readonly accountKeys: ReadonlyArray<string> };
@@ -470,7 +501,8 @@ export type SettingsRoutes = {
   /** apps/mobile's ConnectOnboarding: the account's environments, after a T3 Connect sign-in. */
   ConnectOnboarding: undefined;
   /** Overflow navigation tabs opened from the top of Settings when not pinned to the tab bar. */
-  OverflowChats: undefined;
+  /** A page of Home that has no tab. */
+  OverflowChats: { readonly page: HomePage };
   OverflowPullRequests: undefined;
   OverflowIssues: undefined;
   OverflowUsage: undefined;

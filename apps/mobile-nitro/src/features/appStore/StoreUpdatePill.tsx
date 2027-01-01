@@ -9,12 +9,14 @@ import { Icon } from "../../ui/Icon.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
 import { useSafeArea } from "../../ui/safeArea.ts";
 import { useTheme } from "../../ui/theme.ts";
-import { openStorePage, storeUpdateAtom } from "./storeUpdate.ts";
+import { releasedBuild } from "./releasedBuild.ts";
+import { installPage, openStorePage, storeUpdateAtom } from "./storeUpdate.ts";
 
-/** The store release to offer, or null once the user has closed its notice. */
+/** The store release to offer, or null once the user has closed its notice. An optional build of ours gets none. */
 export function useOfferedStoreUpdate(): string | null {
   const update = useAtomValue(storeUpdateAtom);
   const dismissed = useAtomValue(preferencesAtom, (prefs) => prefs.dismissedStoreUpdate);
+  if (installPage !== null && releasedBuild.optional) return null;
   return update === dismissed ? null : update;
 }
 

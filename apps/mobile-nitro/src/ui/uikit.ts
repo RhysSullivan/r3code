@@ -1,3 +1,5 @@
+import type { ComposerContextClipboardFragment } from "@t3tools/contracts/composerContextClipboard";
+import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import { type ImageViewerItem, T3UIKit } from "app-t3uikit";
 import * as Base64 from "effect/encoding/Base64";
 import { msg } from "gt-i18n";
@@ -5,6 +7,7 @@ import { Platform } from "nitro-ui-core";
 
 import { m } from "../i18n/messages.ts";
 import { copyText as copyPlatformText, t3Platform } from "../platform/native.ts";
+import { hasNative } from "../lib/nativeParts.ts";
 
 let native: T3UIKit | undefined;
 
@@ -78,6 +81,16 @@ export function rasterizeSvg(svg: string, pixelSize: number): Promise<ArrayBuffe
   return native.rasterizeSvg(svg, pixelSize);
 }
 
+/** PNG bytes of an emoji, or of bold letters on their rounded tile when `colors` are given. */
+export function rasterizeGlyph(
+  text: string,
+  colors: { readonly foreground: string; readonly background: string } | null,
+  pixelSize: number,
+): Promise<ArrayBuffer> {
+  native ??= new T3UIKit();
+  return native.rasterizeGlyph(text, colors?.foreground ?? "", colors?.background ?? "", pixelSize);
+}
+
 /** apps/mobile's native image gallery (iOS); `onDismiss` fires once it is gone. */
 export function presentImageViewer(
   items: ImageViewerItem[],
@@ -109,6 +122,12 @@ export function presentImageViewer(
 export function updateImageViewer(index: number, url: string): void {
   native ??= new T3UIKit();
   native.updateImageViewer(index, url);
+}
+
+/** Delivers the open gallery the address of the original behind a page's smaller copy. */
+export function updateImageViewerOriginal(index: number, url: string): void {
+  native ??= new T3UIKit();
+  native.updateImageViewerOriginal(index, url);
 }
 
 /** A video's first frame as JPEG bytes, for an inline player's poster. */
@@ -306,6 +325,11 @@ export const hitchRecorder = {
   clear: (): void => (native ??= new T3UIKit()).clearHitches(),
 };
 
+export function announceStatus(message: string): void {
+  native ??= new T3UIKit();
+  native.announceStatus(message);
+}
+
 export function impactHaptic(): void {
   native ??= new T3UIKit();
   native.impactHaptic();
@@ -325,6 +349,12 @@ export function setComposeTabHidden(hidden: boolean): void {
   native ??= new T3UIKit();
   native.setComposeTabHidden(hidden);
   native.setComposeFabShown(true);
+}
+
+/** See T3UIKit.setTabBarReplaced: no tab bar in any form, because the sidebar leads everywhere. */
+export function setTabBarReplaced(replaced: boolean): void {
+  native ??= new T3UIKit();
+  native.setTabBarReplaced(replaced);
 }
 
 /** See T3UIKit.setAndroidNavigationStyle: syncs the native chrome palette. */
@@ -366,10 +396,47 @@ export function copyText(text: string): void {
   copyPlatformText(text);
 }
 
+/** Whether {@linkcode copyWithContext} can bring the records along. An older app copies only text. */
+export function canCopyWithContext(): boolean {
+  native ??= new T3UIKit();
+  return hasNative(native, "copyWithContext");
+}
+
+/**
+ * Copies `text` with the context records it names, so that pasting it into a composer brings their
+ * chips along; only the text when the records are too large for the clipboard, or the app older.
+ */
+export function copyWithContext(text: string, fragment: ComposerContextClipboardFragment): void {
+  const encoded = encodeComposerContextFragment(fragment);
+  if (!encoded) return copyText(text);
+  native ??= new T3UIKit();
+  if (!hasNative(native, "copyWithContext")) return copyText(text);
+  native.copyWithContext(text, encoded);
+}
+
+/** Adds the records to what the system just copied, see T3UIKit.attachContextToCopy. */
+export function attachContextToCopy(
+  text: string,
+  fragment: ComposerContextClipboardFragment,
+  expectedText: string,
+): void {
+  const encoded = encodeComposerContextFragment(fragment);
+  if (!encoded) return;
+  native ??= new T3UIKit();
+  if (hasNative(native, "attachContextToCopy"))
+    native.attachContextToCopy(text, encoded, expectedText);
+}
+
 /** The system share sheet for a link. */
 export function shareUrl(url: string): void {
   native ??= new T3UIKit();
   native.shareURL(url);
+}
+
+/** The system share sheet for plain text. */
+export function shareText(text: string): void {
+  native ??= new T3UIKit();
+  native.shareText(text);
 }
 
 /** The system share sheet for bytes as a file; resolves whether the user shared or saved it. */

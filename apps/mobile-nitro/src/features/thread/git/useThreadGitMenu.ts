@@ -40,6 +40,7 @@ import {
   termKind,
   useThreadGit,
 } from "./threadGit.ts";
+import { openForgePage } from "../../../navigation/forgePages.ts";
 
 export function compactStatus(status: VcsStatusResult | null, resolve: MessageResolver): string {
   if (status === null) return resolve(msg("Checking status"));
@@ -152,7 +153,7 @@ export function useThreadGitMenu(input: {
   const busy = git.operationLabel !== null;
   const isRepo = status?.isRepo ?? true;
   const tracksRepositories = (project?.trackedFolders?.length ?? 0) > 0;
-  // A plain folder that tracks repositories has no branch of its own; its turns still have diffs.
+  // A plain folder that tracks repositories has no branch of its own.
   const repositoriesOnly = !isRepo && tracksRepositories;
 
   const quickAction = (() => {
@@ -259,7 +260,7 @@ export function useThreadGitMenu(input: {
               ),
         onPress: () => {
           if (shell === null) return;
-          navigation.push("PullRequest", {
+          openForgePage(navigation, "PullRequest", {
             environmentId: shell.environmentId,
             projectId: shell.projectId,
             host: link.host,
@@ -338,7 +339,7 @@ export function useThreadGitMenu(input: {
       title: m(msg("Review changes")),
       icon: "text.bubble",
       disabled: !(isRepo || repositoriesOnly),
-      subtitle: m(msg("Turn diffs and worktree changes")),
+      subtitle: m(msg("Branch and uncommitted changes")),
       onPress: () =>
         input.onOpenReview ? input.onOpenReview() : navigation.push("ThreadReview", threadRef),
     },

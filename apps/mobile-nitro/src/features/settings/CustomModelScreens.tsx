@@ -499,7 +499,8 @@ export function CustomModelChoiceScreen() {
   );
 }
 
-const SHOWN_SOURCES = 20;
+/** Our fork: every match shows, so upstream's "Show all" row never appears. */
+const SHOWN_SOURCES = Infinity;
 
 export function CustomModelCopyScreen() {
   const m = useMessages();

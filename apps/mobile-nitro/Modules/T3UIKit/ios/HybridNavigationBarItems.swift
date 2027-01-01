@@ -1051,6 +1051,10 @@ final class NavigationBarItemsView: UIView, UISearchResultsUpdating, UISearchCon
 
   func setSearchText(_ text: String) {
     guard let searchController else { return }
+    if !searchController.isActive {
+      searchController.isActive = true
+      searchController.searchBar.becomeFirstResponder()
+    }
     searchController.searchBar.text = text
     onSearchTextChanged?.callAndForget(text)
   }
@@ -1091,13 +1095,15 @@ private final class BrandTitleView: UIView {
     stack.translatesAutoresizingMaskIntoConstraints = false
     addSubview(stack)
 
-    let mark = UIImageView(image: UIImage(named: "T3Wordmark"))
+    // This fork's builds put their own logo and name here, see scripts/personal/nitro/identity.py.
+    let lockup = UIImage(named: "BrandLockup")
+    let mark = UIImageView(image: lockup ?? UIImage(named: "T3Wordmark"))
     mark.tintColor = .label
     mark.contentMode = .scaleAspectFit
     mark.translatesAutoresizingMaskIntoConstraints = false
     NSLayoutConstraint.activate([
-      mark.heightAnchor.constraint(equalToConstant: 15),
-      mark.widthAnchor.constraint(equalToConstant: 15 * 94.3941 / 56.96),
+      mark.heightAnchor.constraint(equalToConstant: lockup?.size.height ?? 15),
+      mark.widthAnchor.constraint(equalToConstant: lockup?.size.width ?? 15 * 94.3941 / 56.96),
     ])
 
     let suffix = UILabel()
@@ -1136,8 +1142,10 @@ private final class BrandTitleView: UIView {
     ])
 
     stack.addArrangedSubview(mark)
-    stack.addArrangedSubview(suffix)
-    stack.addArrangedSubview(pill)
+    if lockup == nil {
+      stack.addArrangedSubview(suffix)
+      stack.addArrangedSubview(pill)
+    }
 
     NSLayoutConstraint.activate([
       stack.leadingAnchor.constraint(equalTo: leadingAnchor),
