@@ -1,0 +1,13 @@
+import { bridge } from "./bridge";
+let mem;
+const store = () => (mem ??= new Map(Object.entries(bridge.stored)));
+export const getItem = (key) => store().get(key) ?? null;
+export const setItem = (key, value) => void store().set(key, value);
+export const getItemAsync = async (key) => getItem(key);
+export const setItemAsync = async (key, value) => setItem(key, value);
+export const deleteItemAsync = async (key) => void store().delete(key);
+export const isAvailableAsync = async () => true;
+export const WHEN_UNLOCKED = 0;
+export const AFTER_FIRST_UNLOCK = 1;
+export const AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY = 2;
+export const WHEN_UNLOCKED_THIS_DEVICE_ONLY = 3;

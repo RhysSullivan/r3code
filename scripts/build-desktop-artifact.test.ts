@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Tests use Node's glob matcher and module resolution to inspect electron-builder.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
@@ -41,6 +42,7 @@ import {
   verifyPackagedBundleIsSelfContained,
   WindowsPackagedPayloadValidationError,
   stageCursorSdkPlatformPackages,
+  withoutLeftOutPackages,
   WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT,
   WINDOWS_SERVER_ASAR_IGNORE_GLOBS,
   WINDOWS_SERVER_ASAR_RESOURCE,
@@ -519,6 +521,21 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     );
   });
 
+  it.effect("leaves out only the packages a build names", () =>
+    Effect.gen(function* () {
+      const dependencies = { "@cursor/sdk": "1.0.22", "node-pty": "1.1.0" };
+      const build = (env: Record<string, string>) =>
+        withoutLeftOutPackages(dependencies).pipe(
+          Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+        );
+      assert.deepStrictEqual(yield* build({}), dependencies);
+      assert.deepStrictEqual(
+        yield* build({ T3CODE_LEFT_OUT_PACKAGES: "@cursor/sdk,transcribe-cpp" }),
+        { "node-pty": "1.1.0" },
+      );
+    }),
+  );
+
   it.effect("ships Cursor platform assets outside asar for spawning and native loading", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -941,7 +958,12 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     ),
   );
 
-  it.effect("packages the macOS preview's PR bundle as untrusted", () =>
+  // A copy of the repository without its workflows has nothing to check here.
+  it.effect.skipIf(
+    !NodeFS.existsSync(
+      new URL("../.github/workflows/desktop-macos-preview-publish.yml", import.meta.url),
+    ),
+  )("packages the macOS preview's PR bundle as untrusted", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;

@@ -149,6 +149,24 @@ const smokeCliArchive = Effect.fn("smokeCliArchive")(function* (input: {
     });
   }
 
+  // Scaling a picture loads a native library from the archive; the server only logs its absence.
+  const picture = path.join(scratch, "dot.png");
+  const scaled = path.join(scratch, "dot.webp");
+  yield* fs.writeFile(
+    picture,
+    Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+      "base64",
+    ),
+  );
+  const scaling = yield* runExecutable(executable, ["__scale-image", picture, scaled], contentDir);
+  if (scaling.exitCode !== 0 || !(yield* fs.exists(scaled))) {
+    return yield* new CliArchiveSmokeError({
+      step: "scaling a picture",
+      detail: `exit ${String(scaling.exitCode)}\n${scaling.stdout}${scaling.stderr}`,
+    });
+  }
+
   const net = yield* NetService.NetService;
   const port = yield* net.findAvailablePort(47700);
   const home = path.join(scratch, "home");

@@ -148,6 +148,7 @@ function launcherFixture() {
   for (const file of [
     "scripts/check-changed.ts",
     "scripts/check-changed-command.ts",
+    "scripts/lib/matching-tests.ts",
     ".github/scripts/ci-changes.cjs",
   ]) {
     write(file, NodeFS.readFileSync(NodePath.join(import.meta.dirname, "..", file), "utf8"));
@@ -214,27 +215,31 @@ function launcherFixture() {
   }
   const git = (...args: Array<string>) =>
     NodeChildProcess.execFileSync("git", args, { cwd: root, stdio: "pipe", env });
+  const commit = () => {
+    git("add", ".");
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "-c",
+      "core.hooksPath=",
+      "commit",
+      "-m",
+      "fixture",
+    );
+  };
   git("init");
-  git("add", ".");
-  git(
-    "-c",
-    "user.name=Fixture",
-    "-c",
-    "user.email=fixture@example.invalid",
-    "-c",
-    "commit.gpgsign=false",
-    "-c",
-    "core.hooksPath=",
-    "commit",
-    "-m",
-    "fixture",
-  );
+  commit();
   const records = NodePath.join(root, "records");
   NodeFS.mkdirSync(records);
   return {
     root,
     source,
     write,
+    commit,
     run(
       failStep = "",
       extraArgs: ReadonlyArray<string> = [],
@@ -455,4 +460,38 @@ it("reports which input category changed when files mutate during a passing run"
   expect(
     NodeFS.existsSync(NodePath.join(project.root, "node_modules/.cache/check-changed.json")),
   ).toBe(false);
+});
+
+it("--importers also runs the tests that import what changed, each story of the server on its own", () => {
+  using project = launcherFixture();
+  project.write("apps/server/package.json", JSON.stringify({ name: "t3" }));
+  project.write("pnpm-workspace.yaml", "packages:\n  - packages/*\n  - apps/*\n  - infra/*\n");
+  project.write("apps/server/stories/Long.story.ts", 'import "../src/part.ts"; // longer');
+  project.write("apps/server/stories/Short.story.ts", 'import "../src/part.ts";');
+  project.write("apps/server/stories/Other.story.ts", "");
+  project.write("infra/relay/package.json", JSON.stringify({ name: "relay" }));
+  project.write("infra/relay/stories/Relay.story.ts", 'import "../../../apps/server/src/part.ts";');
+  project.write("apps/server/stories/Gone.story.ts", 'import "../src/part.ts";');
+  project.commit();
+  project.write("apps/server/src/part.ts", "export const value = 2;\n");
+  NodeFS.rmSync(NodePath.join(project.root, "apps/server/stories/Gone.story.ts"));
+  const stories = () =>
+    project
+      .calls()
+      .filter(({ args }) => args.some((arg) => arg.endsWith(".story.ts")))
+      .map(({ args }) => args);
+
+  const without = project.run();
+  expect(without.status, without.stdout + without.stderr).toBe(0);
+  expect(stories()).toEqual([]);
+
+  // What passed without them is not what passed with them.
+  const failed = project.run("test", ["--importers"]);
+  expect(failed.status, failed.stdout + failed.stderr).toBe(1);
+  expect(failed.stdout).toContain("> vp importers (3 files)  FAIL");
+  expect(stories().toSorted()).toEqual([
+    ["test", "run", "apps/server/stories/Long.story.ts"],
+    ["test", "run", "apps/server/stories/Short.story.ts"],
+    ["test", "run", "infra/relay/stories/Relay.story.ts"],
+  ]);
 });

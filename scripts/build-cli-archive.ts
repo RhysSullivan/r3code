@@ -28,6 +28,7 @@ import {
   createStagePatchedDependencies,
   createStageWorkspaceConfig,
   pruneCursorSdkBuilds,
+  withoutLeftOutPackages,
   pruneOnnxBindings,
   resolveFffNativeDependencies,
   STAGE_INSTALL_ARGS,
@@ -165,7 +166,7 @@ const stageRuntimeExternals = Effect.fn("stageRuntimeExternals")(function* (inpu
     });
   }
   const dependencies = {
-    ...selectCliRuntimeExternalDependencies(serverDependencies),
+    ...(yield* withoutLeftOutPackages(selectCliRuntimeExternalDependencies(serverDependencies))),
     ...resolveFffNativeDependencies(input.platform, input.arch, fffNodeVersion),
   };
   const patchedDependencies = createStagePatchedDependencies(
@@ -211,8 +212,10 @@ const stageRuntimeExternals = Effect.fn("stageRuntimeExternals")(function* (inpu
     "vp install --prod (cli archive runtime externals)",
   );
 
-  yield* pruneOnnxBindings(input.stageDir, input.platform, input.arch);
-  yield* pruneCursorSdkBuilds(input.stageDir);
+  if ("onnxruntime-node" in dependencies) {
+    yield* pruneOnnxBindings(input.stageDir, input.platform, input.arch);
+  }
+  if ("@cursor/sdk" in dependencies) yield* pruneCursorSdkBuilds(input.stageDir);
   const platformKey = cliArchivePlatformKey(input.platform, input.arch);
   const prebuildsDir = path.join(input.stageDir, "node_modules/node-pty/prebuilds");
   const foreignPrebuilds = (yield* fs

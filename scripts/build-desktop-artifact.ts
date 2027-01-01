@@ -33,10 +33,11 @@ import {
 } from "./update-release-package-versions.ts";
 import { applyWebBrandAssets } from "./apply-web-brand-assets.ts";
 import {
-  BRAND_ASSET_PATHS,
+  FORK_DESKTOP_ICON_PATHS,
   resolveWebAssetBrandForChannel,
   type WebAssetBrand,
 } from "./lib/brand-assets.ts";
+import { withProductName } from "./lib/product-name.ts";
 import { getDefaultBuildArch } from "./lib/build-target-arch.ts";
 import {
   findInlinedExternalPackages,
@@ -134,6 +135,7 @@ export const readWorkspaceConfig = Effect.fn("readWorkspaceConfig")(function* ()
 
 interface DesktopBuildIconAssets {
   readonly macIconPng: string;
+  readonly macSmallIconPng: string;
   readonly linuxIconPng: string;
   readonly windowsIconIco: string;
 }
@@ -1499,6 +1501,18 @@ export function resolveMergedStageDependencies(input: {
   };
 }
 
+/** For a build whose machine never uses a feature: its large packages, loaded only on use, stay out. */
+export const withoutLeftOutPackages = Effect.fn("withoutLeftOutPackages")(function* (
+  dependencies: Readonly<Record<string, string>>,
+) {
+  const leftOut = (yield* Config.String("T3CODE_LEFT_OUT_PACKAGES").pipe(Config.withDefault("")))
+    .split(",")
+    .map((name) => name.trim());
+  return Object.fromEntries(
+    Object.entries(dependencies).filter(([name]) => !leftOut.includes(name)),
+  );
+});
+
 /** Cursor's helper lookup falls through the archive to this real resources tree. */
 export const stageCursorSdkPlatformPackages = Effect.fn("stageCursorSdkPlatformPackages")(
   function* (nodeModulesDir: string, destination: string) {
@@ -2714,6 +2728,7 @@ const stageMacModifierPair = Effect.fn("stageMacModifierPair")(function* (input:
 
 const generateMacIconSet = Effect.fn("build-desktop-artifact.generateMacIconSet")(function* (
   sourcePng: string,
+  smallSourcePng: string,
   targetIcns: string,
   tmpRoot: string,
   path: Path.Path,
@@ -2728,7 +2743,7 @@ const generateMacIconSet = Effect.fn("build-desktop-artifact.generateMacIconSet"
     yield* runCommand(
       ChildProcess.make(
         {},
-      )`sips -z ${size} ${size} ${sourcePng} --out ${path.join(iconsetDir, `icon_${size}x${size}.png`)}`,
+      )`sips -z ${size} ${size} ${size <= 32 ? smallSourcePng : sourcePng} --out ${path.join(iconsetDir, `icon_${size}x${size}.png`)}`,
       { label: `sips icon ${size}x${size}`, verbose },
     );
 
@@ -2736,7 +2751,7 @@ const generateMacIconSet = Effect.fn("build-desktop-artifact.generateMacIconSet"
     yield* runCommand(
       ChildProcess.make(
         {},
-      )`sips -z ${retinaSize} ${retinaSize} ${sourcePng} --out ${path.join(iconsetDir, `icon_${size}x${size}@2x.png`)}`,
+      )`sips -z ${retinaSize} ${retinaSize} ${retinaSize <= 32 ? smallSourcePng : sourcePng} --out ${path.join(iconsetDir, `icon_${size}x${size}@2x.png`)}`,
       { label: `sips icon ${size}x${size}@2x`, verbose },
     );
   }
@@ -2750,6 +2765,7 @@ const generateMacIconSet = Effect.fn("build-desktop-artifact.generateMacIconSet"
 const stageMacIcons = Effect.fn("build-desktop-artifact.stageMacIcons")(function* (
   stageResourcesDir: string,
   sourcePng: string,
+  smallSourcePng: string,
   verbose: boolean,
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -2773,7 +2789,7 @@ const stageMacIcons = Effect.fn("build-desktop-artifact.stageMacIcons")(function
     verbose,
   });
 
-  yield* generateMacIconSet(sourcePng, iconIcnsPath, tmpRoot, path, verbose);
+  yield* generateMacIconSet(sourcePng, smallSourcePng, iconIcnsPath, tmpRoot, path, verbose);
 });
 
 export const stageDesktopDmgBackground = Effect.fn("stageDesktopDmgBackground")(function* (
@@ -2978,20 +2994,8 @@ export function resolveDesktopWebAssetBrand(version: string): WebAssetBrand {
   return resolveWebAssetBrandForChannel(resolveDesktopUpdateChannel(version));
 }
 
-export function resolveDesktopBuildIconAssets(version: string): DesktopBuildIconAssets {
-  if (resolveDesktopUpdateChannel(version) === "nightly") {
-    return {
-      macIconPng: BRAND_ASSET_PATHS.nightlyMacIconPng,
-      linuxIconPng: BRAND_ASSET_PATHS.nightlyLinuxIconPng,
-      windowsIconIco: BRAND_ASSET_PATHS.nightlyWindowsIconIco,
-    };
-  }
-
-  return {
-    macIconPng: BRAND_ASSET_PATHS.productionMacIconPng,
-    linuxIconPng: BRAND_ASSET_PATHS.productionLinuxIconPng,
-    windowsIconIco: BRAND_ASSET_PATHS.productionWindowsIconIco,
-  };
+export function resolveDesktopBuildIconAssets(_version: string): DesktopBuildIconAssets {
+  return FORK_DESKTOP_ICON_PATHS;
 }
 
 export function resolveMockUpdateServerUrl(mockUpdateServerPort: number | undefined): string {
@@ -3119,24 +3123,33 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
         CFBundleIconName: "app-icon",
         // macOS 26 offers Messages/Mail codes in every text field unless opted out.
         NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac: true,
-        NSLocalNetworkUsageDescription:
+        NSLocalNetworkUsageDescription: withProductName(
           "T3 Code connects to devices on your local network for remote environments and commands run by terminals and coding agents.",
-        NSCalendarsUsageDescription:
+        ),
+        NSCalendarsUsageDescription: withProductName(
           "Commands you run in T3 Code may need access to your calendars.",
-        NSCalendarsFullAccessUsageDescription:
+        ),
+        NSCalendarsFullAccessUsageDescription: withProductName(
           "Commands you run in T3 Code may need to read and write your calendar events.",
-        NSCalendarsWriteOnlyAccessUsageDescription:
+        ),
+        NSCalendarsWriteOnlyAccessUsageDescription: withProductName(
           "Commands you run in T3 Code may need to add events to your calendars.",
-        NSScreenCaptureUsageDescription:
+        ),
+        NSScreenCaptureUsageDescription: withProductName(
           "T3 Code captures the active window when you use the window capture shortcut.",
-        NSCameraUsageDescription:
+        ),
+        NSCameraUsageDescription: withProductName(
           "T3 Code lets commands run by terminals and coding agents use the camera.",
-        NSMicrophoneUsageDescription:
+        ),
+        NSMicrophoneUsageDescription: withProductName(
           "T3 Code lets commands run by terminals and coding agents use the microphone.",
-        NSAppleEventsUsageDescription:
+        ),
+        NSAppleEventsUsageDescription: withProductName(
           "T3 Code lets commands run by terminals and coding agents control other apps.",
-        NSSpeechRecognitionUsageDescription:
+        ),
+        NSSpeechRecognitionUsageDescription: withProductName(
           "T3 Code transcribes your dictation on this Mac when you choose Apple Speech.",
+        ),
         // macOS lists an app under Default web browser only when it opens web
         // pages as documents as well as http and https links (see protocols).
         CFBundleDocumentTypes: [
@@ -3286,7 +3299,12 @@ const assertPlatformBuildResources = Effect.fn("assertPlatformBuildResources")(f
   verbose: boolean,
 ) {
   if (platform === "mac") {
-    yield* stageMacIcons(stageResourcesDir, iconAssets.macIconPng, verbose);
+    yield* stageMacIcons(
+      stageResourcesDir,
+      iconAssets.macIconPng,
+      iconAssets.macSmallIconPng,
+      verbose,
+    );
     return;
   }
 
@@ -4394,6 +4412,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     stageResourcesDir,
     {
       macIconPng: path.join(repoRoot, iconAssets.macIconPng),
+      macSmallIconPng: path.join(repoRoot, iconAssets.macSmallIconPng),
       linuxIconPng: path.join(repoRoot, iconAssets.linuxIconPng),
       windowsIconIco: path.join(repoRoot, iconAssets.windowsIconIco),
     },
@@ -4446,13 +4465,15 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   const stageDependencies =
     options.platform === "win"
       ? { ...resolvedDesktopRuntimeDependencies }
-      : resolveMergedStageDependencies({
-          platform: options.platform,
-          serverDependencies: resolvedServerDependencies,
-          desktopDependencies: resolvedDesktopRuntimeDependencies,
-          arch: options.arch,
-          fffNodeVersion: serverPackageJson.dependencies["@ff-labs/fff-node"],
-        });
+      : yield* withoutLeftOutPackages(
+          resolveMergedStageDependencies({
+            platform: options.platform,
+            serverDependencies: resolvedServerDependencies,
+            desktopDependencies: resolvedDesktopRuntimeDependencies,
+            arch: options.arch,
+            fffNodeVersion: serverPackageJson.dependencies["@ff-labs/fff-node"],
+          }),
+        );
   const stagePatchedDependencies = createStagePatchedDependencies(
     workspacePatchedDependencies,
     stageDependencies,
@@ -4531,7 +4552,7 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   yield* stageKeyringNativeBinaries(stageAppDir, options.platform, options.arch);
   if (options.platform !== "win") {
     yield* pruneOnnxBindings(stageAppDir, options.platform, options.arch);
-    yield* pruneCursorSdkBuilds(stageAppDir);
+    if ("@cursor/sdk" in stageDependencies) yield* pruneCursorSdkBuilds(stageAppDir);
   }
 
   if (options.platform === "win" && windowsServerAsarPath) {

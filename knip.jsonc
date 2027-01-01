@@ -36,6 +36,10 @@
         // These fixture scripts are injected into a browser page by path.
         "fixtures/*/*.js",
         "generate-mobile-wrapped.ts",
+        // A server runs it by path, to sign for Apple's push service.
+        "apns-token.mjs",
+        // check-changed.ts, the update lane and the phone previews run it by path.
+        "personal/nitro/installed-builds.ts",
         "knip-schemas.ts",
         "linux-after-pack.ts",
         "macos-after-pack.ts",
@@ -53,7 +57,8 @@
         "verify-windows-desktop-artifact.ts",
       ],
       // The `t3` npm package's files: copied into the package, never imported.
-      "ignore": ["npm-launcher/**"],
+      // scripts/phone resolves its imports by itself, from the phone app's packages.
+      "ignore": ["npm-launcher/**", "phone/**", "personal/phone-there.mjs"],
     },
     "apps/server": {
       // Vite+ pack entries and the launcher used by installed background services.

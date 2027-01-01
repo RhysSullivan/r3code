@@ -348,6 +348,14 @@ const resolveDevice = Effect.fn("nativeClient.resolveDevice")(function* (
       return yield* new NativeClientError({
         message: "mobile:install needs an Apple silicon Mac. Use vp run ios:dev on Intel Macs.",
       });
+    // Agents may start no simulator on this Mac while this file exists.
+    const hold = yield* (yield* FileSystem.FileSystem)
+      .readFileString(`${(yield* HostProcess.Environment).HOME}/.local/state/ios-sim/HOLD`)
+      .pipe(Effect.option);
+    if (Option.isSome(hold))
+      return yield* new NativeClientError({
+        message: `iOS simulators are on hold on this Mac. ${hold.value.trim()}`,
+      });
     const listing = yield* decodeSimulators(
       yield* command("xcrun", ["simctl", "list", "devices", "available", "--json"]),
     );
@@ -362,7 +370,7 @@ const resolveDevice = Effect.fn("nativeClient.resolveDevice")(function* (
       return yield* booted.length === 0
         ? new NativeClientError({
             message:
-              "No iOS simulator is booted. Open one with device_open, or boot one: xcrun simctl boot <udid>",
+              "No iOS simulator is booted. Open one with device_open, unless the owner of this Mac asked agents not to",
           })
         : choose(booted, "Several iOS simulators are booted. Pick one:");
     }
@@ -371,7 +379,7 @@ const resolveDevice = Effect.fn("nativeClient.resolveDevice")(function* (
       return yield* choose(booted, `No available iOS simulator with UDID ${requested}. Booted:`);
     if (simulator.state !== "Booted")
       return yield* new NativeClientError({
-        message: `Boot the selected simulator first: xcrun simctl boot ${requested}`,
+        message: `Simulator ${requested} is not booted. Open it with device_open, unless the owner of this Mac asked agents not to`,
       });
     return { id: simulator.udid, label: simulator.label };
   }

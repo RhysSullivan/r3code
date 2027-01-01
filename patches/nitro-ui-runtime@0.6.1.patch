@@ -70,3 +70,49 @@ index 7bf1c879a1b8c2c2f9aa624df4f8b9b4320eb926..6813c26940171acb1d6cdc2598224edc
      margelo::nitro::runtime::AndroidRuntime::registerNatives();
      nitroUIRegisterAppNatives();
    });
+diff --git a/Sources/NitroUIRuntime/NitroUIAppDelegate.swift b/Sources/NitroUIRuntime/NitroUIAppDelegate.swift
+index 93dd014..e528ccf 100644
+--- a/Sources/NitroUIRuntime/NitroUIAppDelegate.swift
++++ b/Sources/NitroUIRuntime/NitroUIAppDelegate.swift
+@@ -56,17 +56,35 @@ open class NitroUIAppDelegate: UIResponder, UIApplicationDelegate, @MainActor Ru
+     }
+   }
+ 
+-  private func runJavaScript() {
++  /// The JavaScript that a new runtime runs.
++  open func javaScriptURL() -> URL {
+     #if DEBUG
+     let file = "main.js"
+     #else
+     let file = "main.hbc"
+     #endif
+-    let url = Bundle.main.bundleURL.appendingPathComponent(file)
+-    do {
+-      _ = try runtime.runJavaScript(fromFileURL: url, sourceURL: url)
+-    } catch {
+-      fatalError("Could not start NitroUI: \(error)")
++    return Bundle.main.bundleURL.appendingPathComponent(file)
++  }
++
++  /// The JavaScript at `url` ended with an error. Returns what to run instead, or nothing to give up.
++  open func javaScriptFailed(at url: URL, error: any Error) -> URL? { nil }
++
++  /// The JavaScript ran to its end, before anything is on the screen.
++  open func javaScriptDidRun() {}
++
++  private func runJavaScript() {
++    var url = javaScriptURL()
++    while true {
++      do {
++        _ = try runtime.runJavaScript(fromFileURL: url, sourceURL: url)
++        return javaScriptDidRun()
++      } catch {
++        guard let next = javaScriptFailed(at: url, error: error) else {
++          fatalError("Could not start NitroUI: \(error)")
++        }
++        url = next
++        runtime = JSRuntime()
++      }
+     }
+   }
+ }

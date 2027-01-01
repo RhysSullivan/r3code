@@ -1,5 +1,5 @@
 diff --git a/Sources/NitroUINavigation/HybridNavigationScreen.swift b/Sources/NitroUINavigation/HybridNavigationScreen.swift
-index 4f57d30cf4068244b6e737486e198e021a1b5325..1cb27e23e72fced648035a3b6c324a3d8514d3ab 100644
+index 4f57d30cf4068244b6e737486e198e021a1b5325..4102c67c760b8c9ff6c1bbb2dc1178d68f3283f2 100644
 --- a/Sources/NitroUINavigation/HybridNavigationScreen.swift
 +++ b/Sources/NitroUINavigation/HybridNavigationScreen.swift
 @@ -15,6 +15,10 @@ final class HybridNavigationScreen: HybridNavigationScreenSpec {
@@ -24,7 +24,20 @@ index 4f57d30cf4068244b6e737486e198e021a1b5325..1cb27e23e72fced648035a3b6c324a3d
    var tabBarSFSymbol: String? {
      didSet { needsTabBarIconUpdate = true }
    }
-@@ -185,40 +193,49 @@ final class HybridNavigationScreen: HybridNavigationScreenSpec {
+@@ -76,6 +84,12 @@ final class HybridNavigationScreen: HybridNavigationScreenSpec {
+     set { viewController.viewController.tabBarItem.badgeValue = newValue }
+   }
+ 
++  var sharedTabPage: String? {
++    didSet {
++      if sharedTabPage != oldValue { (parentReference as? HybridNavigationTabs)?.sharedTabPageChanged() }
++    }
++  }
++
+   var sheetAllowedDetents: [Double]? {
+     didSet { needsSheetUpdate = true }
+   }
+@@ -185,40 +199,49 @@ final class HybridNavigationScreen: HybridNavigationScreenSpec {
          throw RuntimeError("No SF Symbol named \"\(symbol)\" found.")
        }
        item.image = image
@@ -101,7 +114,7 @@ index 4f57d30cf4068244b6e737486e198e021a1b5325..1cb27e23e72fced648035a3b6c324a3d
  
    @available(iOS 18, *)
 diff --git a/Sources/NitroUINavigation/HybridNavigationSplit.swift b/Sources/NitroUINavigation/HybridNavigationSplit.swift
-index c226d16550bdb66acfe23c318cd2719a58445beb..b548d9fc2452acb32e8ec639836d40aec9179f44 100644
+index c226d16550bdb66acfe23c318cd2719a58445beb..83911f76a0e2003ee3eb3f68cc6a60a289488b1f 100644
 --- a/Sources/NitroUINavigation/HybridNavigationSplit.swift
 +++ b/Sources/NitroUINavigation/HybridNavigationSplit.swift
 @@ -47,6 +47,7 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
@@ -252,17 +265,23 @@ index c226d16550bdb66acfe23c318cd2719a58445beb..b548d9fc2452acb32e8ec639836d40ae
    func restoreScreens() throws {
      updateControllersSoon()
    }
-@@ -245,11 +300,18 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
+@@ -245,11 +300,24 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
  
    func showSidebar() throws {
      if isCollapsed { return }
-+    if #available(iOS 26.0, *), showsInspectorColumn, !fitsThreeColumns() {
-+      hidSidebarForInspector = false
-+      coverColumnsWhileInspectorCloses()
-+      hideInspectorColumn()
-+      didCloseInspector()
++    guard #available(iOS 26.0, *), showsInspectorColumn, !fitsThreeColumns() else {
++      splitController.show(.primary)
++      return
 +    }
++    hidSidebarForInspector = false
++    coverColumnsWhileInspectorCloses()
++    hideInspectorColumn()
++    showsInspectorColumn = false
      splitController.show(.primary)
++    // React hears of the sidebar first, so that it knows what took the inspector's place.
++    displayModeChanged(
++      to: splitController.preferredSplitBehavior == .overlay ? .sidebaroverdetail : .sidebarbesidedetail)
++    didCloseInspector()
    }
  
    func hideSidebar() throws {
@@ -271,7 +290,7 @@ index c226d16550bdb66acfe23c318cd2719a58445beb..b548d9fc2452acb32e8ec639836d40ae
      splitController.hide(.primary)
    }
  
-@@ -313,8 +375,13 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
+@@ -313,8 +381,13 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
    private func setCollapsed(_ collapsed: Bool) {
      guard isCollapsed != collapsed else { return }
      isCollapsed = collapsed
@@ -285,7 +304,7 @@ index c226d16550bdb66acfe23c318cd2719a58445beb..b548d9fc2452acb32e8ec639836d40ae
      let currentListeners = Array(collapsedListeners.values)
      for listener in currentListeners {
        do {
-@@ -374,6 +441,7 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
+@@ -374,6 +447,7 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
      if animated, !isCollapsed, !details.isEmpty, detail.last !== shownDetail, splitController.displayMode == .oneOverSecondary {
        splitController.hide(.primary)
      }
@@ -293,7 +312,7 @@ index c226d16550bdb66acfe23c318cd2719a58445beb..b548d9fc2452acb32e8ec639836d40ae
    }
  
    private func setControllers(_ controllers: [UIViewController], in column: SplitColumn, animated: Bool) {
-@@ -384,6 +452,35 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
+@@ -384,6 +458,35 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
      column.navigation.setViewControllers(controllers, animated: animated)
    }
  
@@ -329,7 +348,7 @@ index c226d16550bdb66acfe23c318cd2719a58445beb..b548d9fc2452acb32e8ec639836d40ae
    private func didShow(in column: SplitColumn) {
      let count = column.navigation.viewControllers.count
      let removedCount = column.expectedCount - count
-@@ -413,15 +510,62 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
+@@ -413,15 +516,62 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
      }
    }
  
@@ -395,7 +414,7 @@ index c226d16550bdb66acfe23c318cd2719a58445beb..b548d9fc2452acb32e8ec639836d40ae
        }
        return
      }
-@@ -437,12 +581,122 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
+@@ -437,12 +587,122 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
    }
  
    private func didHideInspector() {
@@ -521,7 +540,7 @@ index c226d16550bdb66acfe23c318cd2719a58445beb..b548d9fc2452acb32e8ec639836d40ae
    // The user closed the inspector. React hears of it here and hides it as well.
    private func didCloseInspector() {
      showsInspectorColumn = false
-@@ -457,14 +711,203 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
+@@ -457,14 +717,204 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
      }
    }
  
@@ -600,7 +619,8 @@ index c226d16550bdb66acfe23c318cd2719a58445beb..b548d9fc2452acb32e8ec639836d40ae
 +          hidSidebarForInspector = true
 +          splitController.preferredDisplayMode = .secondaryOnly
 +        } else {
-+          splitController.preferredDisplayMode = .oneBesideSecondary
++          splitController.preferredDisplayMode =
++            preferredDisplayMode == .detailonly ? .secondaryOnly : .oneBesideSecondary
 +        }
 +      }
 +    }
@@ -725,13 +745,19 @@ index c226d16550bdb66acfe23c318cd2719a58445beb..b548d9fc2452acb32e8ec639836d40ae
    // A layout can be one of several in a row, and React must not change the split in the middle of one.
    private func reportDisplayModeSoon() {
      if reportsDisplayModeSoon { return }
-@@ -477,9 +920,12 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
+@@ -477,9 +927,17 @@ final class HybridNavigationSplit: HybridNavigationSplitSpec {
    }
  
    private func reportDisplayMode() {
 +    syncSidebarToggle()
      // The mode UIKit has while collapsed isn't an arrangement of the sidebar and detail.
-     guard !isCollapsed, let mode = SplitDisplayMode(splitController.displayMode), mode != displayMode else { return }
+-    guard !isCollapsed, let mode = SplitDisplayMode(splitController.displayMode), mode != displayMode else { return }
++    guard !isCollapsed, let mode = SplitDisplayMode(splitController.displayMode) else { return }
++    displayModeChanged(to: mode)
++  }
++
++  private func displayModeChanged(to mode: SplitDisplayMode) {
++    guard mode != displayMode else { return }
      displayMode = mode
 +    NotificationCenter.default.post(
 +      name: Notification.Name("T3SplitDisplayModeChanged"), object: splitController)
@@ -803,10 +829,16 @@ index ebde9e1afb3a217d4339282ce32030e091ed6e32..f4cbc24f0eb425c84aba0db101ef30f6
      notifyPop(removedCount)
    }
 diff --git a/Sources/NitroUINavigation/HybridNavigationTabs.swift b/Sources/NitroUINavigation/HybridNavigationTabs.swift
-index 261bc62209f17ba4ab25d13182aa0fde731b2ac1..45b05c36a1fb943c33f4b8358cdd56d82b6173b6 100644
+index 261bc62209f17ba4ab25d13182aa0fde731b2ac1..020ac345ca5225a94df9b0b2d1dd1af7e7de72c8 100644
 --- a/Sources/NitroUINavigation/HybridNavigationTabs.swift
 +++ b/Sources/NitroUINavigation/HybridNavigationTabs.swift
-@@ -28,6 +28,12 @@ final class HybridNavigationTabs: HybridNavigationTabsSpec {
+@@ -23,11 +23,18 @@ final class HybridNavigationTabs: HybridNavigationTabsSpec {
+   override init() throws {
+     try super.init()
+     tabBarController.delegate = delegate
++    delegate.onWillSelect = { [weak self] controller in self?.movePage(into: controller) }
+     delegate.onDidSelect = { [weak self] controller in self?.didSelect(controller) }
+   }
  
    func attachTo(parent: any HybridViewControllerSpec) throws {
      let parentController = parent.viewController
@@ -819,6 +851,98 @@ index 261bc62209f17ba4ab25d13182aa0fde731b2ac1..45b05c36a1fb943c33f4b8358cdd56d8
      parentController.addChild(tabBarController)
      tabBarController.view.frame = view.bounds
      tabBarController.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+@@ -80,19 +87,67 @@ final class HybridNavigationTabs: HybridNavigationTabsSpec {
+     return ListenerSubscription(remove: remove)
+   }
+ 
++  func sharedTabPageChanged() {
++    updateControllers()
++  }
++
++  /// The screen that several tabs show: the first of those with the same name.
++  private func page(named name: String) -> HybridNavigationScreen? {
++    return screens.first { $0.sharedTabPage == name }
++  }
++
++  /// The screens that have a tab. A page that others show has none of its own.
++  private var tabScreens: [HybridNavigationScreen] {
++    return screens.filter { screen in
++      guard let name = screen.sharedTabPage else { return true }
++      return page(named: name) !== screen
++    }
++  }
++
+   private func updateControllers() {
+-    let controllers = screens.map { $0.viewController.viewController }
+-    tabBarController.setViewControllers(controllers, animated: false)
++    let controllers = tabScreens.map { $0.viewController.viewController }
++    if tabBarController.viewControllers ?? [] != controllers {
++      tabBarController.setViewControllers(controllers, animated: false)
++    }
+     updateSelection()
+   }
+ 
+   private func updateSelection() {
+-    tabBarController.selectedIndex = Int(selectedIndex)
++    let index = Int(selectedIndex)
++    guard screens.indices.contains(index) else { return }
++    let screen = screens[index]
++    // While React is adding or removing tabs, the selected one can be missing.
++    guard let tab = tabScreens.firstIndex(where: { $0 === screen }) else { return }
++    movePage(into: screen.viewController.viewController)
++    if tabBarController.selectedIndex != tab { tabBarController.selectedIndex = tab }
++  }
++
++  /// Puts the page a tab shows into it, before UIKit brings that tab on screen.
++  private func movePage(into controller: UIViewController) {
++    guard let screen = tabScreens.first(where: { $0.viewController.viewController === controller }),
++      let name = screen.sharedTabPage, let page = page(named: name)?.viewController.viewController,
++      page.parent !== controller
++    else { return }
++    if let previous = page.parent {
++      // The tab bar can fade from one tab to the next, so the one left behind keeps a picture of the page.
++      if page.view.window != nil, let picture = page.view.snapshotView(afterScreenUpdates: false) {
++        previous.view.addSubview(picture)
++        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { picture.removeFromSuperview() }
++      }
++      page.willMove(toParent: nil)
++      page.view.removeFromSuperview()
++      page.removeFromParent()
++    }
++    controller.addChild(page)
++    page.view.frame = controller.view.bounds
++    page.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
++    controller.view.addSubview(page.view)
++    page.didMove(toParent: controller)
+   }
+ 
+   private func didSelect(_ controller: UIViewController) {
+     // UIKit's More tab, shown past five tabs, is not one of the screens.
+-    guard let index = tabBarController.viewControllers?.firstIndex(of: controller) else { return }
++    guard let index = screens.firstIndex(where: { $0.viewController.viewController === controller }) else { return }
+     let currentListeners = Array(listeners.values)
+     let indexValue = Double(index)
+     for listener in currentListeners {
+diff --git a/Sources/NitroUINavigation/TabBarControllerDelegate.swift b/Sources/NitroUINavigation/TabBarControllerDelegate.swift
+index 9e39f1949944bed3e819cda9196c84540c69ef84..9cf4cc8e066dcdbd96130cf05e33f8b6b33bc38d 100644
+--- a/Sources/NitroUINavigation/TabBarControllerDelegate.swift
++++ b/Sources/NitroUINavigation/TabBarControllerDelegate.swift
+@@ -1,8 +1,15 @@
+ internal import UIKit
+ 
+ final class TabBarControllerDelegate: NSObject, UITabBarControllerDelegate {
++  var onWillSelect: ((UIViewController) -> Void)?
+   var onDidSelect: ((UIViewController) -> Void)?
+ 
++  func tabBarController(_ tabBarController: UITabBarController,
++                        shouldSelect viewController: UIViewController) -> Bool {
++    onWillSelect?(viewController)
++    return true
++  }
++
+   func tabBarController(_ tabBarController: UITabBarController,
+                         didSelect viewController: UIViewController) {
+     onDidSelect?(viewController)
 diff --git a/android/src/main/java/com/margelo/nitro/navigation/AndroidNavigationChrome.kt b/android/src/main/java/com/margelo/nitro/navigation/AndroidNavigationChrome.kt
 new file mode 100644
 index 0000000000000000000000000000000000000000..0fb4651c1a3ce7a2d2239d5f7622f56464525391
@@ -1999,7 +2123,7 @@ index 0000000000000000000000000000000000000000..7eb6e7ae25a4be5f79b4c3bf49944afe
 +  }
 +}
 diff --git a/android/src/main/java/com/margelo/nitro/navigation/HybridNavigationScreen.kt b/android/src/main/java/com/margelo/nitro/navigation/HybridNavigationScreen.kt
-index 2a0023b4dd77ffa14bec59ab2cd2d76bc5f9a027..784e7767567bf969d171838ca2e565e5046d6e6b 100644
+index 2a0023b4dd77ffa14bec59ab2cd2d76bc5f9a027..2196b84aa1c8dc384b0267bcbeeda0c32b4320f9 100644
 --- a/android/src/main/java/com/margelo/nitro/navigation/HybridNavigationScreen.kt
 +++ b/android/src/main/java/com/margelo/nitro/navigation/HybridNavigationScreen.kt
 @@ -70,6 +70,12 @@ class HybridNavigationScreen private constructor(private val controller: HybridV
@@ -2015,7 +2139,7 @@ index 2a0023b4dd77ffa14bec59ab2cd2d76bc5f9a027..784e7767567bf969d171838ca2e565e5
    override var tabBarSFSymbol: String? = null
      set(value) {
        require(value == null) { "SF Symbols are only available on iOS. Use Platform.select to pass an image on Android." }
-@@ -79,6 +85,9 @@ class HybridNavigationScreen private constructor(private val controller: HybridV
+@@ -79,12 +85,18 @@ class HybridNavigationScreen private constructor(private val controller: HybridV
    internal var tabBarIconDrawable: Drawable? = null
      private set
  
@@ -2025,7 +2149,16 @@ index 2a0023b4dd77ffa14bec59ab2cd2d76bc5f9a027..784e7767567bf969d171838ca2e565e5
    override var tabBarBadge: String? = null
      set(value) {
        field = value
-@@ -165,24 +174,21 @@ class HybridNavigationScreen private constructor(private val controller: HybridV
+       onTabBarItemChanged?.invoke()
+     }
+ 
++  // Tabs that share a page are iOS only; the navigator gives none to Android.
++  override var sharedTabPage: String? = null
++
+   internal var onTabBarItemChanged: (() -> Unit)? = null
+ 
+   private var needsTabBarIconUpdate = false
+@@ -165,24 +177,21 @@ class HybridNavigationScreen private constructor(private val controller: HybridV
    }
  
    private fun updateTabBarIcon() {
@@ -2063,7 +2196,7 @@ index 2a0023b4dd77ffa14bec59ab2cd2d76bc5f9a027..784e7767567bf969d171838ca2e565e5
      }
    }
  
-@@ -190,11 +196,8 @@ class HybridNavigationScreen private constructor(private val controller: HybridV
+@@ -190,11 +199,8 @@ class HybridNavigationScreen private constructor(private val controller: HybridV
      handler.post { RuntimeResources.whenActive(action) }
    }
  
@@ -5373,18 +5506,21 @@ index 0000000000000000000000000000000000000000..45a51758149c171b4b19e5934662f14d
 +  invalidate()
 +}
 diff --git a/nitrogen/generated/android/c++/JHybridNavigationScreenSpec.cpp b/nitrogen/generated/android/c++/JHybridNavigationScreenSpec.cpp
-index c26c8fcfee272ff60c705de7b02c7f89d820495d..66f225280d2b8bde308aebc02668a5bc55e10968 100644
+index c26c8fcfee272ff60c705de7b02c7f89d820495d..ea8b4dbc1641a595ad9a6c2ec5025b596178912c 100644
 --- a/nitrogen/generated/android/c++/JHybridNavigationScreenSpec.cpp
 +++ b/nitrogen/generated/android/c++/JHybridNavigationScreenSpec.cpp
-@@ -49,6 +49,7 @@ namespace margelo::nitro::navigation {
+@@ -49,8 +49,10 @@ namespace margelo::nitro::navigation {
        clazz.registerHybridProperty("headerTintColor", &JHybridNavigationScreenSpec::getHeaderTintColor, &JHybridNavigationScreenSpec::setHeaderTintColor);
        clazz.registerHybridProperty("sharedElementId", &JHybridNavigationScreenSpec::getSharedElementId, &JHybridNavigationScreenSpec::setSharedElementId);
        clazz.registerHybridProperty("tabBarImage", &JHybridNavigationScreenSpec::getTabBarImage, &JHybridNavigationScreenSpec::setTabBarImage);
 +      clazz.registerHybridProperty("tabBarSelectedImage", &JHybridNavigationScreenSpec::getTabBarSelectedImage, &JHybridNavigationScreenSpec::setTabBarSelectedImage);
        clazz.registerHybridProperty("tabBarSFSymbol", &JHybridNavigationScreenSpec::getTabBarSFSymbol, &JHybridNavigationScreenSpec::setTabBarSFSymbol);
        clazz.registerHybridProperty("tabBarBadge", &JHybridNavigationScreenSpec::getTabBarBadge, &JHybridNavigationScreenSpec::setTabBarBadge);
++      clazz.registerHybridProperty("sharedTabPage", &JHybridNavigationScreenSpec::getSharedTabPage, &JHybridNavigationScreenSpec::setSharedTabPage);
        clazz.registerHybridProperty("sheetAllowedDetents", &JHybridNavigationScreenSpec::getSheetAllowedDetents, &JHybridNavigationScreenSpec::setSheetAllowedDetents);
-@@ -171,6 +172,15 @@ namespace margelo::nitro::navigation {
+       clazz.registerHybridProperty("sheetInitialDetentIndex", &JHybridNavigationScreenSpec::getSheetInitialDetentIndex, &JHybridNavigationScreenSpec::setSheetInitialDetentIndex);
+       clazz.registerHybridProperty("sheetGrabberVisible", &JHybridNavigationScreenSpec::getSheetGrabberVisible, &JHybridNavigationScreenSpec::setSheetGrabberVisible);
+@@ -171,6 +173,15 @@ namespace margelo::nitro::navigation {
      static const auto __method = CxxPart::getClass()->getNonvirtualMethod<void(jni::alias_ref<JOptional<JTabBarImage>> /* tabBarImage */)>("setTabBarImage");
      __method(_javaPart, CxxPart::getClass(), tabBarImage);
    }
@@ -5399,6 +5535,22 @@ index c26c8fcfee272ff60c705de7b02c7f89d820495d..66f225280d2b8bde308aebc02668a5bc
 +  }
    jni::local_ref<JOptional<jni::JString>> JHybridNavigationScreenSpec::getTabBarSFSymbol() {
      static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JOptional<jni::JString>>()>("getTabBarSFSymbol");
+     auto __result = __method(_javaPart, CxxPart::getClass());
+@@ -189,6 +200,15 @@ namespace margelo::nitro::navigation {
+     static const auto __method = CxxPart::getClass()->getNonvirtualMethod<void(jni::alias_ref<JOptional<jni::JString>> /* tabBarBadge */)>("setTabBarBadge");
+     __method(_javaPart, CxxPart::getClass(), tabBarBadge);
+   }
++  jni::local_ref<JOptional<jni::JString>> JHybridNavigationScreenSpec::getSharedTabPage() {
++    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JOptional<jni::JString>>()>("getSharedTabPage");
++    auto __result = __method(_javaPart, CxxPart::getClass());
++    return __result;
++  }
++  void JHybridNavigationScreenSpec::setSharedTabPage(const jni::local_ref<JOptional<jni::JString>>& sharedTabPage) {
++    static const auto __method = CxxPart::getClass()->getNonvirtualMethod<void(jni::alias_ref<JOptional<jni::JString>> /* sharedTabPage */)>("setSharedTabPage");
++    __method(_javaPart, CxxPart::getClass(), sharedTabPage);
++  }
+   jni::local_ref<JOptional<jni::JArrayDouble>> JHybridNavigationScreenSpec::getSheetAllowedDetents() {
+     static const auto __method = CxxPart::getClass()->getNonvirtualMethod<jni::local_ref<JOptional<jni::JArrayDouble>>()>("getSheetAllowedDetents");
      auto __result = __method(_javaPart, CxxPart::getClass());
 diff --git a/nitrogen/generated/android/c++/JHybridNavigationSplitSpec.cpp b/nitrogen/generated/android/c++/JHybridNavigationSplitSpec.cpp
 index bbd7205764b8fa47efedc68dbe7eb850d27a0425..86ca7204363277788372b19d696dedde2c2df62f 100644
@@ -5425,10 +5577,10 @@ index bbd7205764b8fa47efedc68dbe7eb850d27a0425..86ca7204363277788372b19d696dedde
      static const auto __method = CxxPart::getClass()->getNonvirtualMethod<void()>("restoreScreens");
      __method(_javaPart, CxxPart::getClass());
 diff --git a/nitrogen/generated/android/c++/include/NitroUINavigation/private/JHybridNavigationScreenSpec.hpp b/nitrogen/generated/android/c++/include/NitroUINavigation/private/JHybridNavigationScreenSpec.hpp
-index 32fad4470599418f12490fa86bd71fc170933c30..992b092faf87a9a15472171a0dac5a94393f92b2 100644
+index 32fad4470599418f12490fa86bd71fc170933c30..35f58312deea44549bafc564eab062f343660426 100644
 --- a/nitrogen/generated/android/c++/include/NitroUINavigation/private/JHybridNavigationScreenSpec.hpp
 +++ b/nitrogen/generated/android/c++/include/NitroUINavigation/private/JHybridNavigationScreenSpec.hpp
-@@ -99,6 +99,8 @@ namespace margelo::nitro::navigation {
+@@ -99,10 +99,14 @@ namespace margelo::nitro::navigation {
      void setSharedElementId(const jni::local_ref<JOptional<jni::JString>>& sharedElementId);
      jni::local_ref<JOptional<JTabBarImage>> getTabBarImage();
      void setTabBarImage(const jni::local_ref<JOptional<JTabBarImage>>& tabBarImage);
@@ -5437,6 +5589,12 @@ index 32fad4470599418f12490fa86bd71fc170933c30..992b092faf87a9a15472171a0dac5a94
      jni::local_ref<JOptional<jni::JString>> getTabBarSFSymbol();
      void setTabBarSFSymbol(const jni::local_ref<JOptional<jni::JString>>& tabBarSFSymbol);
      jni::local_ref<JOptional<jni::JString>> getTabBarBadge();
+     void setTabBarBadge(const jni::local_ref<JOptional<jni::JString>>& tabBarBadge);
++    jni::local_ref<JOptional<jni::JString>> getSharedTabPage();
++    void setSharedTabPage(const jni::local_ref<JOptional<jni::JString>>& sharedTabPage);
+     jni::local_ref<JOptional<jni::JArrayDouble>> getSheetAllowedDetents();
+     void setSheetAllowedDetents(const jni::local_ref<JOptional<jni::JArrayDouble>>& sheetAllowedDetents);
+     jni::local_ref<JOptional<jni::JDouble>> getSheetInitialDetentIndex();
 diff --git a/nitrogen/generated/android/c++/include/NitroUINavigation/private/JHybridNavigationSplitSpec.hpp b/nitrogen/generated/android/c++/include/NitroUINavigation/private/JHybridNavigationSplitSpec.hpp
 index 78ff9ed6f3b7738438f3fc167e88604e8f530727..7e8dc623b0a02c47c01e9a3db23090dc3d7e07d4 100644
 --- a/nitrogen/generated/android/c++/include/NitroUINavigation/private/JHybridNavigationSplitSpec.hpp
@@ -5450,7 +5608,7 @@ index 78ff9ed6f3b7738438f3fc167e88604e8f530727..7e8dc623b0a02c47c01e9a3db23090dc
      jni::local_ref<JListenerSubscription> addOnDisplayModeChangedListener(const jni::local_ref<JCallback<margelo::nitro::navigation::JCallback_void_SplitDisplayMode::JavaPart>>& listener);
      void showSidebar();
 diff --git a/nitrogen/generated/android/kotlin/com/margelo/nitro/navigation/HybridNavigationScreenSpec.kt b/nitrogen/generated/android/kotlin/com/margelo/nitro/navigation/HybridNavigationScreenSpec.kt
-index 0467de1121167d8e41bb96bb2586d4455703af75..d793b3ebeb1bfab8fc03c4bfc8134d58b1014382 100644
+index 0467de1121167d8e41bb96bb2586d4455703af75..68b1955f34ba652609ee71dfebabee5b92d026fe 100644
 --- a/nitrogen/generated/android/kotlin/com/margelo/nitro/navigation/HybridNavigationScreenSpec.kt
 +++ b/nitrogen/generated/android/kotlin/com/margelo/nitro/navigation/HybridNavigationScreenSpec.kt
 @@ -84,6 +84,12 @@ abstract class HybridNavigationScreenSpec: com.margelo.nitro.renderer.HybridView
@@ -5462,6 +5620,19 @@ index 0467de1121167d8e41bb96bb2586d4455703af75..d793b3ebeb1bfab8fc03c4bfc8134d58
 +  @set:DoNotStrip
 +  @set:Keep
 +  abstract var tabBarSelectedImage: TabBarImage?
++
+   @get:DoNotStrip
+   @get:Keep
+   @set:DoNotStrip
+@@ -96,6 +102,12 @@ abstract class HybridNavigationScreenSpec: com.margelo.nitro.renderer.HybridView
+   @set:Keep
+   abstract var tabBarBadge: String?
+ 
++  @get:DoNotStrip
++  @get:Keep
++  @set:DoNotStrip
++  @set:Keep
++  abstract var sharedTabPage: String?
 +
    @get:DoNotStrip
    @get:Keep
@@ -5482,7 +5653,7 @@ index 1188df5f49d4905ca6f209b1f077facd40abce1e..e9d03bc48858c234f3cef5234a2b914c
    @Keep
    abstract fun restoreScreens(): Unit
 diff --git a/nitrogen/generated/apple/c++/HybridNavigationScreenSpecSwift.cpp b/nitrogen/generated/apple/c++/HybridNavigationScreenSpecSwift.cpp
-index 0bdd7ac5ac87de624d23139b6a7d1eba59ae2076..6fb7472646f4c1b0ee15ec6e03a26fab547716be 100644
+index 0bdd7ac5ac87de624d23139b6a7d1eba59ae2076..d3a5fc3920f1a30088d294ff93de6f19d6d8ec5a 100644
 --- a/nitrogen/generated/apple/c++/HybridNavigationScreenSpecSwift.cpp
 +++ b/nitrogen/generated/apple/c++/HybridNavigationScreenSpecSwift.cpp
 @@ -86,6 +86,14 @@ namespace margelo::nitro::navigation {
@@ -5500,14 +5671,32 @@ index 0bdd7ac5ac87de624d23139b6a7d1eba59ae2076..6fb7472646f4c1b0ee15ec6e03a26fab
    swift::Optional<swift::String> HybridNavigationScreenSpecSwift::getTabBarSFSymbol() {
      return _swiftPart.getTabBarSFSymbol();
    }
-@@ -157,6 +165,7 @@ namespace margelo::nitro::navigation {
+@@ -102,6 +110,14 @@ namespace margelo::nitro::navigation {
+     return _swiftPart.setTabBarBadge(tabBarBadge);
+   }
+ 
++  swift::Optional<swift::String> HybridNavigationScreenSpecSwift::getSharedTabPage() {
++    return _swiftPart.getSharedTabPage();
++  }
++
++  void HybridNavigationScreenSpecSwift::setSharedTabPage(const swift::Optional<swift::String>& sharedTabPage) {
++    return _swiftPart.setSharedTabPage(sharedTabPage);
++  }
++
+   swift::Optional<swift::Array<double>> HybridNavigationScreenSpecSwift::getSheetAllowedDetents() {
+     return _swiftPart.getSheetAllowedDetents();
+   }
+@@ -157,8 +173,10 @@ namespace margelo::nitro::navigation {
        clazz.registerHybridProperty("headerTintColor", &HybridNavigationScreenSpecSwift::getHeaderTintColor, &HybridNavigationScreenSpecSwift::setHeaderTintColor);
        clazz.registerHybridProperty("sharedElementId", &HybridNavigationScreenSpecSwift::getSharedElementId, &HybridNavigationScreenSpecSwift::setSharedElementId);
        clazz.registerHybridProperty("tabBarImage", &HybridNavigationScreenSpecSwift::getTabBarImage, &HybridNavigationScreenSpecSwift::setTabBarImage);
 +      clazz.registerHybridProperty("tabBarSelectedImage", &HybridNavigationScreenSpecSwift::getTabBarSelectedImage, &HybridNavigationScreenSpecSwift::setTabBarSelectedImage);
        clazz.registerHybridProperty("tabBarSFSymbol", &HybridNavigationScreenSpecSwift::getTabBarSFSymbol, &HybridNavigationScreenSpecSwift::setTabBarSFSymbol);
        clazz.registerHybridProperty("tabBarBadge", &HybridNavigationScreenSpecSwift::getTabBarBadge, &HybridNavigationScreenSpecSwift::setTabBarBadge);
++      clazz.registerHybridProperty("sharedTabPage", &HybridNavigationScreenSpecSwift::getSharedTabPage, &HybridNavigationScreenSpecSwift::setSharedTabPage);
        clazz.registerHybridProperty("sheetAllowedDetents", &HybridNavigationScreenSpecSwift::getSheetAllowedDetents, &HybridNavigationScreenSpecSwift::setSheetAllowedDetents);
+       clazz.registerHybridProperty("sheetInitialDetentIndex", &HybridNavigationScreenSpecSwift::getSheetInitialDetentIndex, &HybridNavigationScreenSpecSwift::setSheetInitialDetentIndex);
+       clazz.registerHybridProperty("sheetGrabberVisible", &HybridNavigationScreenSpecSwift::getSheetGrabberVisible, &HybridNavigationScreenSpecSwift::setSheetGrabberVisible);
 diff --git a/nitrogen/generated/apple/c++/HybridNavigationSplitSpecSwift.cpp b/nitrogen/generated/apple/c++/HybridNavigationSplitSpecSwift.cpp
 index 23639f276ff1f41bc48cf0b1612643a0c913d230..d51da6bdcf721ec8b611d0dbb66ad50f11f20293 100644
 --- a/nitrogen/generated/apple/c++/HybridNavigationSplitSpecSwift.cpp
@@ -5540,10 +5729,10 @@ index 23639f276ff1f41bc48cf0b1612643a0c913d230..d51da6bdcf721ec8b611d0dbb66ad50f
        clazz.registerHybridMethod("addOnDisplayModeChangedListener", &HybridNavigationSplitSpecSwift::addOnDisplayModeChangedListener);
        clazz.registerHybridMethod("showSidebar", &HybridNavigationSplitSpecSwift::showSidebar);
 diff --git a/nitrogen/generated/apple/c++/include/NitroUINavigation/private/HybridNavigationScreenSpecSwift.hpp b/nitrogen/generated/apple/c++/include/NitroUINavigation/private/HybridNavigationScreenSpecSwift.hpp
-index 5f3938c2e47f6bd5e05d0559831450cdae9cdc3c..6114c9bf735c4d72dbc48f7ac745d6e31eb758c9 100644
+index 5f3938c2e47f6bd5e05d0559831450cdae9cdc3c..d5820f8919d86fa4fa0d812fe38ea7945a186fa2 100644
 --- a/nitrogen/generated/apple/c++/include/NitroUINavigation/private/HybridNavigationScreenSpecSwift.hpp
 +++ b/nitrogen/generated/apple/c++/include/NitroUINavigation/private/HybridNavigationScreenSpecSwift.hpp
-@@ -73,6 +73,8 @@ namespace margelo::nitro::navigation {
+@@ -73,10 +73,14 @@ namespace margelo::nitro::navigation {
      void setSharedElementId(const swift::Optional<swift::String>& sharedElementId);
      swift::Optional<::NitroUINavigation::TabBarImage_cxx> getTabBarImage();
      void setTabBarImage(const swift::Optional<::NitroUINavigation::TabBarImage_cxx>& tabBarImage);
@@ -5552,6 +5741,12 @@ index 5f3938c2e47f6bd5e05d0559831450cdae9cdc3c..6114c9bf735c4d72dbc48f7ac745d6e3
      swift::Optional<swift::String> getTabBarSFSymbol();
      void setTabBarSFSymbol(const swift::Optional<swift::String>& tabBarSFSymbol);
      swift::Optional<swift::String> getTabBarBadge();
+     void setTabBarBadge(const swift::Optional<swift::String>& tabBarBadge);
++    swift::Optional<swift::String> getSharedTabPage();
++    void setSharedTabPage(const swift::Optional<swift::String>& sharedTabPage);
+     swift::Optional<swift::Array<double>> getSheetAllowedDetents();
+     void setSheetAllowedDetents(const swift::Optional<swift::Array<double>>& sheetAllowedDetents);
+     swift::Optional<double> getSheetInitialDetentIndex();
 diff --git a/nitrogen/generated/apple/c++/include/NitroUINavigation/private/HybridNavigationSplitSpecSwift.hpp b/nitrogen/generated/apple/c++/include/NitroUINavigation/private/HybridNavigationSplitSpecSwift.hpp
 index 50807610310298489c541b665020f1749d24d8f5..955cf0544f94dd2483a7e0e357ea181219a2129f 100644
 --- a/nitrogen/generated/apple/c++/include/NitroUINavigation/private/HybridNavigationSplitSpecSwift.hpp
@@ -5565,19 +5760,22 @@ index 50807610310298489c541b665020f1749d24d8f5..955cf0544f94dd2483a7e0e357ea1812
      ::NitroUINavigation::ListenerSubscription addOnDisplayModeChangedListener(const Callback<void(::NitroUINavigation::SplitDisplayMode)>& listener);
      void showSidebar();
 diff --git a/nitrogen/generated/apple/swift/HybridNavigationScreenSpec.swift b/nitrogen/generated/apple/swift/HybridNavigationScreenSpec.swift
-index c2e97a40e4d13761a46fae99cd33636673a23e15..5ff843f3cefaeebf1763cc4a9c67f8fc662fd7ce 100644
+index c2e97a40e4d13761a46fae99cd33636673a23e15..77fc7ebb71965459dec5a0cbb1aacd35ce840831 100644
 --- a/nitrogen/generated/apple/swift/HybridNavigationScreenSpec.swift
 +++ b/nitrogen/generated/apple/swift/HybridNavigationScreenSpec.swift
-@@ -23,6 +23,7 @@ public protocol HybridNavigationScreenSpec_protocol: HybridNavigationScreenSpec_
+@@ -23,8 +23,10 @@ public protocol HybridNavigationScreenSpec_protocol: HybridNavigationScreenSpec_
    var headerTintColor: Double? { get set }
    var sharedElementId: String? { get set }
    var tabBarImage: TabBarImage? { get set }
 +  var tabBarSelectedImage: TabBarImage? { get set }
    var tabBarSFSymbol: String? { get set }
    var tabBarBadge: String? { get set }
++  var sharedTabPage: String? { get set }
    var sheetAllowedDetents: [Double]? { get set }
+   var sheetInitialDetentIndex: Double? { get set }
+   var sheetGrabberVisible: Bool? { get set }
 diff --git a/nitrogen/generated/apple/swift/HybridNavigationScreenSpec_cxx.swift b/nitrogen/generated/apple/swift/HybridNavigationScreenSpec_cxx.swift
-index 1b21520dc0b39f7f1023052eedfb82fbe291c693..e36ef7336cf5d5405c44e537632e83b4c23aa244 100644
+index 1b21520dc0b39f7f1023052eedfb82fbe291c693..0a92c9981ebc17eb5627ec4cd7078317790ba138 100644
 --- a/nitrogen/generated/apple/swift/HybridNavigationScreenSpec_cxx.swift
 +++ b/nitrogen/generated/apple/swift/HybridNavigationScreenSpec_cxx.swift
 @@ -211,6 +211,15 @@ public final class HybridNavigationScreenSpec_cxx: HybridViewSpec_cxx {
@@ -5595,6 +5793,22 @@ index 1b21520dc0b39f7f1023052eedfb82fbe291c693..e36ef7336cf5d5405c44e537632e83b4
 +
    public final func getTabBarSFSymbol() -> String? {
      let value = __implementation.tabBarSFSymbol
+     return value
+@@ -229,6 +238,15 @@ public final class HybridNavigationScreenSpec_cxx: HybridViewSpec_cxx {
+     __implementation.tabBarBadge = tabBarBadge
+   }
+ 
++  public final func getSharedTabPage() -> String? {
++    let value = __implementation.sharedTabPage
++    return value
++  }
++
++  public final func setSharedTabPage(sharedTabPage: String?) -> Void {
++    __implementation.sharedTabPage = sharedTabPage
++  }
++
+   public final func getSheetAllowedDetents() -> [Double]? {
+     let value = __implementation.sheetAllowedDetents
      return value
 diff --git a/nitrogen/generated/apple/swift/HybridNavigationSplitSpec.swift b/nitrogen/generated/apple/swift/HybridNavigationSplitSpec.swift
 index 0656006205ae25cdfccbfe35b8d05ced44029bd9..fe3599de2da2500769a3c9495e887c34c838f40d 100644
@@ -5632,58 +5846,102 @@ index 1fe60a228056153148c925f71863cae39142860d..447e2f6dae0c1478fc6908fb8c7d8757
      do {
        try __implementation.restoreScreens()
 diff --git a/src/NativeScreenHost.ts b/src/NativeScreenHost.ts
-index bfc34cec265e52fca63765d7d64ede23c871f290..a44292ffdcd17b072a393a00cf973383f6771d8e 100644
+index bfc34cec265e52fca63765d7d64ede23c871f290..25238d9efc3bbf64117ab2c839301cd2b827acf7 100644
 --- a/src/NativeScreenHost.ts
 +++ b/src/NativeScreenHost.ts
-@@ -13,6 +13,7 @@ interface NativeScreenHostProps extends SharedViewProps {
+@@ -13,8 +13,10 @@ interface NativeScreenHostProps extends SharedViewProps {
    sheetGrabberVisible: boolean | undefined
    sheetCornerRadius: number | undefined
    tabBarImage: TabBarImage | undefined
 +  tabBarSelectedImage?: TabBarImage
    tabBarSFSymbol: string | undefined
    tabBarBadge: string | undefined
++  sharedTabPage?: string
  }
-@@ -35,6 +36,7 @@ export const NativeScreenHost = registerView('NavigationScreen', (props) => prop
+ 
+ declare module 'nitro-ui-renderer' {
+@@ -35,6 +37,8 @@ export const NativeScreenHost = registerView('NavigationScreen', (props) => prop
    sheetGrabberVisible: (screen, visible) => { screen.sheetGrabberVisible = visible },
    sheetCornerRadius: (screen, radius) => { screen.sheetCornerRadius = radius },
    tabBarImage: (screen, image) => { screen.tabBarImage = image },
 +  tabBarSelectedImage: (screen, image) => { screen.tabBarSelectedImage = image },
    tabBarSFSymbol: (screen, symbol) => { screen.tabBarSFSymbol = symbol },
    tabBarBadge: (screen, badge) => { screen.tabBarBadge = badge },
++  sharedTabPage: (screen, page) => { screen.sharedTabPage = page },
  })
 diff --git a/src/StackScreen.tsx b/src/StackScreen.tsx
-index b645789f3f12e4e4c5ec070b6e9013dc6f855643..a95a552310778e201582026bbea5743dfcff0c87 100644
+index b645789f3f12e4e4c5ec070b6e9013dc6f855643..91c6fc6fcda3e77e84bb8528e0f7be2326f07922 100644
 --- a/src/StackScreen.tsx
 +++ b/src/StackScreen.tsx
-@@ -19,6 +19,7 @@ export function StackScreen({
+@@ -19,8 +19,10 @@ export function StackScreen({
    sheetGrabberVisible,
    sheetCornerRadius,
    tabBarImage,
 +  tabBarSelectedImage,
    tabBarSFSymbol,
    tabBarBadge,
++  sharedTabPage,
  }: {
-@@ -35,6 +36,7 @@ export function StackScreen({
+   children: ReactNode
+   title: string
+@@ -35,8 +37,10 @@ export function StackScreen({
    sheetGrabberVisible: boolean | undefined
    sheetCornerRadius: number | undefined
    tabBarImage: TabBarImage | undefined
 +  tabBarSelectedImage?: TabBarImage
    tabBarSFSymbol: string | undefined
    tabBarBadge: string | undefined
++  sharedTabPage?: string
  }) {
-@@ -64,6 +66,7 @@ export function StackScreen({
+   const [screen] = useState(() => new NavigationScreen())
+   const size = useViewControllerSize(screen.viewController)
+@@ -64,8 +68,10 @@ export function StackScreen({
          sheetGrabberVisible={sheetGrabberVisible}
          sheetCornerRadius={sheetCornerRadius}
          tabBarImage={tabBarImage}
 +        tabBarSelectedImage={tabBarSelectedImage}
          tabBarSFSymbol={tabBarSFSymbol}
          tabBarBadge={tabBarBadge}
++        sharedTabPage={sharedTabPage}
          layout={{ position: 'absolute', top: 0, left: 0, width: size.width, height: size.height }}
+       >
+         {children}
 diff --git a/src/TabNavigationOptions.ts b/src/TabNavigationOptions.ts
-index 7c7203e9ae22fbbaaddebea7a838c5ac0c4e82c9..f60c362b0581a897d81736d2ca8d67a0942ffae3 100644
+index 7c7203e9ae22fbbaaddebea7a838c5ac0c4e82c9..f06d10920374b2209522225bfbd1d40824c186a8 100644
 --- a/src/TabNavigationOptions.ts
 +++ b/src/TabNavigationOptions.ts
-@@ -20,6 +20,8 @@ export interface TabNavigationOptions {
+@@ -14,14 +14,45 @@ export interface TabBarSymbol {
+  */
+ export type TabBarIcon = TabBarImage | TabBarSymbol
+ 
++/** One of several native tabs that show the same screen. */
++export interface SharedTab {
++  /** Identifies the tab among those of its screen. */
++  key: string
++  /** The native tab bar title. */
++  title: string
++  /** The native tab bar icon. */
++  icon?: TabBarIcon
++  /** The icon shown while the tab is selected. Ignored when `icon` is an SF Symbol. */
++  selectedIcon?: TabBarImage
++  /** Text shown in a badge on the native tab bar icon. */
++  badge?: number | string
++  /** Where the tab is among all native tabs, as {@linkcode TabNavigationOptions.tabBarPosition}. */
++  position?: number
++}
++
++/** Native tabs that show one screen, which stays mounted as the user goes from one to another. */
++export interface SharedTabs {
++  tabs: readonly SharedTab[]
++  /** The key of the tab to select while the screen is focused. */
++  selected: string
++  /** Called with the tab's key when the user selects one, also when it was selected already. */
++  onSelect: (key: string) => void
++}
++
+ /** Screen options accepted by {@link createBottomTabNavigator}. */
+ export interface TabNavigationOptions {
+   /** The native tab bar title. Defaults to the route name. */
    title?: string
    /** The native tab bar icon. */
    tabBarIcon?: TabBarIcon
@@ -5691,29 +5949,150 @@ index 7c7203e9ae22fbbaaddebea7a838c5ac0c4e82c9..f60c362b0581a897d81736d2ca8d67a0
 +  tabBarSelectedIcon?: TabBarImage
    /** Text shown in a badge on the native tab bar icon. */
    tabBarBadge?: number | string
++  /** Tabs are in the order of this number, and of their routes where it is the same. Defaults to 0. */
++  tabBarPosition?: number
++  /** Several tabs for this screen, in place of its own. iOS only. */
++  sharedTabs?: SharedTabs
    /** Whether the screen renders only when its tab is first opened. Defaults to `true`. */
+   lazy?: boolean
+ }
 diff --git a/src/createBottomTabNavigator.tsx b/src/createBottomTabNavigator.tsx
-index ea6b201786e676361f5487b98fa5b15f3289ccb3..28e2aba3dd2f92c63744220354671f5f9733164b 100644
+index ea6b201786e676361f5487b98fa5b15f3289ccb3..9db34a2ee40ed6a3b57498f32586821040cfc129 100644
 --- a/src/createBottomTabNavigator.tsx
 +++ b/src/createBottomTabNavigator.tsx
-@@ -67,9 +67,10 @@ function BottomTabNavigator(props: NavigatorProps) {
-     let tabBarSFSymbol: string | undefined
-     if (icon !== undefined && 'sfSymbol' in icon) tabBarSFSymbol = icon.sfSymbol
-     else tabBarImage = icon
+@@ -6,13 +6,13 @@ import {
+   type TypedNavigator,
+ } from '@react-navigation/core'
+ import { TabActions, TabRouter, type TabActionHelpers, type TabNavigationState, type TabRouterOptions } from '@react-navigation/routers'
+-import { useLayoutEffect, useState } from 'react'
++import { useLayoutEffect, useRef, useState, type ReactElement } from 'react'
+ import { useRootContext } from 'nitro-ui-renderer'
+ import { NativeTabsHost } from './NativeTabsHost'
+ import { StackScreen } from './StackScreen'
+ import type { TabBarImage } from './specs/NavigationScreen.nitro'
+ import { NavigationTabs } from './specs/NavigationTabs.nitro'
+-import type { TabNavigationOptions } from './TabNavigationOptions'
++import type { TabBarIcon, TabNavigationOptions } from './TabNavigationOptions'
+ import type { TabNavigationProp } from './TabNavigationProp'
+ 
+ type NavigatorProps = DefaultNavigatorOptions<
+@@ -20,6 +20,20 @@ type NavigatorProps = DefaultNavigatorOptions<
+   TabNavigationOptions, {}, TabNavigationProp<ParamListBase>
+ > & TabRouterOptions
+ 
++function nativeTabIcon(icon: TabBarIcon | undefined): { image?: TabBarImage; symbol?: string } {
++  if (icon === undefined) return {}
++  return 'sfSymbol' in icon ? { symbol: icon.sfSymbol } : { image: icon }
++}
++
++/** What a native tab leads to: a route, or one of the tabs that share a route's screen. */
++interface NativeTab {
++  readonly route: string
++  readonly shared?: { readonly key: string; readonly onSelect: (key: string) => void }
++  readonly position: number
++  readonly isSelected: boolean
++  readonly screen: ReactElement
++}
++
+ function BottomTabNavigator(props: NavigatorProps) {
+   const { state, navigation, descriptors, render } = useNavigationBuilder<
+     TabNavigationState<ParamListBase>, TabRouterOptions,
+@@ -27,17 +41,18 @@ function BottomTabNavigator(props: NavigatorProps) {
+   >(TabRouter, props)
+   const parent = useRootContext()
+   const [tabs] = useState(() => new NavigationTabs())
++  // One entry for each native screen, in order.
++  const nativeTabs = useRef<readonly NativeTab[]>([])
+ 
+   useLayoutEffect(() => {
+     tabs.attachTo(parent)
+     const subscription = tabs.addOnTabSelectedListener((index) => {
+-      navigation.dispatch((current) => {
+-        const route = current.routes[index]
+-        if (route === undefined) {
+-          throw new Error(`Missing route for tab ${index}`)
+-        }
+-        return { ...TabActions.jumpTo(route.name), target: current.key }
+-      })
++      const tab = nativeTabs.current[index]
++      if (tab === undefined) {
++        throw new Error(`Missing route for tab ${index}`)
++      }
++      tab.shared?.onSelect(tab.shared.key)
++      navigation.dispatch((current) => ({ ...TabActions.jumpTo(tab.route), target: current.key }))
+     })
+     return () => {
+       subscription.remove()
+@@ -54,7 +69,7 @@ function BottomTabNavigator(props: NavigatorProps) {
+     setLoaded([...loaded, focusedRoute.key])
+   }
+ 
+-  const screens = state.routes.map((route) => {
++  const shown = state.routes.flatMap((route): NativeTab[] => {
+     const descriptor = descriptors[route.key]
+     if (descriptor === undefined) {
+       throw new Error(`Missing descriptor for ${route.name}`)
+@@ -62,19 +77,42 @@ function BottomTabNavigator(props: NavigatorProps) {
+     const title = descriptor.options.title ?? route.name
+     const { lazy = true } = descriptor.options
+     const element = lazy && !loaded.includes(route.key) ? null : descriptor.render()
+-    const icon = descriptor.options.tabBarIcon
+-    let tabBarImage: TabBarImage | undefined
+-    let tabBarSFSymbol: string | undefined
+-    if (icon !== undefined && 'sfSymbol' in icon) tabBarSFSymbol = icon.sfSymbol
+-    else tabBarImage = icon
++    const icon = nativeTabIcon(descriptor.options.tabBarIcon)
 +    const tabBarSelectedImage = descriptor.options.tabBarSelectedIcon
      const badge = descriptor.options.tabBarBadge?.toString()
-     return (
+-    return (
 -      <StackScreen key={route.key} title={title} headerShown={true} headerTintColor={undefined} presentation="card" sharedElementId={undefined} sheetAllowedDetents={undefined} sheetInitialDetentIndex={undefined} sheetGrabberVisible={undefined} sheetCornerRadius={undefined} tabBarImage={tabBarImage} tabBarSFSymbol={tabBarSFSymbol} tabBarBadge={badge}>
-+      <StackScreen key={route.key} title={title} headerShown={true} headerTintColor={undefined} presentation="card" sharedElementId={undefined} sheetAllowedDetents={undefined} sheetInitialDetentIndex={undefined} sheetGrabberVisible={undefined} sheetCornerRadius={undefined} tabBarImage={tabBarImage} tabBarSelectedImage={tabBarSelectedImage} tabBarSFSymbol={tabBarSFSymbol} tabBarBadge={badge}>
++    const shared = descriptor.options.sharedTabs
++    const isFocused = route === focusedRoute
++    const screen = (
++      <StackScreen key={route.key} title={title} headerShown={true} headerTintColor={undefined} presentation="card" sharedElementId={undefined} sheetAllowedDetents={undefined} sheetInitialDetentIndex={undefined} sheetGrabberVisible={undefined} sheetCornerRadius={undefined} tabBarImage={icon.image} tabBarSelectedImage={tabBarSelectedImage} tabBarSFSymbol={icon.symbol} tabBarBadge={badge} sharedTabPage={shared === undefined ? undefined : route.key}>
          {element}
        </StackScreen>
      )
++    if (shared === undefined) {
++      return [{ route: route.name, position: descriptor.options.tabBarPosition ?? 0, isSelected: isFocused, screen }]
++    }
++    // Native takes the first screen with a name for the page, and the others for its tabs.
++    const page = { route: route.name, position: -Infinity, isSelected: false, screen }
++    return [page, ...shared.tabs.map((tab): NativeTab => {
++      const tabIcon = nativeTabIcon(tab.icon)
++      const tabScreen = (
++        <StackScreen key={`${route.key}:${tab.key}`} title={tab.title} headerShown={true} headerTintColor={undefined} presentation="card" sharedElementId={undefined} sheetAllowedDetents={undefined} sheetInitialDetentIndex={undefined} sheetGrabberVisible={undefined} sheetCornerRadius={undefined} tabBarImage={tabIcon.image} tabBarSelectedImage={tab.selectedIcon} tabBarSFSymbol={tabIcon.symbol} tabBarBadge={tab.badge?.toString()} sharedTabPage={route.key}>
++          {null}
++        </StackScreen>
++      )
++      return {
++        route: route.name,
++        shared: { key: tab.key, onSelect: shared.onSelect },
++        position: tab.position ?? 0,
++        isSelected: isFocused && tab.key === shared.selected,
++        screen: tabScreen,
++      }
++    })]
++  }).sort((left, right) => (left.position === right.position ? 0 : left.position - right.position))
++  const selectedIndex = Math.max(0, shown.findIndex((tab) => tab.isSelected))
++  useLayoutEffect(() => {
++    nativeTabs.current = shown
+   })
+-  const content = <NativeTabsHost tabs={tabs} selectedIndex={state.index} layout={{ flex: 1 }}>{screens}</NativeTabsHost>
++  const content = <NativeTabsHost tabs={tabs} selectedIndex={selectedIndex} layout={{ flex: 1 }}>{shown.map((tab) => tab.screen)}</NativeTabsHost>
+   return render(content)
+ }
+ 
 diff --git a/src/index.ts b/src/index.ts
-index 7172c64a884fa4a2a4fc9e09fa18da6716f00a50..63ed8351c647b9d5f01107adc2c12e0dfaa25910 100644
+index 7172c64a884fa4a2a4fc9e09fa18da6716f00a50..ca6c7a2b562a005d8f6f17824b196a4dc9133887 100644
 --- a/src/index.ts
 +++ b/src/index.ts
-@@ -20,3 +20,13 @@ export type { SplitBehavior, SplitDisplayMode } from './specs/NavigationSplit.ni
- export type { TabBarIcon, TabBarSymbol, TabNavigationOptions } from './TabNavigationOptions'
+@@ -17,6 +17,16 @@ export type { StackNavigationOptions } from './StackNavigationOptions'
+ export type { StackNavigationProp } from './StackNavigationProp'
+ export type { ScreenPresentation, TabBarImage } from './specs/NavigationScreen.nitro'
+ export type { SplitBehavior, SplitDisplayMode } from './specs/NavigationSplit.nitro'
+-export type { TabBarIcon, TabBarSymbol, TabNavigationOptions } from './TabNavigationOptions'
++export type { SharedTab, SharedTabs, TabBarIcon, TabBarSymbol, TabNavigationOptions } from './TabNavigationOptions'
  export type { TabNavigationProp } from './TabNavigationProp'
  export { useSplitView, type SplitView } from './useSplitView'
 +// T3 Code: the stack and split parts, for apps/mobile-nitro's navigators that present routes as sheets.
@@ -5727,10 +6106,10 @@ index 7172c64a884fa4a2a4fc9e09fa18da6716f00a50..63ed8351c647b9d5f01107adc2c12e0d
 +export { SplitRouter, type SplitActionHelpers } from './SplitRouter'
 +export { shownDisplayMode, SplitViewContext, useSplitLayout } from './useSplitView'
 diff --git a/src/specs/NavigationScreen.nitro.ts b/src/specs/NavigationScreen.nitro.ts
-index a159b886476e7025df44a3a4501dd12d22fc0fbb..c24d1d2e421a979051cfeb45f9399637e6842015 100644
+index a159b886476e7025df44a3a4501dd12d22fc0fbb..d4d71a9cc332e3333d2c8356ecfef994526ff051 100644
 --- a/src/specs/NavigationScreen.nitro.ts
 +++ b/src/specs/NavigationScreen.nitro.ts
-@@ -39,6 +39,8 @@ export declare class NavigationScreen extends View {
+@@ -39,10 +39,17 @@ export declare class NavigationScreen extends View {
    sharedElementId: string | undefined
    /** The native tab bar image. */
    tabBarImage: TabBarImage | undefined
@@ -5739,6 +6118,15 @@ index a159b886476e7025df44a3a4501dd12d22fc0fbb..c24d1d2e421a979051cfeb45f9399637
    /** The SF Symbol shown in the native tab bar on iOS, in place of {@linkcode tabBarImage}. */
    tabBarSFSymbol: string | undefined
    /** Text shown in a badge on the native tab bar icon. */
+   tabBarBadge: string | undefined
++  /**
++   * Names a page that several tabs show. Of the screens in a tab navigator with the same name, the first is the page and has no tab of
++   * its own. The others are its tabs: the page moves into the one that is selected. iOS only.
++   */
++  sharedTabPage: string | undefined
+   /** Heights a modal sheet can rest at, as fractions of the screen height, from lowest to highest. Android allows at most 3. */
+   sheetAllowedDetents: number[] | undefined
+   /** The height a modal sheet opens at: an index into {@linkcode sheetAllowedDetents}, or -1 for the highest. */
 diff --git a/src/specs/NavigationSplit.nitro.ts b/src/specs/NavigationSplit.nitro.ts
 index 4799ec6780d0f75b7a55d6c4cc15640ee94409ba..aadba4d443b5ff230b4d571cccf29ba8d1768c05 100644
 --- a/src/specs/NavigationSplit.nitro.ts

@@ -1,0 +1,269 @@
+@font-face {
+  font-family: Inter;
+  src: url("/v/inter.woff2");
+}
+:root {
+  color-scheme: light dark;
+  font:
+    17px Inter,
+    sans-serif;
+  --glass: light-dark(#fbfbfbea, #29292ded);
+  --line: #8884;
+}
+* {
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  scrollbar-width: none;
+}
+html,
+body,
+#root {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+}
+.box,
+.pane,
+#root {
+  display: flex;
+  position: relative;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+.pane {
+  isolation: isolate;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: Canvas;
+}
+.glass,
+nav,
+header button,
+.sheet {
+  background-color: var(--glass);
+  backdrop-filter: blur(16px);
+  box-shadow:
+    inset 0 0 0 1px var(--line),
+    0 3px 12px #0001;
+}
+button,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+  border: 0;
+  background: none;
+  outline: none;
+  resize: none;
+}
+button {
+  cursor: pointer;
+  flex: none;
+  border-radius: 30px;
+  padding: 6px;
+  min-width: 38px;
+  min-height: 38px;
+}
+header,
+nav,
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+header,
+nav {
+  position: absolute;
+  z-index: 3;
+}
+header {
+  top: 0;
+  left: 0;
+  padding-inline: 14px;
+  background: light-dark(#ffffffec, #141416ed);
+  backdrop-filter: blur(15px);
+}
+.bar {
+  flex: 1;
+}
+strong {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.default-title:has(~ .heading),
+.default-title:has(~ input) {
+  display: none;
+}
+nav {
+  padding: 8px;
+  border-radius: 30px;
+  font-size: 11px;
+}
+nav button[aria-current="true"] {
+  background: #8883;
+  color: #358eff;
+}
+nav button:last-child {
+  font-size: 24px;
+}
+.rail {
+  right: 10px;
+  top: 50%;
+  translate: 0 -50%;
+  width: 67px;
+  flex-direction: column;
+}
+.tabs {
+  top: 12px;
+  left: 50%;
+  translate: -50% 0;
+}
+.shade {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  justify-content: center;
+  align-items: end;
+  background: #0006;
+  z-index: 5;
+}
+.sheet {
+  width: min(100%, 560px);
+  position: relative;
+  border-radius: 32px 32px 0 0;
+  overflow: hidden;
+}
+.markdown {
+  overflow-wrap: anywhere;
+}
+.markdown a {
+  color: var(--link);
+  text-decoration: underline;
+  cursor: pointer;
+}
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+.markdown :is(p, ul, pre, table) {
+  margin: 0 0 8px;
+}
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+.markdown pre {
+  overflow: auto;
+  background: #8882;
+  padding: 10px;
+  border-radius: 9px;
+  font-size: 0.85em;
+}
+.markdown table {
+  border-collapse: collapse;
+  width: 100%;
+}
+.markdown :is(td, th) {
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  text-align: left;
+}
+.markdown ul {
+  padding-left: 22px;
+}
+.shade.menu {
+  align-items: center;
+  z-index: 20;
+}
+.menu > .glass {
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  max-height: 85%;
+  width: min(320px, 85%);
+  border-radius: 24px;
+  padding: 10px;
+}
+.menu button {
+  display: block;
+  border-radius: 0;
+  text-align: left;
+  padding: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.menu small {
+  display: block;
+  opacity: 0.62;
+  padding: 4px 0;
+}
+.toast {
+  position: fixed;
+  bottom: 76px;
+  left: 16px;
+  z-index: 10;
+  border-radius: 20px;
+  padding: 12px;
+}
+.scrim {
+  position: absolute;
+  inset: 0;
+  border-radius: 0;
+  background: #0004;
+}
+.bar > .heading {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  overflow: hidden;
+}
+.heading small {
+  font-size: 12px;
+  opacity: 0.68;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.bar input {
+  flex: 1;
+}
+.sheet-bar {
+  flex: 0 0 56px;
+  padding: 0 15px;
+}
+nav button,
+header button {
+  display: grid;
+  place-items: center;
+}
+.badge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  min-width: 10px;
+  height: 10px;
+  border-radius: 5px;
+  background: #ff3b30;
+}
+nav button {
+  position: relative;
+  width: 46px;
+  height: 46px;
+}
+.segments {
+  display: flex;
+  border-radius: 20px;
+  padding: 3px;
+}
+.segments button {
+  flex: 1;
+  min-height: 0;
+  padding: 0 8px;
+}
+.default-title {
+  flex: 1;
+}
+
+::highlight(chat-passage) {
+  background: rgba(59, 130, 246, 0.32);
+}

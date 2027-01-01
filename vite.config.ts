@@ -536,6 +536,19 @@ export default defineConfig({
         rules: Object.fromEntries(Object.keys(EFFECT_RULES).map((rule) => [rule, "off" as const])),
       },
       {
+        // Stand-ins for the phone's native views: they follow UIKit, not React's rules, and take
+        // props out that a browser doesn't know. scripts/phone/page draws nothing.
+        files: ["scripts/phone/native/**"],
+        rules: {
+          "eslint/no-unused-vars": ["error", { ignoreRestSiblings: true }],
+          "react/exhaustive-effect-dependencies": "off",
+          "react/immutability": "off",
+          "react/no-array-index-key": "off",
+          "react/refs": "off",
+          "react/set-state-in-effect": "off",
+        },
+      },
+      {
         // The clients have no Effect platform layer to supply these.
         files: [
           "apps/web/**",

@@ -33,3 +33,77 @@ index 048ee91fe846b9131cb2eca83f6fdc5a15e97df0..b7a110684d8a616634fce2338ea3e400
  export default ${serializedName};
  `.trim()
    return { code: code }
+diff --git a/package.json b/package.json
+index e0557cb..eff65b7 100644
+--- a/package.json
++++ b/package.json
+@@ -32,6 +32,7 @@
+     ".": "./src/bundle.ts",
+     "./release": "./src/release.ts",
+     "./internal": "./src/internal.ts",
++    "./static-framework": "./src/staticFramework.ts",
+     "./client": {
+       "types": "./src/client/globals.d.ts"
+     }
+diff --git a/src/release.ts b/src/release.ts
+index 0910943..adad8fe 100644
+--- a/src/release.ts
++++ b/src/release.ts
+@@ -46,11 +46,13 @@ async function buildRelease(entry: string, file: string, options: BundleOptions,
+     const bytecode = join(directory, 'main.hbc')
+     const unit = join(directory, 'framework.c')
+     let appMaps: Awaited<ReturnType<typeof splitStaticFramework>>['appMaps'] = []
++    let frameworkId = ''
+     if (frameworkSource === undefined) {
+       await bundle(entry, source, options)
+     } else {
+       const split = await splitStaticFramework(entry, options, sourceMapOutput !== undefined)
+       appMaps = split.appMaps
++      frameworkId = split.id
+       const framework = join(directory, 'framework.js')
+       await writeFile(framework, split.framework)
+       await writeFile(source, split.app)
+@@ -69,7 +71,10 @@ __attribute__((constructor)) static void registerNitroUIFramework(void) {
+     const mapFlags = sourceMapOutput === undefined ? [] : ['-output-source-map']
+     await compile(hermescPath, ['-emit-binary', ...mapFlags, '-out', 'main.hbc', 'main.js'], directory)
+     if (sourceMapOutput !== undefined) await writeSourceMap(join(directory, 'main.hbc.map'), appMaps, sourceMapOutput, basename(file))
+-    if (frameworkSource !== undefined) await publishFrameworkSource(unit, frameworkSource)
++    if (frameworkSource !== undefined) {
++      await publishFrameworkSource(unit, frameworkSource)
++      await writeFile(`${frameworkSource}.id`, frameworkId)
++    }
+     await rename(bytecode, file)
+   } finally {
+     await rm(directory, { recursive: true, force: true })
+diff --git a/src/staticFramework.ts b/src/staticFramework.ts
+index 7151d92..4aa57cd 100644
+--- a/src/staticFramework.ts
++++ b/src/staticFramework.ts
+@@ -76,7 +76,8 @@ export async function splitStaticFramework(entry: string, options: BundleOptions
+       format: 'cjs',
+       sourcemap: sourceMaps ? 'hidden' : false,
+       entryFileNames: 'app.js',
+-      chunkFileNames: '[name]-[hash].js',
++      // The names go into the framework's id. With a hash, a change of the app alone would change it.
++      chunkFileNames: '[name].js',
+       strictExecutionOrder: true,
+       dynamicImportInCjs: false,
+       codeSplitting: { groups: [{ name: 'framework', test: (id) => roots.has(id), includeDependenciesRecursively: true }] },
+@@ -105,7 +106,8 @@ function start(factories, entry) {
+   return requireApp(entry)
+ }`
+   const hash = createHash('sha256')
+-  hash.update(frameworkCode)
++  // The bundler notes each module's path above it. Those depend on the folder it runs in, and change nothing.
++  hash.update(frameworkCode.replace(/^\/\/ .*$/gm, ''))
+   const fingerprint = hash.digest('hex')
+   const id = JSON.stringify(fingerprint)
+   const entryId = JSON.stringify(`./${entryChunk.fileName}`)
+@@ -117,6 +119,7 @@ function start(factories, entry) {
+   if (framework?.id !== ${id}) throw new Error('Rebuild the app and its bytecode with the same native framework.')
+   ${returnExports}framework.start({`)
+   return {
++    id: fingerprint,
+     appMaps: appFactories.maps,
+     framework: `(function () {\n${frameworkCode}\nglobalThis.__nitroUIFramework = { id: ${id}, start: start }\n})()\n`,
+     app: `${appFactories.code}}, ${entryId})

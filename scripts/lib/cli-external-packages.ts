@@ -23,6 +23,11 @@ const CLI_RUNTIME_EXTERNAL_PREFIXES = [
   "@xmldom/xmldom",
   "commander",
   "wicked-good-xpath",
+  // The picture scaler loads a per-platform binary and the library beside it.
+  "sharp",
+  "@img/",
+  "detect-libc",
+  "semver",
   "@napi-rs/keyring",
   "@clerk/electron-passkeys",
   "node-gyp-build",

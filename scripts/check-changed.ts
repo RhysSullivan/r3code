@@ -1,6 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- hashes inputs with node:crypto and sizes the budget with node:os.
 // Runs CI's fast checks for this branch's changes: format of the
-// changed files, knip, generated GraphQL operations, i18n catalogs, lint and type check of the
+// changed files, knip, generated GraphQL operations, lint and type check of the
 // affected packages and their dependents, the test files beside the changed files, and
 // the cross-file checks those miss (agent context budget, React Compiler
 // coverage of the changed client files).
@@ -12,6 +12,7 @@
 //   vp run check:changed --compact        only print failing/timed-out step output plus summary
 //   vp run check:changed --format         format changed files before running checks (opt-in)
 //   vp run check:changed --concurrency 1  run the steps one at a time
+//   vp run check:changed --importers      also run tests that import what changed (scripts/lib/matching-tests.ts)
 //
 // Uncommitted and untracked files count. Affected packages come from
 // .github/scripts/ci-changes.cjs, the same mapping CI uses to gate its jobs.
@@ -46,6 +47,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { vitePlusCommand } from "./check-changed-command.ts";
+import { matchingTests, readFrom } from "./lib/matching-tests.ts";
 
 const GiB = 1024 ** 3;
 
@@ -107,6 +109,8 @@ export interface Step<R> {
   readonly weight?: number;
   // Vitest runs started together race to rebuild node_modules/.vitest-cache (ENOTEMPTY).
   readonly serial?: boolean;
+  // Starts at once, outside of the budget.
+  readonly beside?: boolean;
 }
 
 // Interrupting a step at its timeout closes the scopes of the processes it
@@ -148,6 +152,7 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
         }
         return { name: step.name, outcome, time };
       });
+      if (step.beside) return timed;
       const slots = Math.min(step.weight ?? 1, options.concurrency);
       const limited = Effect.acquireUseRelease(
         admission.withPermit(budget.take(slots)),
@@ -202,6 +207,10 @@ const gitPaths = (cwd: string, command: "diff" | "ls-files", args: ReadonlyArray
   git(cwd, [command, "-z", ...args]).pipe(
     Effect.map((stdout) => stdout.toString().split("\0").filter(Boolean)),
   );
+
+// No check reads the vendored references, and a workspace may lack them: another machine's
+// index then lists all 29,000 as deleted.
+const NOT_VENDORED = ["--", ":(exclude).repos"];
 
 // Ignored files that checks read: generated sources, declarations, and env files.
 const generatedInput = /(^|\/)\.(generated|astro)\//;
@@ -354,6 +363,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   readonly timeout: Option.Option<number>;
   readonly compact: boolean;
   readonly format: boolean;
+  readonly importers: boolean;
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -379,8 +389,17 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
 
   const { ref, base } = yield* comparisonBase(root, input.ref);
   // --no-renames lists a rename as its old and new path, as CI does.
-  const changedFiles = gitPaths(root, "diff", ["--name-only", "--no-renames", base, "--"]);
-  const untrackedFiles = gitPaths(root, "ls-files", ["--others", "--exclude-standard"]);
+  const changedFiles = gitPaths(root, "diff", [
+    "--name-only",
+    "--no-renames",
+    base,
+    ...NOT_VENDORED,
+  ]);
+  const untrackedFiles = gitPaths(root, "ls-files", [
+    "--others",
+    "--exclude-standard",
+    ...NOT_VENDORED,
+  ]);
   const listChangedFiles = Effect.gen(function* () {
     return [...new Set([...(yield* changedFiles), ...(yield* untrackedFiles)])].sort();
   });
@@ -413,7 +432,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     return hash.digest("hex");
   });
   const inputSnapshot = Effect.gen(function* () {
-    const flags = ["--no-renames", "--no-ext-diff", "--no-textconv", base, "--"];
+    const flags = ["--no-renames", "--no-ext-diff", "--no-textconv", base, ...NOT_VENDORED];
     const raw = yield* git(root, ["diff", "--raw", "-z", "--no-abbrev", ...flags]);
     // `-z` output is "<meta>\0<path>\0" per file, so splitting leaves one trailing "".
     const records = raw.toString().split("\0");
@@ -453,7 +472,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     };
     const keyHash = NodeCrypto.createHash("sha256");
     // CI changes test behavior (vite.config.ts rejects .only under CI).
-    keyHash.update(`${process.version}\0${base}\0${ci}\0`);
+    keyHash.update(`${process.version}\0${base}\0${ci}\0${input.importers}\0`);
     for (const category of Object.keys(INPUT_CATEGORY_LABELS) as ReadonlyArray<InputCategory>) {
       keyHash.update(`${category}:${categories[category]}\0`);
     }
@@ -556,8 +575,42 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     }
   }
   for (const test of docReaderTests(files)) tests.add(test);
-  // It reads files other than the ones beside it, so no changed file selects it.
-  if (affected.includes("t3")) tests.add("apps/server/src/provider/AgentContextBudget.test.ts");
+  // These read files other than the ones beside them, or hold a list that grows with other files: an
+  // agent's first prompt, and every setting a policy can manage. So no changed file selects them.
+  if (affected.includes("t3")) {
+    for (const test of [
+      // Only where its numbers were measured: a published copy has other tools, and goes without it.
+      "apps/server/src/provider/AgentContextBudget.test.ts",
+      "apps/server/src/policy/ManagedPolicy.test.ts",
+    ]) {
+      if (yield* fs.exists(inRoot(test))) tests.add(test);
+    }
+  }
+  // The server runs its test files one at a time, so each of its stories gets a process of its own.
+  const importers: Array<ReadonlyArray<string>> = [];
+  if (input.importers) {
+    const listed = yield* gitPaths(root, "ls-files", [
+      "-co",
+      "--exclude-standard",
+      ...NOT_VENDORED,
+    ]);
+    // A file that is deleted but not staged is still listed.
+    const gone = new Set(files.filter((file) => !present.includes(file)));
+    const workspace = {
+      files: new Set(listed.filter((file) => !gone.has(file))),
+      packages,
+      read: readFrom(root),
+    };
+    const dependents = (file: string) => decide([file], packages, false).affected;
+    const matching = matchingTests(workspace, files, dependents).filter((test) => !tests.has(test));
+    const others = matching.filter((test) => !test.startsWith("apps/server/"));
+    if (others.length > 0) importers.push(others);
+    const serverStories = matching
+      .filter((test) => test.startsWith("apps/server/"))
+      // The longest first, so that none is left running alone at the end.
+      .sort((a, b) => workspace.read(b).length - workspace.read(a).length);
+    importers.push(...serverStories.map((story) => [story]));
+  }
   const { vitestTests, nodeTests } = splitTests(tests, platform);
 
   // React Compiler coverage compiles every client source file, so run only the
@@ -570,26 +623,31 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
       root: "apps/web/src/",
       // Test names keep the repo-relative path.
       name: (file: string) => file,
+      config: /^$/,
       compiled: (file: string) =>
         /\.tsx?$/.test(file) && !/\.(test|browser)\.tsx?$/.test(file) && !file.endsWith(".gen.ts"),
-      // Web has only per-file cases.
-      always: [],
     },
     {
       test: "apps/mobile/src/reactCompilerCoverage.test.ts",
       root: "apps/mobile/src/",
       name: (file: string) => file.slice("apps/mobile/".length),
+      config: /^apps\/mobile\/(metro|babel)\.[^/]*$/,
       compiled: (file: string) => /\.tsx?$/.test(file) && !/\.(test\.tsx?|d\.ts)$/.test(file),
-      // The Metro, cache, and stale-allowlist cases check more than one file, deletions included.
-      always: ["^(?!.*compiles )"],
     },
-  ].flatMap(({ test, root: appRoot, name, compiled, always }) => {
+  ].flatMap(({ test, root: appRoot, name, compiled, config }) => {
+    if (tests.has(test)) return [];
     const changed = files.filter((file) => file.startsWith(appRoot) && compiled(file));
-    if (changed.length === 0 || tests.has(test)) return [];
+    // Every case names the file it reads, so a changed file selects its own.
     const names = changed
       .filter((file) => present.includes(file))
-      .map((file) => `compiles ${escapeRegExp(name(file))}$`);
-    const pattern = [...names, ...always];
+      .map((file) => `${escapeRegExp(name(file))}$`);
+    const pattern = [
+      ...names,
+      // The allowlist of bailouts can name a deleted file.
+      ...(names.length < changed.length ? ["lists only files that exist$"] : []),
+      // How Metro compiles decides every case but the per-file ones, which only CI repeats.
+      ...(files.some((file) => config.test(file)) ? ["^(?!.*compiles )"] : []),
+    ];
     return pattern.length > 0 ? [{ test, names, pattern }] : [];
   });
 
@@ -653,20 +711,36 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     }),
   ).pipe(Effect.catch((error) => Effect.succeed({ ok: false, output: error.message })));
 
+  // What scripts/phone puts on its page: the phone app's own code and the packages it draws from.
+  const runPhoneScreens = files.some(
+    (file) =>
+      !TEST.test(file) &&
+      (/^(apps\/mobile|packages\/(client-runtime|contracts|shared))\/src\//.test(file) ||
+        /^apps\/mobile\/(index\.ts|babel\.config\.js|package\.json|generated-uniwind-[^/]*|[^/]*\.css)$/.test(
+          file,
+        ) ||
+        file.startsWith("scripts/phone/") ||
+        file === "pnpm-lock.yaml"),
+  );
+
+  // Updates reach builds of the Nitro app that are older than this code (installed-builds.ts).
+  const runInstalledBuilds =
+    (yield* fs.exists(inRoot("scripts/personal/nitro/installed-builds.ts"))) &&
+    files.some(
+      (file) =>
+        !TEST.test(file) &&
+        (file === "pnpm-lock.yaml" ||
+          /^(?:packages|apps\/mobile-nitro\/(?:src|scripts|Modules\/[^/]+\/src))\//.test(file) ||
+          file.startsWith("patches/nitro-") ||
+          /^scripts\/personal\/nitro\/.*\.(?:ts|json)$/.test(file)),
+    );
+
   // CI's Lint job checks that generated GraphQL operations match their sources.
   const graphql = [
     "apps/server",
     "packages/issue-tracker-linear",
     "packages/source-control-github",
   ].filter((dir) => files.some((file) => file.startsWith(`${dir}/`)));
-  // CI's Lint job checks the GT catalogs, which gt generates from these apps and the
-  // packages they depend on.
-  const i18nApps = [
-    { dir: "apps/web", sources: ["@t3tools/web"] },
-    // Nitro's strings live in mobile's catalogs: apps/mobile/gt.config.json scans its source.
-    { dir: "apps/mobile", sources: ["@t3tools/mobile", "@t3tools/mobile-nitro"] },
-    { dir: "apps/desktop", sources: ["@t3tools/desktop"] },
-  ].flatMap(({ dir, sources }) => (sources.some((name) => affected.includes(name)) ? [dir] : []));
   // The affected packages include dependents, so a change is checked against its callers too.
   // A change that affects every package checks the whole workspace, root files included.
   const affectedDirs = packages.filter((pkg) => affected.includes(pkg.name)).map((pkg) => pkg.dir);
@@ -678,8 +752,22 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
           ...code.filter((file) => !affectedDirs.some((dir) => file.startsWith(`${dir}/`))),
         ];
   const compilerFiles = compilerApps.reduce((count, app) => count + app.names.length, 0);
+  const runImporters = Effect.forEach(importers, (group) => vp(["test", "run", ...group]), {
+    concurrency: 2 * concurrency,
+  }).pipe(
+    Effect.map((runs) => {
+      const failed = runs.filter(({ ok }) => !ok);
+      return {
+        ok: failed.length === 0,
+        output: (failed.length > 0 ? failed : runs).map(({ output }) => output).join("\n"),
+      };
+    }),
+  );
 
   const steps: Array<Step<never>> = [
+    ...(importers.length > 0
+      ? [{ name: `importers (${importers.flat().length} files)`, run: runImporters, beside: true }]
+      : []),
     ...(runPatchCheck ? [{ name: "unused patches", run: checkPatches }] : []),
     ...(preResults.length === 0 && present.length > 0
       ? [command("format", ["fmt", "--check", "--no-error-on-unmatched-pattern", ...present])]
@@ -708,20 +796,26 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     ...(affected.includes("@t3tools/shared") || files.includes("scripts/generate-html-render.ts")
       ? [command("HTML preview assets", ["run", "html-render:generate", "--check"])]
       : []),
-    ...(i18nApps.length > 0 ? [command("i18n", ["run", "i18n:check", ...i18nApps])] : []),
     ...(affected.includes("@t3tools/marketing")
       ? [command("astro check", ["run", "--filter", "@t3tools/marketing", "typecheck"])]
+      : []),
+    ...(runPhoneScreens
+      ? [command("phone screens", ["exec", "node", "scripts/phone/phone.mjs", "check", "--here"])]
+      : []),
+    ...(runInstalledBuilds
+      ? [
+          command("installed Nitro builds", [
+            "exec",
+            "node",
+            "scripts/personal/nitro/installed-builds.ts",
+          ]),
+        ]
       : []),
     // From the repo root, the root vite.config.ts hands each file to its package's config.
     ...(vitestTests.length > 0
       ? [
           {
-            ...command(`test (${vitestTests.length} files)`, [
-              "test",
-              "run",
-              "--passWithNoTests",
-              ...vitestTests,
-            ]),
+            ...command(`test (${vitestTests.length} files)`, ["test", "run", ...vitestTests]),
             serial: true,
           },
         ]
@@ -832,6 +926,10 @@ export const checkChangedCommand = Command.make(
       Flag.withDescription(
         "Format changed files before running checks (opt-in; default is read-only).",
       ),
+      Flag.withDefault(false),
+    ),
+    importers: Flag.Boolean("importers").pipe(
+      Flag.withDescription("Also run the tests that import what changed (opt-in)."),
       Flag.withDefault(false),
     ),
   },

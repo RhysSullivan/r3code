@@ -8,6 +8,7 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers, effecttsgo/global-date -- Host-side simulator and emulator automation uses Node subprocess and timing APIs directly.
 
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
@@ -843,6 +844,12 @@ async function ensureIosSimulator(device: ShowcaseIosDevice): Promise<{
   readonly simulator: SimctlDevice;
   readonly createdByRunner: boolean;
 }> {
+  // This folder switches simulators off for agents.
+  if (NodeFS.existsSync(NodePath.join(NodeOS.homedir(), ".local/state/ios-sim"))) {
+    throw new Error(
+      "iOS showcase captures are off on this Mac: iOS simulators are switched off for agents. Report the capture as not done.",
+    );
+  }
   const existing = await findIosSimulator(device.simulator);
   if (existing) return { simulator: existing, createdByRunner: false };
   if (!device.simulatorDeviceType) {

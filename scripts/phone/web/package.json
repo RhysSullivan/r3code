@@ -1,0 +1,8 @@
+{
+  "name": "phone-page",
+  "private": true,
+  "description": "React Native Web, for scripts/phone alone. In the workspace it would become a peer of every Expo package and change the phone app's native fingerprint.",
+  "dependencies": {
+    "react-native-web": "0.22.0"
+  }
+}
