@@ -3109,12 +3109,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       // Without an asset catalog, macOS 26 and newer draw some sizes of our .icns on a grey tile.
       extraResources: [
         {
-          from: path.join(
-            repoRoot,
-            "assets",
-            updateChannel === "nightly" ? "nightly" : "prod",
-            "Assets.car",
-          ),
+          from: path.join(repoRoot, "assets/r3code/Assets.car"),
           to: "Assets.car",
         },
       ],

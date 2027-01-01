@@ -796,7 +796,9 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     ...(affected.includes("@t3tools/shared") || files.includes("scripts/generate-html-render.ts")
       ? [command("HTML preview assets", ["run", "html-render:generate", "--check"])]
       : []),
-    ...(affected.includes("@t3tools/marketing")
+    // The public copy of this repository comes without that site.
+    ...(affected.includes("@t3tools/marketing") &&
+    (yield* fs.exists(inRoot("apps/marketing/tsconfig.json")))
       ? [command("astro check", ["run", "--filter", "@t3tools/marketing", "typecheck"])]
       : []),
     ...(runPhoneScreens

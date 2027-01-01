@@ -90,8 +90,8 @@ const DETECTION_CONCURRENCY = 8;
 // guards holds one for about 5 s per call, so at most 2 probes run at once, leaving the rest free.
 const probePermits = Semaphore.makeUnsafe(2);
 const probe = probePermits.withPermits(1);
-// Each answer waits for a turn of the event loop. A walk of 90 repositories asks 800 times: two at
-// a time took 0.05 s on an idle server and 4 s on one whose turns last 5 ms, and every turn start
+// Each answer waits for a turn of the event loop. A walk of a big workspace asks hundreds of times: two
+// at a time took 0.05 s on an idle server and 4 s on one whose turns last 5 ms, and every turn start
 // waits for walks. Linux guards no folders, so there the lookups inside a project run side by side.
 const WALK_CONCURRENCY = 64;
 const linuxLookups = Semaphore.makeUnsafe(WALK_CONCURRENCY);

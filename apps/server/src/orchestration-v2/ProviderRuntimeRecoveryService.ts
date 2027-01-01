@@ -1768,7 +1768,7 @@ export const make = Effect.gen(function* () {
     const store = (effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>) =>
       eventSink.writeWithEffects({ events: [], effects });
     // The agents still write, and every commit waits in line behind theirs. One commit per thread
-    // took most of the five seconds that a server with 160 working threads has to stop.
+    // took most of the five seconds that a server with many working threads has to stop.
     for (let offset = 0; offset < threadIds.length; offset += SHUTDOWN_GROUP_SIZE) {
       const group = threadIds.slice(offset, offset + SHUTDOWN_GROUP_SIZE);
       // Leave room in the four-reader pool for other shutdown reads.

@@ -256,7 +256,7 @@ for providers in [[textProvider], [], [fileProvider], [imageProvider, textProvid
 }
 
 private let zipProvider = NSItemProvider(item: Data("zip".utf8) as NSData, typeIdentifier: UTType.zip.identifier)
-zipProvider.suggestedName = "Living Room.zip"
+zipProvider.suggestedName = "Paper Boats.zip"
 dropEditor.acceptsFileDrops = true
 check(dropEditor.canPaste([zipProvider]), "A ZIP must reach the thread's drop delegate")
 check(dropEditor.canPaste([pngProvider, zipProvider]), "A ZIP and photo should be accepted together")
@@ -350,7 +350,7 @@ gifEditor.onPasteImages = { urls in
     let staged = files.compactMap { $0["uri"].flatMap(URL.init(string:)) }
     let contents = staged.compactMap { try? Data(contentsOf: $0) }
     staged.forEach { try? FileManager.default.removeItem(at: $0) }
-    check(files.first?["name"] == "Living Room.zip", "Preserve the ZIP name")
+    check(files.first?["name"] == "Paper Boats.zip", "Preserve the ZIP name")
     check(files.first?["mimeType"] == "application/zip", "Preserve the ZIP type")
     check(contents == [Data("zip".utf8), image.pngData()!], "Drops must preserve order and bytes")
     print("Composer file drop checks passed")

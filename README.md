@@ -44,7 +44,7 @@ vp run --filter @t3tools/web --filter t3 build
 vp run start
 ```
 
-Open the address it prints. `vp run dev` starts the version for development instead. Its texts still say "T3 Code", because only a build puts our name in ([why](./docs/internals/19_product-name.md)).
+Open the address it prints. `vp run dev` starts the version for development instead.
 
 - **Your data** lies in `~/.t3`, as with T3 Code. To keep both apart, set `T3CODE_HOME` to another folder first.
 - **The desktop app and the phone apps** have to be built and signed by you: [development](./docs/operations/00_development.md), [phone](./apps/mobile/README.md), [the new phone app](./apps/mobile-nitro/README.md).

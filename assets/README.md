@@ -49,13 +49,13 @@ Verify every result is 1024×1024 and has the classic macOS safe area: an 824×8
 
 Do not edit the generated PNG or ICO files directly.
 
-The desktop app also ships `nightly/Assets.car` or `prod/Assets.car`, which macOS 26 and newer use instead of the `.icns`. After changing an Icon Composer project, recompile its catalog with Xcode 26 or newer (shown for `nightly`):
+The desktop app also ships `r3code/Assets.car`, which macOS 26 and newer use instead of the `.icns`. After changing its Icon Composer project, recompile the catalog with Xcode 26 or newer:
 
 ```sh
-xcrun actool assets/nightly/app-icon.icon --compile assets/nightly --app-icon app-icon \
+xcrun actool assets/r3code/app-icon.icon --compile assets/r3code --app-icon app-icon \
   --output-partial-info-plist /dev/null --target-device mac --platform macosx \
   --minimum-deployment-target 26.0
-rm assets/nightly/app-icon.icns
+rm assets/r3code/app-icon.icns
 ```
 
 ## Android launcher artwork

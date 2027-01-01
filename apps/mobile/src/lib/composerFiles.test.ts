@@ -680,12 +680,12 @@ describe("composer file attachments", () => {
 
   it("imports a dropped ZIP without reopening Files and removes only the staged copy", async () => {
     const uri = "file:///caches/DocumentPicker/00000000-0000-4000-8000-000000000007.zip";
-    const dropped = [{ uri, name: "Living Room.zip", mimeType: "application/zip" }];
-    sizeOtherFilesAs(677000);
+    const dropped = [{ uri, name: "Paper Boats.zip", mimeType: "application/zip" }];
+    sizeOtherFilesAs(512000);
     const result = await pickComposerFiles({ existingCount: 0, dropped });
     expect(result.error).toBeNull();
     expect(result.files).toMatchObject([
-      { type: "file", name: "Living Room.zip", mimeType: "application/zip", sizeBytes: 677000 },
+      { type: "file", name: "Paper Boats.zip", mimeType: "application/zip", sizeBytes: 512000 },
     ]);
     expect(mocks.pickFile).not.toHaveBeenCalled();
     expect(mocks.readBase64).not.toHaveBeenCalled();

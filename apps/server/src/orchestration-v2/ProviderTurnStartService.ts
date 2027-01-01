@@ -4650,7 +4650,7 @@ export const layer: Layer.Layer<
           ...policyPaths,
         ]);
         // The walk found these by the `.git` they own, so each is its own root. Asking Git for every
-        // one took longer than the rest of the start in a workspace of 86 repositories.
+        // one took longer than the rest of the start in a workspace of many repositories.
         const found = new Set(
           folders.filter((folder) => folder.discovered === true).map((folder) => folder.path),
         );

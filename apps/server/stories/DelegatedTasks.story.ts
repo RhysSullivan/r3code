@@ -1720,11 +1720,11 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
     const child = Thread.ref("held-reply-child");
     return heldStory(
       ...heldTask(parent, child),
-      Story.when(Thread.send(child, "is the drive failing?", fromAgent(parent))),
-      Story.turnStarts(child, /is the drive failing/),
-      Story.emit(Provider.assistantMessage(child, "DRIVE_FAILING")),
+      Story.when(Thread.send(child, "is there enough room?", fromAgent(parent))),
+      Story.turnStarts(child, /is there enough room/),
+      Story.emit(Provider.assistantMessage(child, "NO_ROOM_LEFT")),
       Story.emit(Provider.turnCompleted(child)),
-      Story.turnStarts(parent, /DRIVE_FAILING[\s\S]*its task stays open/),
+      Story.turnStarts(parent, /NO_ROOM_LEFT[\s\S]*its task stays open/),
       Story.emit(Provider.turnCompleted(parent)),
       Story.projection(parent, (p) => {
         assert.deepEqual(
@@ -1757,8 +1757,8 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
       const child = Thread.ref(`held-${id}-child`);
       return heldStory(
         ...heldTask(parent, child),
-        Story.when(Thread.send(child, "is the drive failing?", fromAgent(parent))),
-        Story.turnStarts(child, /is the drive failing/),
+        Story.when(Thread.send(child, "is there enough room?", fromAgent(parent))),
+        Story.turnStarts(child, /is there enough room/),
         Story.emit(
           Provider.turnItem(child, {
             type: "dynamic_tool",
@@ -1769,18 +1769,18 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
             output: { threadId: parent },
           }),
         ),
-        Story.emit(Provider.assistantMessage(child, "DRIVE_FAILING, so replace it")),
+        Story.emit(Provider.assistantMessage(child, "NO_ROOM_LEFT, so make some")),
         ...(how === "was stopped"
           ? [
               Story.when(Thread.interrupt(child)),
               Story.call(Provider.interruptTurn, { threadId: child }),
               Story.succeed(Provider.interruptTurn),
               Story.emit(Provider.turnInterrupted(child)),
-              Story.turnStarts(parent, /DRIVE_FAILING[\s\S]*was stopped before it finished/),
+              Story.turnStarts(parent, /NO_ROOM_LEFT[\s\S]*was stopped before it finished/),
             ]
           : [
               Story.emit(Provider.turnCompleted(child)),
-              Story.turnStarts(parent, /DRIVE_FAILING(?![\s\S]*was stopped)/),
+              Story.turnStarts(parent, /NO_ROOM_LEFT(?![\s\S]*was stopped)/),
             ]),
         Story.emit(Provider.turnCompleted(parent)),
         Story.runs(parent, ["completed", "completed"]),
@@ -1793,13 +1793,13 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
     const child = Thread.ref("held-steer-child");
     return heldStory(
       ...heldTask(parent, child),
-      Story.when(Thread.send(parent, "ask it about the drive")),
-      Story.turnStarts(parent, /ask it about the drive/),
-      Story.when(Thread.send(child, "is the drive failing?", fromAgent(parent))),
-      Story.turnStarts(child, /is the drive failing/),
-      Story.emit(Provider.assistantMessage(child, "DRIVE_FAILING")),
+      Story.when(Thread.send(parent, "ask it about the room")),
+      Story.turnStarts(parent, /ask it about the room/),
+      Story.when(Thread.send(child, "is there enough room?", fromAgent(parent))),
+      Story.turnStarts(child, /is there enough room/),
+      Story.emit(Provider.assistantMessage(child, "NO_ROOM_LEFT")),
       Story.emit(Provider.turnCompleted(child)),
-      Story.call(Provider.steerTurn, { threadId: parent, text: /DRIVE_FAILING/ }),
+      Story.call(Provider.steerTurn, { threadId: parent, text: /NO_ROOM_LEFT/ }),
       Story.succeed(Provider.steerTurn),
       Story.emit(Provider.turnCompleted(parent)),
       Story.runs(parent, ["completed", "completed"]),
@@ -1811,16 +1811,16 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
     const child = Thread.ref("held-once-child");
     return heldStory(
       ...heldTask(parent, child),
-      Story.when(Thread.send(child, "is the drive failing?", fromAgent(parent))),
-      Story.turnStarts(child, /is the drive failing/),
+      Story.when(Thread.send(child, "is there enough room?", fromAgent(parent))),
+      Story.turnStarts(child, /is there enough room/),
       Story.emit(uploading(child)),
-      Story.emit(Provider.assistantMessage(child, "DRIVE_FAILING")),
+      Story.emit(Provider.assistantMessage(child, "NO_ROOM_LEFT")),
       Story.emit(Provider.turnCompleted(child)),
-      Story.turnStarts(parent, /DRIVE_FAILING/),
+      Story.turnStarts(parent, /NO_ROOM_LEFT/),
       Story.emit(Provider.turnCompleted(parent)),
       Story.emit(Provider.backgroundTasks(child, [])),
       Story.projection(parent, (p) => {
-        assert.equal(p.subagents[0]?.result, "DRIVE_FAILING");
+        assert.equal(p.subagents[0]?.result, "NO_ROOM_LEFT");
         assert.equal(p.subagents[0]?.completionDelivery?.state, "acknowledged");
       }),
       Story.runs(parent, ["completed", "completed"]),
@@ -1836,10 +1836,10 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
       Story.projection(child, (p) => {
         childId = p.thread.id;
       }),
-      Story.when(Thread.send(parent, "ask it about the drive")),
-      Story.turnStarts(parent, /ask it about the drive/),
-      Story.when(Thread.send(child, "is the drive failing?", fromAgent(parent))),
-      Story.turnStarts(child, /is the drive failing/),
+      Story.when(Thread.send(parent, "ask it about the room")),
+      Story.turnStarts(parent, /ask it about the room/),
+      Story.when(Thread.send(child, "is there enough room?", fromAgent(parent))),
+      Story.turnStarts(child, /is there enough room/),
       Story.emit(
         Provider.turnItem(parent, {
           type: "dynamic_tool",
@@ -1854,7 +1854,7 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
           },
         }),
       ),
-      Story.emit(Provider.assistantMessage(child, "DRIVE_FAILING")),
+      Story.emit(Provider.assistantMessage(child, "NO_ROOM_LEFT")),
       Story.emit(Provider.turnCompleted(child)),
       Story.emit(Provider.turnCompleted(parent)),
       Story.runs(parent, ["completed", "completed"]),
@@ -1872,8 +1872,8 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
     const sender = quiet === "peer" ? Thread.ref("held-peer") : parent;
     return heldStory(
       ...heldTask(parent, child),
-      Story.when(Thread.send(child, "is the drive failing?", fromAgent(sender))),
-      Story.turnStarts(child, /is the drive failing/),
+      Story.when(Thread.send(child, "is there enough room?", fromAgent(sender))),
+      Story.turnStarts(child, /is there enough room/),
       ...(quiet === "disposed" ? [Story.when(Thread.disposeDelegated(parent, child))] : []),
       ...(quiet === "told"
         ? [
@@ -1918,8 +1918,8 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
       Story.emit(Provider.turnCompleted(child)),
     ];
     const asked = (child: ThreadId) => [
-      Story.when(Thread.send(child, "how is the drive", fromAgent(captain))),
-      Story.turnStarts(child, /how is the drive/),
+      Story.when(Thread.send(child, "how much room is left", fromAgent(captain))),
+      Story.turnStarts(child, /how much room is left/),
       Story.emit(uploading(child)),
     ];
     /** What waits is worked out anew. The children hear of the restart and await their command again. */
@@ -1954,7 +1954,7 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
       return reportStory(
         Story.when(Thread.create(captain, { captain: true })),
         ...captainTask(child),
-        ...answers(child, "DRIVE_FINE"),
+        ...answers(child, "ROOM_ENOUGH"),
         Story.runs(captain, ["completed"]),
         ...restarts(child),
         Story.runs(captain, ["completed"]),
@@ -1967,14 +1967,14 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
 
         Story.when(Thread.send(captain, "the build is green", { createdBy: "agent" })),
         Story.turnStarts(captain, /the build is green/),
-        Story.call(Provider.steerTurn, { threadId: captain, text: /DRIVE_FINE/ }),
+        Story.call(Provider.steerTurn, { threadId: captain, text: /ROOM_ENOUGH/ }),
         Story.succeed(Provider.steerTurn),
         Story.emit(Provider.steerUpdated(captain, { status: "completed" })),
         Story.emit(Provider.turnCompleted(captain)),
         Story.reconcile("startup"),
         Story.advance("31 minutes"),
         Story.runs(captain, ["completed", "completed", "completed"]),
-        arrived(["DRIVE_FINE"]),
+        arrived(["ROOM_ENOUGH"]),
       );
     });
 
@@ -1983,15 +1983,15 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
       return reportStory(
         Story.when(Thread.create(captain, { captain: true })),
         ...captainTask(child),
-        ...answers(child, "DRIVE_FINE"),
+        ...answers(child, "ROOM_ENOUGH"),
         Story.advance("20 minutes"),
         ...restarts(child),
         Story.advance("9 minutes"),
         Story.runs(captain, ["completed"]),
         Story.advance("2 minutes"),
-        Story.turnStarts(captain, /DRIVE_FINE/),
+        Story.turnStarts(captain, /ROOM_ENOUGH/),
         Story.emit(Provider.turnCompleted(captain)),
-        arrived(["DRIVE_FINE"]),
+        arrived(["ROOM_ENOUGH"]),
       );
     });
 
@@ -2004,7 +2004,7 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
         Story.projection(child, (p) => {
           childId = p.thread.id;
         }),
-        ...answers(child, "DRIVE_FINE"),
+        ...answers(child, "ROOM_ENOUGH"),
         Story.when(Thread.send(captain, "how is it")),
         Story.turnStarts(captain, /how is it/),
         Story.emit(
@@ -2019,7 +2019,7 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
                 return childId;
               },
             },
-            output: { text: "DRIVE_FINE" },
+            output: { text: "ROOM_ENOUGH" },
           }),
         ),
         Story.emit(Provider.turnCompleted(captain)),
@@ -2027,7 +2027,7 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
         Story.emit(Provider.backgroundTasks(child, [])),
         Story.emit(Provider.assistantMessage(child, "BACKED_UP")),
         Story.emit(Provider.turnCompleted(child)),
-        Story.turnStarts(captain, /BACKED_UP(?![^]*DRIVE_FINE)/),
+        Story.turnStarts(captain, /BACKED_UP(?![^]*ROOM_ENOUGH)/),
         Story.emit(Provider.turnCompleted(captain)),
       );
     });
@@ -2037,16 +2037,16 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
       return reportStory(
         Story.when(Thread.create(captain, { captain: true })),
         ...captainTask(child),
-        ...answers(child, "DRIVE_FINE"),
+        ...answers(child, "ROOM_ENOUGH"),
         Story.advance("29 minutes"),
         Story.when(Thread.send(captain, "hello")),
         Story.turnStarts(captain, /hello/),
         Story.advance("2 minutes"),
         Story.runs(captain, ["completed", "running", "queued"]),
         Story.emit(Provider.turnCompleted(captain)),
-        Story.turnStarts(captain, /DRIVE_FINE/),
+        Story.turnStarts(captain, /ROOM_ENOUGH/),
         Story.emit(Provider.turnCompleted(captain)),
-        arrived(["DRIVE_FINE"]),
+        arrived(["ROOM_ENOUGH"]),
       );
     });
 
@@ -2085,17 +2085,17 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
       return reportStory(
         Story.when(Thread.create(captain, { captain: true })),
         ...captainTask(child),
-        ...answers(child, "DRIVE_FINE"),
+        ...answers(child, "ROOM_ENOUGH"),
         ...commandEnded(child, "the upload finished"),
         Story.emit(Provider.backgroundTasks(child, [])),
         Story.emit(Provider.assistantMessage(child, "BACKED_UP")),
         Story.emit(Provider.turnCompleted(child)),
-        Story.turnStarts(captain, /BACKED_UP[^]*DRIVE_FINE/),
+        Story.turnStarts(captain, /BACKED_UP[^]*ROOM_ENOUGH/),
         Story.emit(Provider.turnCompleted(captain)),
         Story.reconcile("startup"),
         Story.advance("31 minutes"),
         Story.runs(captain, ["completed", "completed"]),
-        arrived(["DRIVE_FINE", "BACKED_UP"]),
+        arrived(["ROOM_ENOUGH", "BACKED_UP"]),
       );
     });
 
@@ -2104,16 +2104,16 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
       return reportStory(
         Story.when(Thread.create(captain, { captain: true })),
         ...captainTask(child),
-        ...answers(child, "DRIVE_FINE"),
+        ...answers(child, "ROOM_ENOUGH"),
         Story.when(Thread.send(child, "look closer")),
         Story.turnStarts(child, /look closer/),
         Story.when(Thread.queue(child, "one more thing", { explicitQueue: true })),
         Story.reconcile("startup"),
         Story.turnStarts(child, /./),
         Story.advance("31 minutes"),
-        Story.turnStarts(captain, /DRIVE_FINE/),
+        Story.turnStarts(captain, /ROOM_ENOUGH/),
         Story.emit(Provider.turnCompleted(captain)),
-        arrived(["DRIVE_FINE"]),
+        arrived(["ROOM_ENOUGH"]),
       );
     });
 
@@ -2122,10 +2122,10 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
       return reportStory(
         Story.when(Thread.create(captain, { captain: true })),
         ...captainTask(child),
-        ...answers(child, "DRIVE_FINE"),
+        ...answers(child, "ROOM_ENOUGH"),
         Story.runs(captain, ["completed"]),
         Story.emit(Provider.backgroundTasks(child, [])),
-        Story.turnStarts(captain, /DRIVE_FINE(?![^]*its task stays open)/),
+        Story.turnStarts(captain, /ROOM_ENOUGH(?![^]*its task stays open)/),
         Story.emit(Provider.turnCompleted(captain)),
         Story.advance("31 minutes"),
         Story.runs(captain, ["completed", "completed"]),

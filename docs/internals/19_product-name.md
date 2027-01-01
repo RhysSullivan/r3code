@@ -1,6 +1,6 @@
 # The name
 
-This fork is called **R3Code**, and shows no T3 Code branding. Our source keeps upstream's "T3 Code", so that a merge brings no conflicts, and every build puts our name into the texts of `apps` and `packages`. The name, the rules and the exceptions are in [`product-name.ts`](../../scripts/lib/product-name.ts). So write "T3 Code" in new texts too; tests and a server run from source show it.
+This fork is called **R3Code**, and shows no T3 Code branding. Our source keeps upstream's "T3 Code", so that a merge brings no conflicts, and every build puts our name into the texts of `apps` and `packages`. `vp run dev` does the same while it serves them. The name, the rules and the exceptions are in [`product-name.ts`](../../scripts/lib/product-name.ts). So write "T3 Code" in new texts too; tests show it, and so does `node src/bin.ts`.
 
 - **It reaches** string literals, templates and JSX text, after each English text was hashed for its translation. It leaves patterns, variables, other people's packages, and names such as T3 Connect or the T3 team. A plain `msg("…")` is hashed while the app runs, so with the name in it, it shows English in every language.
 - **Saved text keeps the name it was saved with.** Compare it through `withCurrentProductName` from `@t3tools/shared/productName`, or use a pattern that accepts both names.

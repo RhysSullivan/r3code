@@ -17,8 +17,10 @@ const paths = args
     NodeFS.statSync(file, { throwIfNoEntry: false })?.isDirectory() ? `${file}/_` : file,
   );
 const reachesMarketing =
-  paths.length === 0 ||
-  decide(paths, readWorkspace(), false).affected.includes("@t3tools/marketing");
+  // The public copy of this repository comes without that site.
+  NodeFS.existsSync(NodePath.join(root, "apps/marketing/tsconfig.json")) &&
+  (paths.length === 0 ||
+    decide(paths, readWorkspace(), false).affected.includes("@t3tools/marketing"));
 
 const run = (command: string, commandArgs: ReadonlyArray<string>) =>
   new Promise<number>((resolve) => {
