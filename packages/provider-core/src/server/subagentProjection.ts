@@ -21,6 +21,7 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  isIdleCompactionRun,
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
 } from "@t3tools/contracts/orchestrationV2";
@@ -63,13 +64,17 @@ export function makeSubagentChildThread(input: {
   readonly creationSource: OrchestrationV2CreationSource;
 }): OrchestrationV2AppThread {
   // The remote parent delegated the parent thread, and an agent launched it, not its subagents.
-  // Nor does a subagent take part in its parent's move, or join its group.
+  // Nor does a subagent take part in its parent's move, join its group, or speak as its captain.
   const {
     delegatedFrom: _delegatedFrom,
     launchedFrom: _launchedFrom,
+    startedFor: _startedFor,
     handoff: _handoff,
     movedFrom: _movedFrom,
     group: _group,
+    captain: _captain,
+    captainEndedAt: _captainEndedAt,
+    takenOver: _takenOver,
     ...inherited
   } = input.parentThread;
   return {
@@ -267,10 +272,12 @@ type MonitorNotice = Pick<OrchestrationV2ConversationMessage, "runId" | "notific
  * Monitor-update runs that are never a task's work: queued ones, which can wait on a usage limit
  * without a hold, and completed ones, which only acknowledged the update. One executing, or one
  * that ended without completing, may have stopped or lost the work the task waits on.
+ *
+ * Also the runs in which T3 Code only summarized the idle thread, once they no longer execute.
  */
 export function monitorUpdateRunIds(
   messages: ReadonlyArray<MonitorNotice>,
-  runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "status">>,
+  runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "status" | "userMessageId">>,
 ) {
   const updateRunIds = new Set(
     messages
@@ -283,7 +290,11 @@ export function monitorUpdateRunIds(
   );
   return new Set(
     runs.flatMap((run) =>
-      (run.status === "completed" || run.status === "queued") && updateRunIds.has(run.id)
+      (
+        isIdleCompactionRun(run)
+          ? !["preparing", "starting", "running", "waiting"].includes(run.status)
+          : (run.status === "completed" || run.status === "queued") && updateRunIds.has(run.id)
+      )
         ? [run.id]
         : [],
     ),
@@ -463,7 +474,7 @@ export function delegatedTaskProgress(
   const monitorRuns = monitorUpdateRunIds(
     projection.messages,
     options?.unsettled === true
-      ? projection.runs.filter((run) => run.status === "queued")
+      ? projection.runs.filter((run) => run.status === "queued" || isIdleCompactionRun(run))
       : projection.runs,
   );
   const workRuns = projection.runs.filter(

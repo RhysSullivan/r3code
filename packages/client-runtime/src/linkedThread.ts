@@ -217,6 +217,14 @@ export function linkedThreadFailure(
   }
 }
 
+/** What a thread that cannot be read last reported, when the environment asked for it sent its task. */
+export const linkedThreadReport = (error: unknown): string | null =>
+  hasStringField(error, "_tag") &&
+  error._tag === "PeerLinkThreadReadError" &&
+  hasStringField(error, "report")
+    ? error.report
+    : null;
+
 const WORKING_STATUSES = new Set(["preparing", "queued", "starting", "running", "waiting"]);
 
 /** Whether the thread has work under way, for the note that stands where its composer would. */

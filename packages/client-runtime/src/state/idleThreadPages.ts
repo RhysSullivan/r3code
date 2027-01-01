@@ -11,6 +11,10 @@ import { effectiveSnoozed } from "./threadSettled.ts";
 // A reconnect after a long absence can report many finished threads at once.
 const MAX_IDLE_PAGES_PER_UPDATE = 8;
 
+// A captain finishes whenever a worker reports, a thousand times a day, and a page is up to 1 MB to
+// load, decode and store. Opening a chat catches up from a page this old quickly.
+const SAVE_AGAIN_AFTER_MS = 5 * 60_000;
+
 type ListedThread = Pick<EnvironmentThreadShell, "environmentId" | "id" | "settledOverride"> &
   Parameters<typeof isThreadRunWorking>[0] &
   Parameters<typeof effectiveSnoozed>[0];
@@ -68,7 +72,8 @@ export function threadsThatWentIdle(
 
 /**
  * Calls `save` for each listed thread as it stops working, whatever screen shows, so its latest
- * page is on the device before the user opens it. Returns the stop.
+ * page is on the device before the user opens it. A thread that keeps finishing is saved again
+ * only after a while, and then once it rests. Returns the stop.
  */
 export function startIdleThreadPageSaver(input: {
   readonly registry: AtomRegistry.AtomRegistry;
@@ -78,6 +83,27 @@ export function startIdleThreadPageSaver(input: {
 }): () => void {
   let seen: ReadonlyMap<string, SeenThread> = new Map();
   let previous: ReadonlyArray<EnvironmentThreadShell> = [];
+  const recentlySaved = new Map<
+    string,
+    { finishedAgain: boolean; readonly timer: ReturnType<typeof setTimeout> }
+  >();
+  const save = (ref: ScopedThreadRef) => {
+    const key = threadKey(ref);
+    const recent = recentlySaved.get(key);
+    if (recent !== undefined) {
+      recent.finishedAgain = true;
+      return;
+    }
+    input.save(ref);
+    // oxlint-disable-next-line effecttsgo/global-timers -- Atom subscriptions run outside an Effect runtime
+    const timer = setTimeout(() => {
+      const { finishedAgain } = recentlySaved.get(key)!;
+      recentlySaved.delete(key);
+      // One at work now is saved when it finishes.
+      if (finishedAgain && seen.get(key)?.working === false) save(ref);
+    }, SAVE_AGAIN_AFTER_MS);
+    recentlySaved.set(key, { finishedAgain: false, timer });
+  };
   const update = (listed: ReadonlyArray<EnvironmentThreadShell>) => {
     // Streaming updates one row at a time, and a row that kept its object is already in `seen`.
     const threads = listed.filter((thread, index) => thread !== previous[index]);
@@ -86,7 +112,12 @@ export function startIdleThreadPageSaver(input: {
     // oxlint-disable-next-line effecttsgo/global-date -- Atom subscriptions run outside an Effect runtime
     const result = threadsThatWentIdle(seen, threads, new Date().toISOString());
     seen = result.seen;
-    for (const ref of result.idle) input.save(ref);
+    for (const ref of result.idle) save(ref);
   };
-  return input.registry.subscribe(input.threadsAtom, update, { immediate: true });
+  const unsubscribe = input.registry.subscribe(input.threadsAtom, update, { immediate: true });
+  return () => {
+    unsubscribe();
+    for (const { timer } of recentlySaved.values()) clearTimeout(timer);
+    recentlySaved.clear();
+  };
 }

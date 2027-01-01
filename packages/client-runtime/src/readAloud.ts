@@ -16,6 +16,7 @@ import {
   getSpeechSynthesisModels,
   getSpeechSynthesisTimings,
   prepareSpeechSynthesis,
+  speakSpeechMath,
   startSpeechSynthesis,
   stopSpeechSynthesis,
 } from "./voice-input/index.ts";
@@ -34,6 +35,7 @@ import {
   type ReadAloudWords,
   type SpeakMath,
 } from "@t3tools/shared/read-aloud";
+import { markdownMathRanges } from "@t3tools/shared/markdownMath";
 import { prepareReadAloudEmoji } from "./readAloudEmoji.ts";
 import { mSource, msg, type M } from "gt-i18n";
 
@@ -367,6 +369,8 @@ export type RunEnvironmentSpeech = <A, E>(
 export function createEnvironmentReadAloud(options: {
   readonly connection: (environmentId: EnvironmentId) => PreparedConnection | null;
   readonly run: RunEnvironmentSpeech;
+  /** Throws if the speech could not play now, before a provider is paid for it. */
+  readonly beforeSynthesis?: () => void;
 }) {
   // A reply read in chunks asks for the catalog once, keyed by the reading's signal.
   const catalogs = new WeakMap<AbortSignal, Promise<SpeechSynthesisCatalog>>();
@@ -411,6 +415,7 @@ export function createEnvironmentReadAloud(options: {
     ) => {
       const { prepared, provider, model, catalog } = await resolveModel(settings, signal);
       signal.throwIfAborted();
+      options.beforeSynthesis?.();
       const { url, token } = await options.run(
         startSpeechSynthesis(prepared, provider, {
           text,
@@ -450,6 +455,36 @@ export function createEnvironmentReadAloud(options: {
           }),
       };
     },
+  };
+}
+
+/**
+ * Words for a reply's formulas when replies render math, as screen readers say them. The phone apps
+ * cannot run Speech Rule Engine, so the read-aloud environment reads them; without math rendering
+ * (`source` is null), or without an environment, the reply's TeX is what is read.
+ */
+export function createEnvironmentSpeakMath(options: {
+  readonly connection: (environmentId: EnvironmentId) => PreparedConnection | null;
+  readonly run: RunEnvironmentSpeech;
+  readonly source: () => {
+    readonly environmentId: EnvironmentId | null | undefined;
+    readonly locale: string;
+  } | null;
+}) {
+  return (markdown: string): Promise<SpeakMath> | undefined => {
+    const source = options.source();
+    const prepared = source?.environmentId ? options.connection(source.environmentId) : null;
+    if (!source || !prepared) return undefined;
+    const formulas = markdownMathRanges(markdown);
+    if (formulas.length === 0) return undefined;
+    return options.run(speakSpeechMath(prepared, formulas, source.locale)).then(
+      ({ words }) => {
+        const spoken = new Map(formulas.map((formula, index) => [formula.tex, words[index]]));
+        return (tex: string) => spoken.get(tex) ?? undefined;
+      },
+      // An environment without formula speech reads the TeX, as the reply would without rendering.
+      () => () => undefined,
+    );
   };
 }
 

@@ -1,6 +1,7 @@
 import { type EnvironmentId, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
+import { personalProviders } from "../personalModelNames.ts";
 import {
   isProviderWorkspaceSnapshotPending,
   type ServerConfig,
@@ -474,14 +475,15 @@ export function resolveServerConfigValue(
   projection: ServerConfigProjection | null,
   initialConfig: ServerConfig | null,
 ): ServerConfig | null {
-  if (
+  const config =
     projection?.source === "live" &&
     (initialConfig === null ||
       projection.config.environment.serverVersion === initialConfig.environment.serverVersion)
-  ) {
-    return projection.config;
-  }
-  return initialConfig ?? projection?.config ?? null;
+      ? projection.config
+      : (initialConfig ?? projection?.config ?? null);
+  if (!config) return null;
+  const providers = personalProviders(config.providers);
+  return providers === config.providers ? config : { ...config, providers };
 }
 
 /**

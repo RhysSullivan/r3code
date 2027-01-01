@@ -13,6 +13,7 @@ import {
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
 import { AUTH_SCOPE_OPTIONS } from "@t3tools/shared/authScopeOptions";
+import { withCurrentProductName } from "@t3tools/shared/productName";
 import * as Cause from "effect/Cause";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
@@ -254,7 +255,7 @@ const deviceName = (
   device: { readonly client?: AuthClientMetadata | undefined } | null | undefined,
   resolve: M,
 ) =>
-  device?.client?.label ??
+  (device?.client?.label === undefined ? undefined : withCurrentProductName(device.client.label)) ??
   device?.client?.os ??
   device?.client?.browser ??
   resolve(msg("Unknown device"));
@@ -595,8 +596,8 @@ export function buildAccessClientRows(
 function linkedMachineName(
   session: Pick<AccessClientSession, "subject" | "client">,
 ): string | null {
-  const label = session.client.label;
-  return session.subject === MCP_CLIENT_SUBJECT && label?.startsWith(LINKED_MACHINE_PREFIX)
+  const label = withCurrentProductName(session.client.label ?? "");
+  return session.subject === MCP_CLIENT_SUBJECT && label.startsWith(LINKED_MACHINE_PREFIX)
     ? label.slice(LINKED_MACHINE_PREFIX.length).trim() || null
     : null;
 }

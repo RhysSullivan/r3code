@@ -45,7 +45,7 @@ export function messageSenderReference(
  */
 export function resolveThreadOrigin(
   thread: Pick<OrchestrationV2AppThread, "lineage" | "forkedFrom"> & {
-    readonly [Key in "delegatedFrom" | "launchedFrom" | "workflowRun"]?:
+    readonly [Key in "delegatedFrom" | "launchedFrom" | "startedFor" | "workflowRun"]?:
       | OrchestrationV2AppThread[Key]
       | null;
   },
@@ -69,11 +69,12 @@ export function resolveThreadOrigin(
   const forkedThreadId =
     thread.forkedFrom?.type === "run" ? thread.forkedFrom.threadId : lineage.parentThreadId;
   if (forkedThreadId !== null) return here("fork", forkedThreadId);
-  if (thread.launchedFrom != null) {
+  const launchedFrom = thread.launchedFrom ?? thread.startedFor;
+  if (launchedFrom != null) {
     return {
       kind: "launched",
-      ref: threadReferenceRef(thread.launchedFrom, environmentId),
-      title: thread.launchedFrom.title ?? null,
+      ref: threadReferenceRef(launchedFrom, environmentId),
+      title: launchedFrom.title ?? null,
     };
   }
   return null;

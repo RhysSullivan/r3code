@@ -12,6 +12,7 @@ import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 import { setBackgroundUse } from "../connection/backgroundUse.ts";
+import { attachmentStorageMessage } from "./attachments.ts";
 import { shouldRetryThreadOutboxDelivery } from "./threadOutbox.ts";
 
 /** What fixes a refused upload, or null when the status does not say. */
@@ -42,7 +43,13 @@ export type AttachmentUploadStatus =
   /** `retrying` marks an upload started again after it failed. */
   | { readonly status: "uploading"; readonly progress: number; readonly retrying?: true }
   | { readonly status: "ready" }
-  | { readonly status: "failed"; readonly reason: string; readonly i18nMessage?: MarkedText };
+  | {
+      readonly status: "failed";
+      readonly reason: string;
+      readonly i18nMessage?: MarkedText;
+      /** The server has no room for it, which trying again won't change. The composer says so. */
+      readonly noRoom?: true;
+    };
 
 const uploading = (progress: number, retry: boolean): AttachmentUploadStatus =>
   retry ? { status: "uploading", progress, retrying: true } : { status: "uploading", progress };
@@ -99,6 +106,8 @@ export function createAttachmentUploadRegistry<Request>(options: {
     request: Request,
     uploadedId: string,
   ) => Effect.Effect<void, AttachmentUploadError>;
+  /** `sync` no longer asks for this upload and it had not finished, as when its file is removed. */
+  readonly onAbandoned?: (request: Request) => void;
   readonly onChange?: (statuses: Readonly<Record<string, AttachmentUploadStatus>>) => void;
 }) {
   let statuses: Readonly<Record<string, AttachmentUploadStatus>> = {};
@@ -159,7 +168,7 @@ export function createAttachmentUploadRegistry<Request>(options: {
         setOwnStatus(
           owner,
           key.id,
-          uploading(Math.floor(Math.max(0, Math.min(1, progress)) * 20) / 20, key.retry),
+          uploading(Math.floor(Math.max(0, Math.min(1, progress)) * 100) / 100, key.retry),
         ),
       );
     }).pipe(
@@ -182,6 +191,7 @@ export function createAttachmentUploadRegistry<Request>(options: {
             status: "failed",
             reason: error.message,
             ...(error.i18nMessage ? { i18nMessage: error.i18nMessage } : {}),
+            ...(attachmentStorageMessage(error.cause) === null ? {} : { noRoom: true }),
           });
         }),
       ),
@@ -246,9 +256,15 @@ export function createAttachmentUploadRegistry<Request>(options: {
   };
   function syncUploads(requests: ReadonlyArray<Request>, retryKey?: string) {
     if (disposed) return;
-    requested = requests;
     const keys = new Map(requests.map((request) => [options.key(request), request]));
-    for (const id of synced.keys()) if (!keys.has(id)) letGo(id);
+    for (const request of requested) {
+      const id = options.key(request);
+      if (keys.has(id)) continue;
+      const isUnfinished = statuses[id]?.status !== "ready";
+      letGo(id);
+      if (isUnfinished) options.onAbandoned?.(request);
+    }
+    requested = requests;
     for (const [id, request] of keys) {
       const owner = owners.get(id);
       if (lost.has(options.environmentId(request))) {

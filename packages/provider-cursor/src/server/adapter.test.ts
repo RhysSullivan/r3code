@@ -4047,14 +4047,24 @@ describe("CursorAdapter", () => {
   );
 });
 
-const liveAgentOptions = (model: string, cwd: string, threadId: string, runtimeMode: RuntimeMode) =>
-  makeCursorAgentOptions({
+const liveAgentOptions = (
+  model: string,
+  cwd: string,
+  threadId: string,
+  runtimeMode: RuntimeMode,
+) => {
+  const options = makeCursorAgentOptions({
     apiKey: "synthetic-cursor-api-key",
     modelSelection: { instanceId: CURSOR_INSTANCE, model },
     runtimePolicy: { runtimeMode, interactionMode: "default", cwd },
     threadId: ThreadId.make(threadId),
     platform: "linux",
   });
+  // The SDK refuses a sandbox where the host allows none, as Ubuntu does. None of these tests is
+  // about it.
+  const { sandboxOptions, ...local } = options.local ?? {};
+  return sandboxOptions?.enabled === true ? { ...options, local } : options;
+};
 
 const liveCursorEnv = Effect.fn("CursorTest.liveEnv")(function* (prefix: string) {
   const fileSystem = yield* FileSystem.FileSystem;

@@ -235,3 +235,32 @@ export function projectCommitUrl(
     }) ?? null
   );
 }
+
+/** Keep the original spelling, path, query and fragment when handing links to the OS. */
+export function githubWebUrl(href: string): string | null {
+  if (!/^(?:https?:)?\/\//i.test(href)) return null;
+  const url = href.startsWith("//") ? `https:${href}` : href;
+  try {
+    return /(^|\.)github\.com\.?$/i.test(new URL(url).hostname) ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Old app routes and workflow references can name a PR or issue without a web URL. */
+export function githubReferenceUrl(
+  host: string | undefined,
+  repository: string,
+  kind: "pull" | "issues",
+  number: string | number,
+): string | null {
+  const authority = host ?? "github.com";
+  if (
+    !/^[a-z0-9.-]+(?::\d+)?$/i.test(authority) ||
+    !/^[\w.-]+\/[\w.-]+$/.test(repository) ||
+    repository.split("/").some((part) => part === "." || part === "..") ||
+    !/^[1-9]\d*$/.test(String(number))
+  )
+    return null;
+  return `https://${authority}/${repository}/${kind}/${number}`;
+}

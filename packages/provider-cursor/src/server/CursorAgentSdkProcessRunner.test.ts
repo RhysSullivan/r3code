@@ -10,6 +10,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
+import * as Stream from "effect/Stream";
 
 import * as CursorAgentSdk from "./CursorAgentSdk.ts";
 import { cursorLimitKind } from "./limitFailure.ts";
@@ -332,6 +333,8 @@ describe("CursorAgentSdkProcessRunner", () => {
                 }),
               hold: () => Effect.void,
               kill: () => Effect.succeed(false),
+              memoryLimits: Effect.undefined,
+              memoryKills: Stream.empty,
               controlGroups: Effect.undefined,
               clear: () => Effect.void,
             }),

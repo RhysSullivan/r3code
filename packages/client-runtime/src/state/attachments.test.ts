@@ -1,4 +1,8 @@
 import { describe, expect, it } from "@effect/vitest";
+import {
+  AttachmentStorageFullError,
+  type AttachmentCreateClientUploadUrlResult,
+} from "@t3tools/contracts/assets";
 import type {
   AttachmentCreateUploadUrlInput,
   AttachmentCreateUploadUrlResult,
@@ -7,6 +11,7 @@ import type {
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
 import type { AtomCommand } from "./runtime.ts";
@@ -17,6 +22,8 @@ import {
   insertInAddedOrder,
   previewFileMimeType,
   runAttachmentUploadCycle,
+  runResumableUpload,
+  type UploadPieceAnswer,
 } from "./attachments.ts";
 
 const environmentId = EnvironmentId.make("environment-1");
@@ -61,6 +68,120 @@ const uploadInput: AttachmentCreateUploadUrlInput = {
   mimeType: "application/pdf",
   sizeBytes: 3,
 };
+
+describe("runResumableUpload", () => {
+  /** A server that stores what it is sent, except where a test's `answers` say otherwise. */
+  interface Server {
+    stored: number;
+    answers?: Array<() => UploadPieceAnswer | null>;
+    mint?: () => Effect.Effect<AttachmentCreateClientUploadUrlResult, AttachmentStorageFullError>;
+  }
+  const uploadTo = (server: Server) => {
+    const pieces: Array<{ offset: number; length: number }> = [];
+    let mints = 0;
+    const run = runResumableUpload({
+      registry,
+      createUploadUrl: {
+        label: "test:create-upload-url",
+        run: (_registry, { input }) =>
+          Effect.suspend(() => {
+            mints += 1;
+            expect(input).toMatchObject({ type: "file", resumeKey: "draft-file" });
+            return (
+              server.mint?.() ??
+              Effect.succeed({
+                attachmentId: "pending-big",
+                relativeUrl: "/upload/token",
+                expiresAt: 1,
+                receivedBytes: server.stored,
+              })
+            );
+          }),
+      },
+      environmentId,
+      upload: { ...uploadInput, sizeBytes: 100 },
+      resumeKey: "draft-file",
+      pieceBytes: () => 40,
+      onMinted: () => {},
+      onProgress: () => {},
+      onConnectionLost: () => {},
+      resolveUploadUrl: (relativeUrl) => `https://environment.test${relativeUrl}`,
+      sendPiece: ({ url, offset, length }) =>
+        Effect.sync(() => {
+          expect(url).toBe(`https://environment.test/upload/token?offset=${offset}`);
+          pieces.push({ offset, length });
+          const answer = server.answers?.shift();
+          if (answer) return answer();
+          server.stored = offset + length;
+          return { status: 200, receivedBytes: server.stored };
+        }),
+    });
+    return { run, pieces, mints: () => mints };
+  };
+
+  it.effect("goes on from what the server kept, however long the connection is gone", () =>
+    Effect.gen(function* () {
+      const server: Server = {
+        stored: 0,
+        answers: [
+          () => ({ status: 200, receivedBytes: (server.stored = 40) }),
+          // Half of this piece arrives, then a day without a connection and a restarting server.
+          () => ((server.stored = 55), null),
+          ...Array.from({ length: 200 }, () => () => null),
+          () => ({ status: 503, receivedBytes: null }),
+        ],
+      };
+      const upload = uploadTo(server);
+      const fiber = yield* Effect.forkChild(upload.run);
+      yield* TestClock.adjust("2 hours");
+      expect(yield* Fiber.join(fiber)).toEqual({
+        status: "uploaded",
+        attachmentId: "pending-big",
+      });
+      expect(upload.pieces.slice(0, 3)).toEqual([
+        { offset: 0, length: 40 },
+        { offset: 40, length: 40 },
+        { offset: 55, length: 40 },
+      ]);
+      expect(upload.pieces.at(-1)).toEqual({ offset: 95, length: 5 });
+    }),
+  );
+
+  it.effect("sends nothing when an earlier try got the whole file across", () =>
+    Effect.gen(function* () {
+      const upload = uploadTo({ stored: 100 });
+      expect(yield* upload.run).toMatchObject({ status: "uploaded" });
+      expect(upload.pieces).toEqual([]);
+    }),
+  );
+
+  it.effect("stops with the server's reason when its drive is too full", () =>
+    Effect.gen(function* () {
+      const full = new AttachmentStorageFullError({ neededBytes: 100, availableBytes: 7 });
+      const refused = uploadTo({ stored: 0, mint: () => Effect.fail(full) });
+      expect(yield* refused.run).toEqual({
+        status: "failed",
+        step: "mint",
+        attachmentId: null,
+        error: full,
+      });
+      expect(refused.pieces).toEqual([]);
+    }),
+  );
+
+  it.effect("gives up on a server that keeps refusing a piece", () =>
+    Effect.gen(function* () {
+      const upload = uploadTo({
+        stored: 0,
+        answers: Array.from({ length: 50 }, () => () => ({ status: 500, receivedBytes: null })),
+      });
+      const fiber = yield* Effect.forkChild(upload.run);
+      yield* TestClock.adjust("10 minutes");
+      expect(yield* Fiber.join(fiber)).toMatchObject({ status: "failed", step: "transfer" });
+      expect(upload.pieces).toHaveLength(6);
+    }),
+  );
+});
 
 describe("runAttachmentUploadCycle", () => {
   it.effect("aborts the transfer and deletes the fresh mint when interrupted", () =>

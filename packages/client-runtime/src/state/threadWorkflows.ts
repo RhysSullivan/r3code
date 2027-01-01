@@ -2,10 +2,12 @@ import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import {
   isCompactionCommandMessage,
+  isWrittenByUser,
   type OrchestrationV2ProviderCapabilities,
 } from "@t3tools/contracts/orchestrationV2";
 import { copySorted } from "@t3tools/shared/Array";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
+import * as DateTime from "effect/DateTime";
 import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
@@ -47,13 +49,23 @@ export interface QueuedThreadRun {
   readonly stopBlocksPromotion: boolean;
   /** A fresh session or a requested result needs its own turn: it may skip compaction, not steer. */
   readonly startsOwnTurn: boolean;
+  /** The user's own words to a captain go along by themselves, so they look sent, not queued. */
+  readonly looksSent: boolean;
   /** Carries the attribution a sent message shows: automation, agent sender, or guest. */
   readonly message?: Message;
+}
+
+export interface QueuedMessageWait {
+  /** Shown without delay where the message is not in the chat yet, such as in the phone's pill. */
+  readonly looksSent: boolean;
+  readonly reason: "paused" | "saving" | "starting" | "compacting" | "working" | "next";
+  readonly sinceMs: number;
 }
 
 export interface ThreadQueueWorkflowState {
   readonly activeRun: Run | null;
   readonly queuedRuns: ReadonlyArray<QueuedThreadRun>;
+  readonly wait: QueuedMessageWait | null;
   readonly isHeld: boolean;
   readonly canPromoteToSteer: boolean;
   /** The active run is a compaction, so promoting a queued message stops it instead of steering. */
@@ -228,10 +240,23 @@ export function threadSupportsProviderHandoff(
   );
 }
 
+/**
+ * The waiting messages a person can act on. A captain handles what agents, schedules and T3 Code
+ * send it by itself, so its chat lists only the user's own.
+ */
 export function getUserQueuedThreadRuns(
-  projection: Pick<Projection, "runs" | "messages">,
+  projection: Pick<Projection, "thread" | "runs" | "messages">,
 ): ReadonlyArray<Run> {
   if (!projection.runs.some((run) => run.status === "queued")) return [];
+
+  if (projection.thread.captain != null) {
+    const own = new Set(
+      projection.messages
+        .filter((message) => isWrittenByUser(message) || message.context?.guest !== undefined)
+        .map((message) => message.id),
+    );
+    return projection.runs.filter((run) => run.status === "queued" && own.has(run.userMessageId));
+  }
 
   const automaticCompletionMessageIds = new Set(
     projection.messages
@@ -244,6 +269,79 @@ export function getUserQueuedThreadRuns(
   return projection.runs.filter(
     (run) => run.status === "queued" && !automaticCompletionMessageIds.has(run.userMessageId),
   );
+}
+
+/** Why the user's next message still waits, or null when none does. */
+function deriveQueuedMessageWait(
+  projection: Projection,
+  activeRun: Run | null,
+  queuedRuns: ReadonlyArray<QueuedThreadRun>,
+  turnRunning: boolean,
+  compacting: boolean,
+): QueuedMessageWait | null {
+  const next = queuedRuns.find(isUserEntry)?.run;
+  if (next === undefined) return null;
+  const reason = (): QueuedMessageWait["reason"] => {
+    if (next.queueHeld === true) return "paused";
+    if (activeRun !== null) {
+      if (compacting) return "compacting";
+      return !turnRunning && next.steerWhenReadyRunId === activeRun.id ? "starting" : "working";
+    }
+    const latest = projection.runs.findLast(
+      (run) => run.status !== "queued" && run.startedAt !== null,
+    );
+    return latest?.status === "completed" && latest.checkpointId === null ? "saving" : "next";
+  };
+  return {
+    reason: reason(),
+    sinceMs: DateTime.toEpochMillis(next.requestedAt),
+    looksSent: queuedRuns.some((entry) => entry.run === next && entry.looksSent),
+  };
+}
+
+/** A wait shorter than this needs no explanation. */
+const EXPLAINED_WAIT_MS = 4_000;
+
+export const queuedMessageWaitDeadline = (wait: QueuedMessageWait | null): number | null =>
+  wait === null ? null : wait.sinceMs + EXPLAINED_WAIT_MS;
+
+/** `label` fits a pill; `detail` is the whole sentence. */
+export function presentQueuedMessageWait(
+  reason: QueuedMessageWait["reason"],
+  resolve: M = mSource,
+): { readonly label: string; readonly detail: string } {
+  switch (reason) {
+    case "paused":
+      return {
+        label: resolve(msg("Queue paused")),
+        detail: resolve(msg("The queue is paused. Send this now, or send a new message to go on.")),
+      };
+    case "saving":
+      return {
+        label: resolve(msg("Saving last turn")),
+        detail: resolve(msg("Saving the files the last turn changed. Your message goes next.")),
+      };
+    case "starting":
+      return {
+        label: resolve(msg("Agent starting")),
+        detail: resolve(msg("The agent is starting. It gets your message with this turn.")),
+      };
+    case "compacting":
+      return {
+        label: resolve(msg("After compacting")),
+        detail: resolve(msg("The agent is compacting the conversation. Your message goes next.")),
+      };
+    case "working":
+      return {
+        label: resolve(msg("After this turn")),
+        detail: resolve(msg("The agent is still working on this turn. Your message goes next.")),
+      };
+    case "next":
+      return {
+        label: resolve(msg("Starting soon")),
+        detail: resolve(msg("Waiting for the agent to start. Your message goes next.")),
+      };
+  }
 }
 
 export function deriveThreadQueueWorkflowState(
@@ -267,9 +365,15 @@ export function deriveThreadQueueWorkflowState(
       (turn) => turn.runAttemptId === activeRun.activeAttemptId && turn.status === "running",
     );
   const stopRequested = runStopRequested(projection, activeRun?.id) && !promoteSkipsCompaction;
+  const userMessageIds = new Set(
+    projection.messages.filter(isWrittenByUser).map((message) => message.id),
+  );
+  // As the server delivers them: the user's own first.
   const queuedRuns = copySorted(
     getUserQueuedThreadRuns(projection),
     (left, right) =>
+      Number(userMessageIds.has(right.userMessageId)) -
+        Number(userMessageIds.has(left.userMessageId)) ||
       (left.queuePosition ?? left.ordinal) - (right.queuePosition ?? right.ordinal) ||
       left.ordinal - right.ordinal,
   ).map((run) => {
@@ -282,6 +386,11 @@ export function deriveThreadQueueWorkflowState(
       messageId: run.userMessageId,
       stopBlocksPromotion: stopRequested && !(message !== undefined && isSlashCommand(message)),
       startsOwnTurn: run.freshContext === true || run.outputSchema !== undefined,
+      looksSent:
+        projection.thread.captain != null &&
+        run.queueHeld !== true &&
+        run.explicitQueue !== true &&
+        userMessageIds.has(run.userMessageId),
       ...(message?.context ? { context: message.context } : {}),
       ...(message ? { message } : {}),
     };
@@ -290,6 +399,13 @@ export function deriveThreadQueueWorkflowState(
   return {
     activeRun,
     queuedRuns,
+    wait: deriveQueuedMessageWait(
+      projection,
+      activeRun,
+      queuedRuns,
+      hasSteerableProviderTurn,
+      promoteSkipsCompaction,
+    ),
     isHeld: projection.runs.some((run) => run.status === "queued" && run.queueHeld === true),
     canSendNow:
       activeRun === null &&
@@ -304,19 +420,30 @@ export function deriveThreadQueueWorkflowState(
   };
 }
 
-/** A move inserts before the destination's successor. Null appends, undefined disables. */
+const isUserEntry = (entry: Pick<QueuedThreadRun, "message">): boolean =>
+  entry.message !== undefined && isWrittenByUser(entry.message);
+
+/**
+ * A move inserts before the destination's successor. Null appends, undefined disables. Nothing
+ * moves between the user's messages and the others, which always wait behind them.
+ */
 export function queuedRunMoves(
-  queued: ReadonlyArray<{ readonly run: Pick<Run, "id"> }>,
+  queued: ReadonlyArray<{ readonly run: Pick<Run, "id"> } & Pick<QueuedThreadRun, "message">>,
   index: number,
   resolve: M = mSource,
 ) {
-  if (queued.length < 2 || !queued[index]) return [];
+  const moving = queued[index];
+  if (queued.length < 2 || !moving) return [];
+  const neighbor = (offset: number) => {
+    const entry = queued[index + offset];
+    return entry && isUserEntry(entry) === isUserEntry(moving) ? entry : undefined;
+  };
   return [
-    { id: "moveUp", title: resolve(msg("Move up")), beforeRunId: queued[index - 1]?.run.id },
+    { id: "moveUp", title: resolve(msg("Move up")), beforeRunId: neighbor(-1)?.run.id },
     {
       id: "moveDown",
       title: resolve(msg("Move down")),
-      beforeRunId: queued[index + 1] ? (queued[index + 2]?.run.id ?? null) : undefined,
+      beforeRunId: neighbor(1) ? (queued[index + 2]?.run.id ?? null) : undefined,
     },
   ] as const;
 }

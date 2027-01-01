@@ -15,7 +15,10 @@ import { readToolOutputImage } from "@t3tools/shared/toolOutput";
 import { viewedImagePreviewPath } from "@t3tools/shared/mediaPreview";
 import * as Predicate from "effect/Predicate";
 import type { MessageId } from "@t3tools/contracts/baseSchemas";
-import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import {
+  type ChatAttachment,
+  isProviderSendTurnSupportedImageMimeType,
+} from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   TOOL_STOPPED_AWAITING_APPROVAL,
@@ -651,7 +654,7 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
         lastError: null,
       };
       const events = yield* Queue.unbounded<
-        ProviderAdapter.ProviderAdapterEvent,
+        ProviderAdapter.ProviderAdapterStreamEvent,
         ProviderAdapter.ProviderAdapterError | Cause.Done
       >();
       const pendingPrompts = new Map<string, PendingPiPrompt>();
@@ -2644,6 +2647,8 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
                   driver: PI_PROVIDER,
                   detail: null,
                   delivery: "adapter_buffered",
+                  sendFence: (fence) =>
+                    sessionEventPermit.withPermits(1)(Queue.offer(events, fence)),
                   dispatchIfCurrent: (dispatch) =>
                     sessionEventPermit.withPermits(1)(
                       Effect.suspend(() =>
@@ -4320,12 +4325,14 @@ export const makePiAdapter = Effect.fn("makePiAdapter")(function* (options: PiAd
           if (!isProviderNativeImageAttachment(attachment)) continue;
           const path = host.resolveAttachmentPath(attachment);
           if (path === null) continue;
-          const bytes = yield* fileSystem.readFile(path);
-          images.push({
-            type: "image",
-            data: Buffer.from(bytes).toString("base64"),
-            mimeType: imageMimeTypeFromBytes(bytes) ?? attachment.mimeType,
-          });
+          if (isProviderSendTurnSupportedImageMimeType(attachment.mimeType)) {
+            const bytes = yield* fileSystem.readFile(path);
+            images.push({
+              type: "image",
+              data: Buffer.from(bytes).toString("base64"),
+              mimeType: imageMimeTypeFromBytes(bytes) ?? attachment.mimeType,
+            });
+          }
         }
         return { message, images };
       });

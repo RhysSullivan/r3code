@@ -204,6 +204,7 @@ export interface AcpSessionActivationOptions {
 export class AcpSessionRuntime extends Context.Service<
   AcpSessionRuntime,
   {
+    readonly processPid: number;
     readonly handleRequestPermission: EffectAcpClient.AcpClient["Service"]["handleRequestPermission"];
     readonly handleElicitation: EffectAcpClient.AcpClient["Service"]["handleElicitation"];
     readonly handleMcpConnect: EffectAcpClient.AcpClient["Service"]["handleMcpConnect"];
@@ -1388,6 +1389,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   });
 
   return {
+    processPid: child.pid,
     handleRequestPermission: acp.handleRequestPermission,
     handleElicitation: acp.handleElicitation,
     handleMcpConnect: acp.handleMcpConnect,

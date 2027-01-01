@@ -84,6 +84,23 @@ describe("hiddenThreadKeys", () => {
     expect(keys(null, null)).toEqual([]);
   });
 
+  it("keeps what was started for a chat that is not loaded, unless its own tags hide it", () => {
+    const startedFor = { environmentId: local, threadId: ThreadId.make("owner") };
+    const run = (id: string, tags: Array<string>) => ({ ...thread(id, tags), startedFor });
+    const runs = [run("run", []), run("private-run", ["private"])];
+    const hidden = (owner: Array<ReturnType<typeof thread>>) =>
+      [
+        ...hiddenThreadKeys([
+          { environmentId: local, threads: owner, hiddenTags: ["private"] },
+          { environmentId: linked, threads: runs, hiddenTags: ["private"] },
+        ]),
+      ].toSorted();
+    expect(hidden([])).toEqual([key(linked, "private-run")]);
+    expect(hidden([thread("owner", ["private"])])).toEqual(
+      [key(local, "owner"), key(linked, "run"), key(linked, "private-run")].toSorted(),
+    );
+  });
+
   it("applies each environment's own tags", () => {
     expect(hiddenIds(null, ["client", "private"])).toEqual([key(linked, "linked-client")]);
   });

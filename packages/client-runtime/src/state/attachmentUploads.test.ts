@@ -1,3 +1,4 @@
+import { AttachmentStorageFullError } from "@t3tools/contracts/assets";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -36,7 +37,8 @@ function createQueue(options: {
     request: UploadRequest,
     uploadedId: string,
   ) => Effect.Effect<void, AttachmentUploadError>;
-  readonly onChange: (statuses: Readonly<Record<string, AttachmentUploadStatus>>) => void;
+  readonly onAbandoned?: (request: UploadRequest) => void;
+  readonly onChange?: (statuses: Readonly<Record<string, AttachmentUploadStatus>>) => void;
   readonly concurrencyPerEnvironment?: number;
   readonly address?: () => string;
 }) {
@@ -51,7 +53,8 @@ function createQueue(options: {
       }),
     ...(options.onUploaded ? { onUploaded: options.onUploaded } : {}),
     ...(options.address ? { address: options.address } : {}),
-    onChange: options.onChange,
+    ...(options.onAbandoned ? { onAbandoned: options.onAbandoned } : {}),
+    ...(options.onChange ? { onChange: options.onChange } : {}),
   });
 }
 
@@ -178,6 +181,18 @@ describe("attachment upload registry", () => {
     }),
   );
 
+  it("marks an upload that the server has no room for, so the composer says why", async () => {
+    const full = new AttachmentStorageFullError({ neededBytes: 100, availableBytes: 7 });
+    const queue = createQueue({ upload: () => Promise.reject(full) });
+    queue.sync([request("film")]);
+    await queue.settled();
+    expect(queue.status(uploadKey(environmentId, "film"))).toEqual({
+      status: "failed",
+      reason: full.message,
+      noRoom: true,
+    });
+  });
+
   it("retries a failed attachment when the worker restores requests after reconnect", async () => {
     let states: Readonly<Record<string, AttachmentUploadStatus>> = {};
     const upload = vi
@@ -206,6 +221,28 @@ describe("attachment upload registry", () => {
     queue.dispose();
   });
 
+  it("reports an unfinished upload nobody asks for any more, and no finished one", async () => {
+    const abandoned: string[] = [];
+    const queue = createQueue({
+      upload: (request, signal) =>
+        request.attachment.id === "done"
+          ? Promise.resolve("uploaded")
+          : new Promise((_, reject) =>
+              signal.addEventListener("abort", () => reject(new Error("cancelled"))),
+            ),
+      onAbandoned: (request) => abandoned.push(request.attachment.id),
+    });
+    queue.sync([request("done"), request("removed")]);
+    await vi.waitFor(() =>
+      expect(queue.status(uploadKey(environmentId, "done"))?.status).toBe("ready"),
+    );
+    queue.sync([request("done"), request("removed")], new Set([environmentId]));
+    expect(abandoned).toEqual([]);
+    queue.sync([]);
+    expect(abandoned).toEqual(["removed"]);
+    queue.dispose();
+  });
+
   it("keeps failures stable until retry and reports bounded progress", async () => {
     let states: Readonly<Record<string, AttachmentUploadStatus>> = {};
     const progress: number[] = [];
@@ -215,8 +252,8 @@ describe("attachment upload registry", () => {
         _signal: AbortSignal,
         report: (value: number) => void,
       ): Promise<string> => {
-        report(0.12);
-        report(0.13);
+        report(0.121);
+        report(0.129);
         report(1.1);
         throw translatableError("Server unavailable");
       },
@@ -238,7 +275,7 @@ describe("attachment upload registry", () => {
       reason: "Server unavailable",
       i18nMessage: ["Server unavailable"],
     });
-    expect(progress).toEqual([0, 0.1, 1]);
+    expect(progress).toEqual([0, 0.12, 1]);
     upload.mockImplementationOnce(async (_request, _signal, report) => {
       report(0.5);
       return "uploaded";

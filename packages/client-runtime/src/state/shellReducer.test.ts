@@ -18,6 +18,7 @@ import {
   applyShellStreamEventsWithStatus,
   applyShellStreamThreadPatch,
   getShellArrayReplacementIndex,
+  heldAncestors,
   type ShellStreamEvent,
   mergeShellSnapshotProjects,
   reuseUnchangedThreadShells,
@@ -120,6 +121,37 @@ describe("applyShellStreamEvent", () => {
     expect(next.snapshotSequence).toBe(5);
     expect(next.threads[0]?.title).toBe("Newest title");
     expect(next.projects[0]?.repositoryIdentity).toEqual(repositoryIdentity);
+  });
+});
+
+describe("heldAncestors", () => {
+  it("names what the rows of nested subagents lead to, and where the way goes from there", () => {
+    const row = (id: string, parent: string | null, isSubagent = true) => ({
+      ...v2ThreadShell,
+      id: ThreadId.make(id),
+      lineage: {
+        ...v2ThreadShell.lineage,
+        parentThreadId: parent === null ? null : ThreadId.make(parent),
+        relationshipToParent: parent === null ? null : isSubagent ? "subagent" : "fork",
+        rootThreadId: ThreadId.make("root"),
+      } as const,
+    });
+    expect(
+      heldAncestors([
+        row("root", null),
+        row("alone", null),
+        row("worker", "root"),
+        row("fork", "root", false),
+        row("workers-worker", "worker"),
+        row("below-the-fork", "fork"),
+        // Its parent left the list, so the server has to send it again.
+        row("orphan", "gone"),
+      ]),
+    ).toEqual([
+      ["root", null],
+      ["worker", "root"],
+      ["fork", null],
+    ]);
   });
 });
 

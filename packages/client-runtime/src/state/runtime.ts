@@ -808,6 +808,9 @@ export function environmentSessionGenerationAtom<R, ER>(
   return family(environmentId);
 }
 
+/** How long a machine that is being connected may take before it counts as away. */
+const AWAY_AFTER = "5 seconds";
+
 export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, ER>,
   options: EnvironmentQueryAtomOptions<
@@ -943,13 +946,20 @@ export function createEnvironmentQueryAtomFamily<R, ER, Input, A, E>(
           const cached = Option.isSome(previous)
             ? previous
             : yield* persistence.load(target.environmentId, cacheKey);
-          if (
-            Option.isSome(cached) &&
-            (connection === null || connection[0].phase !== "connected")
-          ) {
+          const state = connection?.[0];
+          if (Option.isSome(cached) && state?.phase !== "connected") {
+            const isAway =
+              state !== undefined &&
+              (state.lastFailure !== null || !["available", "connecting"].includes(state.phase));
+            // It starts over once the machine is there.
+            if (persistence.isForAway === true && Option.isNone(previous) && !isAway) {
+              yield* Effect.sleep(AWAY_AFTER);
+            }
             return cached.value;
           }
-          if (Option.isNone(previous) && Option.isSome(cached)) yield* emit(cached.value);
+          if (persistence.isForAway !== true && Option.isNone(previous) && Option.isSome(cached)) {
+            yield* emit(cached.value);
+          }
           // Readers must not wait on the disk: web saves one IndexedDB row per listed PR's stats.
           // The save ends with the query, so a removed environment's cache stays cleared.
           return yield* answer().pipe(

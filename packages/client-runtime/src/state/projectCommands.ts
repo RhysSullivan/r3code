@@ -1,6 +1,6 @@
 import { msg } from "gt-i18n";
 import { type MarkedText, markedTextEnglish } from "../errors/translatable.ts";
-import { type EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { type EnvironmentId, ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 import type { ProjectReadFileResult } from "@t3tools/contracts/project";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
@@ -150,16 +150,22 @@ export function createProjectEnvironmentAtoms<R, E>(
     fileMetadataThread: fileMetadata.retainThread,
     invalidateFileMetadata: createEnvironmentCommand(runtime, {
       label: "environment-data:filesystem:invalidate-metadata",
-      execute: (input: { paths: ReadonlyArray<string> }, registry, environmentId) =>
-        Effect.forEach([...new Set(input.paths)], (path) =>
-          fileMetadata
-            .invalidate(path)
-            .pipe(
-              Effect.tap(() =>
-                Effect.sync(() => fileMetadata.refreshPath(environmentId, path, registry)),
+      execute: (input: { threadId: ThreadId }, registry, environmentId) =>
+        fileMetadata
+          .retainedPaths({ environmentId, threadId: input.threadId })
+          .pipe(
+            Effect.flatMap(
+              Effect.forEach((path) =>
+                fileMetadata
+                  .invalidate(path)
+                  .pipe(
+                    Effect.tap(() =>
+                      Effect.sync(() => fileMetadata.refreshPath(environmentId, path, registry)),
+                    ),
+                  ),
               ),
             ),
-        ),
+          ),
     }),
     searchEntries: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:projects:search-entries",

@@ -2,6 +2,7 @@ import { excludeOverlappingRanges } from "@t3tools/shared/composerInlineTokens";
 import { foldSearchText } from "@t3tools/shared/path";
 import { composerCodeBlockRanges } from "@t3tools/shared/composerCodeFence";
 import { rankModelPickerSearch, type ModelPickerSearchableModel } from "./modelSearch.ts";
+import { originalModelNames } from "./personalModelNames.ts";
 
 const COMPOSER_MODEL_MENTION_LIMIT = 8;
 
@@ -43,6 +44,7 @@ export function rankComposerModelMentions<T>(
       const searchText = foldSearchText(
         [
           model.name,
+          originalModelNames.get(model.name),
           model.shortName,
           model.slug,
           model.subProvider,

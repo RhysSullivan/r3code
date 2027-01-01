@@ -531,6 +531,45 @@ describe("server state projection", () => {
     ).toBe(live);
   });
 
+  it("renames Gemini for the client while keeping provider IDs, options and custom names intact", () => {
+    const catalog = [
+      ["gemini-4-hydrogen", "Gemini Hydrogen", "Gemini Flash 4"],
+      ["gemini-helium", "Gemini Helium", "Gemini Flash 4.1"],
+      ["gemini-4-neon", "Gemini Neon", "Gemini Pro 4"],
+      ["gemini-4-carbon", "Gemini Carbon", "Gemini Deep 4"],
+      ["gemini-pro-orchestrator-neon", "Orchestrator (Neon)", "Gemini Pro 4 · Orchestrator"],
+      ["gemini-pro-orchestrator", "Orchestrator (Carbon)", "Gemini Deep 4 · Orchestrator"],
+      ["google/gemini-4-neon", "Gemini 4 Neon", "Gemini Pro 4"],
+      ["google:gemini-4-carbon", "gemini-4-carbon", "Gemini Deep 4"],
+      ["gemini-4-carbon", "My custom label", "My custom label"],
+      ["gemini-4-neon-preview", "Gemini Neon Preview", "Gemini Neon Preview"],
+    ] as const;
+    const models = catalog.map(([slug, name]) => ({
+      slug,
+      name,
+      shortName: name,
+      isCustom: false,
+      capabilities: { optionDescriptors: [] },
+    }));
+    const config = { ...CONFIG, providers: [{ models }] } as unknown as ServerConfig;
+    const first = resolveServerConfigValue(null, config)!;
+    const live = resolveServerConfigValue(
+      { source: "live", config, latestEvent: snapshotEvent(config) },
+      null,
+    )!;
+    expect(live.providers).toBe(first.providers);
+    expect(first.providers[0]!.models).toEqual(
+      catalog.map(([slug, name, label]) => ({
+        slug,
+        name: label,
+        ...(label === name ? { shortName: name } : {}),
+        isCustom: false,
+        capabilities: { optionDescriptors: [] },
+      })),
+    );
+    expect(models[0]!.name).toBe("Gemini Hydrogen");
+  });
+
   it("merges fetched workspace snapshots only from servers that omit them", () => {
     const claude = ProviderInstanceId.make("claudeAgent");
     const codex = ProviderInstanceId.make("codex");

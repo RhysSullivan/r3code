@@ -4,12 +4,13 @@ import {
   type ProjectIconColor,
   type ProjectIconOverride,
 } from "@t3tools/contracts/project";
+import { lucideIconNames, lucideIconNode, lucideIconSvg } from "@t3tools/shared/lucideIcon";
 import { PROJECT_ICON_COLORS } from "@t3tools/shared/mobileTheme";
 import { countProjectMonogramGraphemes, projectMonogram } from "@t3tools/shared/projectMonogram";
 import * as Schema from "effect/Schema";
 import emojiRegex from "emoji-regex";
 import { msg } from "gt-i18n";
-import { icons, type Icons } from "lucide";
+import { icons } from "lucide";
 import { searchIconNames } from "./iconSearch.ts";
 import type { EnvironmentThreadShell } from "./state/models.ts";
 import { threadGroupEditTargets, threadGroupIcons, threadGroupName } from "./state/threadGroups.ts";
@@ -36,7 +37,6 @@ export const groupIconColorLabels = {
 } as const;
 
 const isMonogram = Schema.is(ProjectMonogramText);
-const iconsByName: Icons = icons;
 const suggestions = [
   "folder-code",
   "bug",
@@ -70,33 +70,16 @@ const suggestions = [
   "lightbulb",
 ];
 
-let iconNames: string[] | undefined;
+let iconNames: ReadonlyArray<string> | undefined;
 
 export function groupIconNames(query: string): ReadonlyArray<string> {
   if (!query.trim()) return suggestions;
-  iconNames ??= Object.keys(icons).map((name) =>
-    (name.match(/[A-Z][a-z]*|[0-9]+[a-z]*/g) ?? []).join("-").toLowerCase(),
-  );
+  iconNames ??= lucideIconNames();
   return searchIconNames(iconNames, query) ?? suggestions;
 }
 
-export function groupIconSvg(icon: Extract<ProjectIconOverride, { kind: "lucide" }>) {
-  const key = icon.name
-    .split("-")
-    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
-    .join("");
-  const nodes = iconsByName[key] ?? icons.FolderCode;
-  const color = PROJECT_ICON_COLORS[icon.color];
-  const body = nodes
-    .map(([tag, attrs]) => {
-      const attributes = Object.entries(attrs)
-        .map(([name, value]) => `${name}="${value}"`)
-        .join(" ");
-      return `<${tag} ${attributes}/>`;
-    })
-    .join("");
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${body.replaceAll("currentColor", color)}</svg>`;
-}
+export const groupIconSvg = (icon: Extract<ProjectIconOverride, { kind: "lucide" }>) =>
+  lucideIconSvg(lucideIconNode(icon.name) ?? icons.FolderCode, PROJECT_ICON_COLORS[icon.color]);
 
 interface Draft {
   id: string;

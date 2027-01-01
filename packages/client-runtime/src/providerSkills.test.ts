@@ -171,18 +171,19 @@ describe("workspace provider snapshots", () => {
       isCustom: false,
       capabilities: null,
     } satisfies ServerProvider["models"][number];
+    const gemini = { ...projectModel, slug: "google/gemini-4-neon", name: "Gemini Neon" };
     const withProjectModels = {
       ...provider,
       workspaceSnapshots: provider.workspaceSnapshots.map((snapshot) => ({
         ...snapshot,
-        models: [projectModel],
+        models: [projectModel, gemini],
       })),
     } satisfies ServerProvider;
     const providers = [provider, withProjectModels];
 
     expect(resolveProvidersForCwd(providers, "/workspace/project-a").map((p) => p.models)).toEqual([
       [],
-      [projectModel],
+      [projectModel, { ...gemini, name: "Gemini Pro 4" }],
     ]);
     expect(resolveProvidersForCwd(providers, "/workspace/project-a")[0]).toBe(provider);
     expect(resolveProvidersForCwd(providers, "/workspace/project-b")).toBe(providers);

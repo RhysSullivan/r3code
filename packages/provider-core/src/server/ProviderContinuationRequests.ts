@@ -10,6 +10,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 
+import type { ProviderAdapterEventsFence } from "./ProviderAdapter.ts";
+
 export interface ProviderContinuationRequest {
   readonly threadId: ThreadId;
   readonly providerThreadId: ProviderThreadId;
@@ -23,6 +25,12 @@ export interface ProviderContinuationRequest {
   };
   /** Optional backoff before dispatching a retried delegated completion wake. */
   readonly delayMs?: number;
+  /**
+   * Sends this event behind all that the adapter reported so far. The run waits until that is stored:
+   * once it owns the provider thread, what an earlier run still reports about the thread is refused.
+   * False when the adapter's events have ended, so that the marker can't arrive.
+   */
+  readonly sendFence?: (event: ProviderAdapterEventsFence) => Effect.Effect<boolean>;
   /** adapter_buffered (default) ingests existing CLI output; message_text delivers app-owned wake text. */
   readonly delivery?: "adapter_buffered" | "message_text";
   readonly messageId?: MessageId;

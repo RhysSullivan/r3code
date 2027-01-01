@@ -222,6 +222,7 @@ const makeHarness = Effect.fn("TestThreadCommands.makeHarness")(function* (optio
               changes: () => options?.threadChanges ?? Stream.empty,
               loadEarlier: () => options?.loadEarlier?.() ?? Effect.die("unused"),
               saveLatestPage: () => Effect.void,
+              readOpenings: () => Effect.succeed({ openings: [], absent: [], answered: true }),
               forget: () => Effect.void,
               reconcilePendingWork: ({ threadId }) =>
                 options?.reconcilePendingWork?.(threadId) ?? Queue.offer(reconciled, threadId),

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import { RunId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
+import * as DateTime from "effect/DateTime";
 
 import {
   canForkProjectedAssistantItem,
@@ -314,6 +315,45 @@ describe("thread workflows", () => {
         status === "queued" ? ["Saved message"] : [],
       );
     }
+  });
+
+  // regression: a captain's chat listed agents' waiting messages, and the user's own as unsent
+  it("shows only the user's waiting messages in a captain's chat, as sent unless paused", () => {
+    const queued = (id: string, ordinal: number, run: object = {}) => ({
+      id,
+      status: "queued",
+      userMessageId: id,
+      ordinal,
+      requestedAt: DateTime.makeUnsafe("2026-12-30T12:00:00Z"),
+      ...run,
+    });
+    const state = (captain: object | null, run: object = {}) =>
+      deriveThreadQueueWorkflowState({
+        thread: { id: "thread", activeProviderThreadId: null, captain },
+        turnItems: [],
+        runs: [queued("notice", 1), queued("report", 2), queued("mine", 3, run)],
+        messages: [
+          { id: "notice", text: "How the turn ended", createdBy: "agent" },
+          { id: "report", text: "Done", createdBy: "agent" },
+          { id: "mine", text: "How long did it take?", createdBy: "user" },
+        ],
+        providerThreads: [],
+        providerTurns: [],
+        providerSessions: [],
+      } as never).queuedRuns.map(({ messageId, looksSent }) => [messageId, looksSent]);
+
+    expect(state({ promotedAt: "2026-12-30T00:00:00Z" })).toEqual([["mine", true]]);
+    expect(state({ promotedAt: "2026-12-30T00:00:00Z" }, { queueHeld: true })).toEqual([
+      ["mine", false],
+    ]);
+    expect(state({ promotedAt: "2026-12-30T00:00:00Z" }, { explicitQueue: true })).toEqual([
+      ["mine", false],
+    ]);
+    expect(state(null)).toEqual([
+      ["mine", false],
+      ["notice", false],
+      ["report", false],
+    ]);
   });
 
   it("hides automatic completion delivery from the visible queue", () => {

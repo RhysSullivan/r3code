@@ -159,7 +159,7 @@ it.layer(layerTest)("MuseDriver usage", (it) => {
               modelSelection: { instanceId, model: "muse-wonder-1.0", options: [] },
               runtimePolicy: policy,
             });
-            const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+            const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterStreamEvent>();
             yield* runtime.events.pipe(
               Stream.runForEach((event) => Queue.offer(events, event)),
               Effect.forkScoped,

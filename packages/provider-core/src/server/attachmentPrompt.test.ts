@@ -59,6 +59,27 @@ describe("provider attachment prompts", () => {
       );
     }),
   );
+  it.effect("says when the model is missing an image", () =>
+    Effect.gen(function* () {
+      const photo = { ...document, name: "photo.heic", mimeType: "image/heic" };
+      const read = (imagesNotShown?: string) =>
+        providerMessageTextWithAttachmentPaths({
+          text: "Look.",
+          attachments: [image, photo, document],
+          resolveAttachmentPath,
+          imagesNotShown,
+        });
+      const shown = yield* read();
+      assert.notInclude(shown, 'cannot see the image "diagram.png"');
+      assert.include(shown, 'cannot see the image "photo.heic": its format, image/heic,');
+      assert.notInclude(shown, 'cannot see the image "spec.pdf"');
+      assert.include(
+        yield* read("this agent does not take images"),
+        'cannot see the image "diagram.png": this agent does not take images.',
+      );
+    }),
+  );
+
   it.effect("frames captured-window context as escaped untrusted JSON", () =>
     Effect.gen(function* () {
       const captured = ChatImageAttachment.make({

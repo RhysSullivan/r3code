@@ -322,6 +322,29 @@ describe("McpProviderSessions tool results", () => {
     }).pipe(Effect.provide(McpProviderSessions.layer)),
   );
 
+  it.effect("finds a long message by its end, all that Antigravity keeps of the argument", () =>
+    Effect.gen(function* () {
+      const sessions = yield* McpProviderSessions.McpProviderSessions;
+      const message = `The start. ${"x".repeat(9_000)} The end.`;
+      const cut = `[Earlier output truncated]\n\n${message.slice(-8_000)}`;
+      const output = { sentMessage: "The start.", fullMessage: message };
+      yield* sessions.recordToolResult(threadId, "message_user", { message }, output);
+      const take = (text: string) =>
+        sessions.takeToolResult(threadId, "message_user", { message: text });
+      assert.strictEqual(yield* take(`${cut} Or not.`), undefined);
+      // Two that end alike were sent in this order, and each result is taken once.
+      const other = { ...output, sentMessage: "Another start." };
+      yield* sessions.recordToolResult(
+        threadId,
+        "message_user",
+        { message: `Another ${message}` },
+        other,
+      );
+      assert.deepEqual(yield* take(cut), output);
+      assert.deepEqual(yield* take(cut), other);
+    }).pipe(Effect.provide(McpProviderSessions.layer)),
+  );
+
   it.effect("drops stale-session writes and clears unconsumed results on clearToolResults", () =>
     Effect.gen(function* () {
       const sessions = yield* McpProviderSessions.McpProviderSessions;

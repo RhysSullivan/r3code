@@ -389,9 +389,8 @@ export const makeAcpRegistryAdapter = Effect.fn("makeAcpRegistryAdapter")(functi
           // A new Copilot session starts at its own effort, not the one the composer shows.
           ...(isCopilot
             ? {
-                unsetOptionDefaults: runtimeCoordinator
-                  .getLiveConfiguration(options.instanceId)
-                  .pipe(
+                unsetOptionDefaults: () =>
+                  runtimeCoordinator.getLiveConfiguration(options.instanceId).pipe(
                     Effect.map(
                       Option.match({
                         onNone: () => [],

@@ -85,6 +85,8 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof WS_METHODS.subscribeHtmlPreviewTheme
   | typeof WS_METHODS.subscribeDiscoveredLocalServers
   | typeof WS_METHODS.subscribeDeviceState
+  | typeof WS_METHODS.subscribeTopicProjectChanges
+  | typeof WS_METHODS.subscribeAlertOffers
   | typeof WS_METHODS.subscribeResourceTelemetry
   | typeof WS_METHODS.pullRequestsSubscribeRefreshes
   | typeof WS_METHODS.pullRequestsSubscribeLinkedThreadRefreshes
@@ -626,6 +628,32 @@ export const subscribeVcsBranch = (
                   Stream.filter((event) => event._tag !== "remoteUpdated"),
                   Stream.map(({ local }) => ({ refName: local.refName, isRepo: local.isRepo })),
                 ),
+          ),
+        ),
+      ),
+  );
+
+/** Silent on hosts from before projects told clients about changes; their lists refresh on a timer. */
+export const subscribeTopicProjectChanges = (
+  input: EnvironmentRpcInput<typeof WS_METHODS.subscribeTopicProjectChanges>,
+) =>
+  subscribeDynamicMapped(
+    WS_METHODS.subscribeTopicProjectChanges,
+    () => Effect.succeed(input),
+    (session, _input, stream) =>
+      Stream.unwrap(
+        session.initialConfig.pipe(
+          Effect.mapError(
+            (error) =>
+              new RpcClientError.RpcClientError({
+                reason: new RpcClientError.RpcClientDefect({
+                  message: error.message,
+                  cause: error,
+                }),
+              }),
+          ),
+          Effect.map((config) =>
+            config.environment.capabilities.topicProjectChanges === true ? stream : Stream.never,
           ),
         ),
       ),

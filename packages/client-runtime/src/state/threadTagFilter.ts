@@ -6,10 +6,11 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 
 import { threadKey } from "./entities.ts";
+import { linkedParentOf, startedForRef } from "./listedUnder.ts";
 
 type FilterableThread = Pick<
   OrchestrationV2ThreadShell,
-  "id" | "lineage" | "tags" | "delegatedFrom"
+  "id" | "lineage" | "tags" | "delegatedFrom" | "startedFor" | "captain"
 > &
   Partial<Pick<OrchestrationV2ThreadShell, "handoff" | "movedFrom">>;
 
@@ -25,13 +26,14 @@ export const NO_HIDDEN_THREADS: ReadonlySet<string> = new Set();
 /** The thread a subagent, side chat or delegated task takes its visibility from, if any. */
 export function visibilityParentKey(
   environmentId: EnvironmentId,
-  thread: Pick<FilterableThread, "lineage" | "delegatedFrom">,
+  thread: Pick<FilterableThread, "lineage" | "delegatedFrom" | "startedFor" | "captain">,
 ): string | null {
   const parentId = thread.lineage.parentThreadId;
   if (!isListedThreadLineage(thread.lineage) && parentId !== null) {
     return threadKey({ environmentId, threadId: parentId });
   }
-  return thread.delegatedFrom === undefined ? null : threadKey(thread.delegatedFrom);
+  const parent = linkedParentOf(environmentId, thread);
+  return parent === null ? null : threadKey(parent);
 }
 
 /** Items referencing a scoped thread that the tag filter leaves visible. */
@@ -74,7 +76,8 @@ function hasHiddenTag(
 
 /**
  * Children follow their parent, or stay hidden while it is not loaded and any environment hides
- * tags; the copy a moved thread left behind follows its continuation. A partial list (an archive
+ * tags. What was only started for a chat stands by itself without it, so its own tags decide then.
+ * The copy a moved thread left behind follows its continuation. A partial list (an archive
  * page) passes live threads' hidden and loaded keys as `alreadyHidden` and `loadedElsewhere`.
  */
 export function hiddenThreadKeys(
@@ -120,12 +123,13 @@ export function hiddenThreadKeys(
       addDependent(threadKey(thread.handoff), key);
     }
     const parentKey = visibilityParentKey(environment.environmentId, thread);
-    if (parentKey !== null) {
-      if (byKey.has(parentKey) || alreadyHidden.has(parentKey) || loadedElsewhere.has(parentKey)) {
-        addDependent(parentKey, key);
-      } else if (hidingAnywhere) {
-        markHidden(key);
-      }
+    const parentLoaded =
+      parentKey !== null &&
+      (byKey.has(parentKey) || alreadyHidden.has(parentKey) || loadedElsewhere.has(parentKey));
+    if (parentKey !== null && parentLoaded) {
+      addDependent(parentKey, key);
+    } else if (parentKey !== null && startedForRef(environment.environmentId, thread) === null) {
+      if (hidingAnywhere) markHidden(key);
     } else if (hasHiddenTag(thread.tags, environment.hiddenTags)) {
       markHidden(key);
     }

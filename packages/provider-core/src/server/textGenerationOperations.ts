@@ -29,10 +29,16 @@ export const TranscriptionPostProcessingOutput = Schema.Struct({ transcription: 
 const TRANSCRIPTION_JSON_REPLY_INSTRUCTION =
   'Return only a JSON object with a single "transcription" string containing the cleaned transcript. This response format overrides any output-format instructions above. Do not include Markdown fences or commentary.';
 
-export type Operation = keyof ProviderTextGeneration;
+export type Operation = Exclude<keyof ProviderTextGeneration, "runToolFree">;
+/** Work on text nobody vouches for: no tools, no session, and no other model than the one asked. */
+export type ToolFreeOperation = "triageAutomation" | "answerQuestion";
+export type AnyOperation = Operation | ToolFreeOperation;
 
-export interface Request<S extends Schema.Top> {
-  readonly operation: Operation;
+export const isToolFreeOperation = (operation: AnyOperation): operation is ToolFreeOperation =>
+  operation === "triageAutomation" || operation === "answerQuestion";
+
+export interface Request<S extends Schema.Top, Op extends AnyOperation = Operation> {
+  readonly operation: Op;
   readonly cwd: string;
   readonly prompt: string;
   readonly outputSchema: S;
@@ -52,18 +58,18 @@ export interface Request<S extends Schema.Top> {
 
 const INVESTIGATION_TIMEOUT_MS = 15 * 60_000;
 
-export const investigationUnsupported = (operation: Operation, provider: string) =>
+export const investigationUnsupported = (operation: AnyOperation, provider: string) =>
   new TextGenerationError({
     operation,
     detail: `${provider} cannot investigate a checkout read-only. Choose another review guide model, or source control writer model when none is set.`,
   });
 
-export type Runner = <S extends Schema.Top>(
-  request: Request<S>,
+export type Runner<Op extends AnyOperation = Operation> = <S extends Schema.Top>(
+  request: Request<S, Op>,
 ) => Effect.Effect<S["Type"], TextGenerationError, S["DecodingServices"]>;
 
 export const withoutInvestigation =
-  (provider: string, run: Runner): Runner =>
+  <Op extends AnyOperation>(provider: string, run: Runner<Op>): Runner<Op> =>
   (request) =>
     request.investigate
       ? Effect.fail(investigationUnsupported(request.operation, provider))
@@ -90,12 +96,18 @@ export const timeoutResponse =
   };
 
 export const decodeJsonReply = <S extends Schema.Top>(
-  request: Pick<Request<S>, "operation" | "outputSchema">,
+  request: Pick<Request<S, AnyOperation>, "operation" | "outputSchema">,
   provider: string,
   text: string,
 ) => {
-  const decodeOutput = Schema.decodeEffect(Schema.fromJsonString(request.outputSchema));
-  return decodeOutput(extractJsonObject(text)).pipe(
+  // An unknown field is a wrong answer here. Triage also takes no text around its JSON.
+  const strict = isToolFreeOperation(request.operation);
+  const decodeOutput = Schema.decodeEffect(Schema.fromJsonString(request.outputSchema), {
+    onExcessProperty: strict ? "error" : "ignore",
+  });
+  return decodeOutput(
+    request.operation === "triageAutomation" ? text : extractJsonObject(text),
+  ).pipe(
     Effect.mapError(
       (cause) =>
         new TextGenerationError({

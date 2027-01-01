@@ -25,6 +25,7 @@ import type { AdvertisedEndpoint } from "@t3tools/contracts/remoteAccess";
 import type { ServerDirectEndpoint } from "@t3tools/contracts/server";
 import { createAdvertisedEndpoint } from "@t3tools/shared/advertisedEndpoint";
 import { isLocalLoopbackHost, isWildcardHost } from "@t3tools/shared/hostClassification";
+import { withCurrentProductName } from "@t3tools/shared/productName";
 import { setPairingTokenOnUrl } from "@t3tools/shared/remote";
 import { parseUrl } from "@t3tools/shared/url";
 import { sessionPermissionsUnavailableMessage } from "@t3tools/shared/authScopeOptions";
@@ -174,7 +175,8 @@ export function clientSessionName({
   client,
   subject,
 }: Pick<AccessClientSession, "client" | "subject">): string {
-  return client.label ?? ([client.os, client.browser].filter(Boolean).join(" · ") || subject);
+  const label = client.label === undefined ? undefined : withCurrentProductName(client.label);
+  return label ?? ([client.os, client.browser].filter(Boolean).join(" · ") || subject);
 }
 
 export const isClientSessionLive = (

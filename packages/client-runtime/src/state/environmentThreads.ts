@@ -72,6 +72,7 @@ import { THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
 import { removedEnvironmentIds } from "./environmentStreams.ts";
 import { followStreamInEnvironment } from "./runtime.ts";
 import * as ThreadHistoryController from "./threadHistoryController.ts";
+import { type MessageOpening, openingAmong } from "../messageOpenings.ts";
 import { fetchEnvironmentThreadHistoryPage } from "./threadHistoryHttp.ts";
 import {
   applyHistoryPageMeta,
@@ -107,7 +108,7 @@ function statusWithoutLiveData(
   return Option.isSome(data) ? "cached" : "empty";
 }
 
-const HISTORY_LOAD_ERROR = msg("Could not load earlier activity.");
+export const HISTORY_LOAD_ERROR = msg("Could not load earlier activity.");
 const WORK_HISTORY_CHANGED_ERROR = msg("Work history changed. Retry loading it.");
 const THREAD_ERRORS: ReadonlySet<string> = new Set([
   THREAD_SYNC_ERROR,
@@ -2007,6 +2008,73 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   return state;
 });
 
+/** More pages than this for one thread's messages at once would be loading its history. */
+const OPENING_PAGES = 6;
+
+/** Reads the pages these messages are in, with what came before each, and keeps none of it. */
+const readMessageOpenings = Effect.fn("EnvironmentThreads.readMessageOpenings")(function* (
+  threadId: ThreadIdType,
+  /** Newest first. Loses what is found. */
+  missing: Set<string>,
+  absent: string[],
+  look: (rows: OrchestrationV2ThreadProjection["visibleTurnItems"]) => void,
+  snapshotLoader: ThreadSnapshotLoader.ThreadSnapshotLoader["Service"],
+) {
+  const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+  const session = yield* SubscriptionRef.changes(supervisor.session).pipe(
+    Stream.filter(Option.isSome),
+    Stream.runHead,
+    Effect.timeoutOption(BACKGROUND_SAVE_SESSION_WAIT),
+    Effect.map((waited) => Option.flatten(Option.flatten(waited))),
+  );
+  const prepared = yield* SubscriptionRef.get(supervisor.prepared);
+  if (Option.isNone(session) || Option.isNone(prepared)) return false;
+  const config = yield* Effect.option(session.value.initialConfig);
+  // A server that does not page snapshots would answer with the whole thread.
+  if (!Option.exists(config, (value) => value.threadSnapshotPagination === true)) {
+    absent.push(...missing);
+    return true;
+  }
+  const latest = yield* snapshotLoader.load(prepared.value, threadId);
+  if (latest._tag === "missing") {
+    absent.push(...missing);
+    return true;
+  }
+  if (latest._tag !== "present") return false;
+  look(restoreCachedProjectionVisibility(latest.snapshot.projection).visibleTurnItems);
+  const cursor = latest.history?.historyCursor;
+  const httpClient = yield* Effect.serviceOption(HttpClient.HttpClient);
+  if (cursor == null || Option.isNone(httpClient)) {
+    absent.push(...missing);
+    return true;
+  }
+  const signer = yield* Effect.serviceOption(ManagedRelay.ManagedRelayDpopSigner);
+  const remoteAuthorization = yield* Effect.serviceOption(
+    RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization,
+  );
+  for (let pages = 0; pages < OPENING_PAGES; pages += 1) {
+    const [throughEntryId] = missing;
+    if (throughEntryId === undefined) break;
+    const page = yield* fetchEnvironmentThreadHistoryPage({
+      prepared: prepared.value,
+      threadId,
+      cursor,
+      throughEntryId,
+      detach: true,
+      deferTurns: false,
+      signer,
+      remoteAuthorization,
+    }).pipe(
+      Effect.provideService(HttpClient.HttpClient, httpClient.value),
+      Effect.orElseSucceed(() => null),
+    );
+    if (page === null) return false;
+    look(page.items);
+    if (missing.delete(throughEntryId)) absent.push(throughEntryId);
+  }
+  return true;
+});
+
 /**
  * Every open thread's live state, synced once per thread and shared by everyone reading it.
  * The sync starts with the first reader and stops as soon as the last one leaves; its resume
@@ -2047,6 +2115,20 @@ export class EnvironmentThreads extends Context.Service<
      * Failures are logged.
      */
     readonly saveLatestPage: (ref: ScopedThreadRef) => Effect.Effect<void>;
+    /**
+     * These messages with some of the conversation before each, for whoever keeps them ready to
+     * open. From what this client holds of the thread where it can, and from the server without
+     * subscribing otherwise. `absent` are the ones the thread does not have; the rest of what is
+     * left out is worth asking for again, later if the server did not answer.
+     */
+    readonly readOpenings: (
+      ref: ScopedThreadRef,
+      messageIds: ReadonlyArray<string>,
+    ) => Effect.Effect<{
+      readonly openings: ReadonlyArray<readonly [messageId: string, opening: MessageOpening]>;
+      readonly absent: ReadonlyArray<string>;
+      readonly answered: boolean;
+    }>;
     /**
      * Removes the saved copy of a thread its environment deleted. A reader that leaves before its
      * own delete event arrives does not save the thread again.
@@ -2254,6 +2336,36 @@ const make = Effect.gen(function* () {
           ),
         );
     }, Effect.scoped),
+    readOpenings: Effect.fn("EnvironmentThreads.readOpenings")(function* (ref, messageIds) {
+      const missing = new Set(messageIds);
+      const absent: string[] = [];
+      const openings: (readonly [string, MessageOpening])[] = [];
+      const look = (rows: OrchestrationV2ThreadProjection["visibleTurnItems"]) => {
+        for (const messageId of missing) {
+          const opening = openingAmong(rows, messageId);
+          if (opening === null) continue;
+          openings.push([messageId, opening]);
+          missing.delete(messageId);
+        }
+      };
+      const held = activeResumes.get(ref.environmentId)?.get(threadKey(ref))?.snapshot?.state.data;
+      if (held !== undefined && Option.isSome(held)) look(held.value.visibleTurnItems);
+      if (missing.size === 0) return { openings, absent, answered: true };
+      const answered = yield* registry
+        .run(
+          ref.environmentId,
+          readMessageOpenings(ref.threadId, missing, absent, look, snapshotLoader),
+        )
+        .pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("Could not read messages to keep ready.").pipe(
+              Effect.annotateLogs({ ...ref, ...safeErrorLogAttributes(error) }),
+              Effect.as(false),
+            ),
+          ),
+        );
+      return { openings, absent, answered };
+    }),
     forget: Effect.fn("EnvironmentThreads.forget")(function* (ref, deletedAt) {
       const key = threadKey(ref);
       loadingPages.delete(key);

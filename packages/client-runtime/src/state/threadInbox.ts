@@ -217,6 +217,7 @@ const STALE_EXIT_MS = 60_000;
  * is off. Its result stays fixed, so a list built from it can be cached.
  */
 interface InboxTrackState {
+  row: object;
   working: boolean;
   pending: { deadline: number; completedAt: number | null } | null;
   hasPlacement: boolean;
@@ -329,6 +330,11 @@ export function createInboxReturnTracker() {
         if (previous !== undefined) {
           if (previous.epoch === epoch) sawDuplicate = true;
           else seenExisting += 1;
+          // A row that settled into its state changes it only with a new row.
+          if (previous.row === thread && previous.pending === null) {
+            previous.epoch = epoch;
+            continue;
+          }
         }
         const actual = isThreadWorking(thread);
         const hasPlacement = actual || previous?.working === true;
@@ -409,6 +415,7 @@ export function createInboxReturnTracker() {
         if (previous === undefined) {
           workingChanged = true;
           states.set(key, {
+            row: thread,
             working,
             pending: nextPending,
             hasPlacement,
@@ -427,6 +434,7 @@ export function createInboxReturnTracker() {
           });
         } else {
           if (previous.working !== working) workingChanged = true;
+          previous.row = thread;
           previous.working = working;
           previous.pending = nextPending;
           previous.hasPlacement = hasPlacement;

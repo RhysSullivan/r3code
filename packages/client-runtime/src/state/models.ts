@@ -25,6 +25,7 @@ import * as DateTime from "effect/DateTime";
 import { mSource, msg, type Msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
+import { perRow } from "./perRow.ts";
 import { formatSubagentDisplayTitle } from "./subagentDisplay.ts";
 import { hasUnseenPermissionDenial } from "./threadSettled.ts";
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
@@ -224,6 +225,8 @@ export interface EnvironmentThreadShell {
   readonly linkOrigin: OrchestrationV2ThreadShell["linkOrigin"] | null;
   /** The thread in a linked environment that delegated this one, if one did. */
   readonly delegatedFrom: OrchestrationV2ThreadShell["delegatedFrom"] | null;
+  /** The chat an agent or a schedule started this one for, which lists it: `listedUnder`. */
+  readonly startedFor?: OrchestrationV2ThreadShell["startedFor"];
   /** A move to a linked environment: waiting, under way, done, or failed. */
   readonly handoff: NonNullable<OrchestrationV2ThreadShell["handoff"]> | null;
   /** The thread in a linked environment that this one continues, if it was moved here. */
@@ -268,6 +271,7 @@ export interface EnvironmentThreadShell {
   readonly activeOrderKey: string | null;
   readonly activeOrderAt?: string | null;
   readonly group?: OrchestrationV2ThreadShell["group"];
+  readonly captain?: OrchestrationV2ThreadShell["captain"];
   readonly pullRequests: ReadonlyArray<
     import("@t3tools/contracts/threadPullRequest").ThreadPullRequestLink
   >;
@@ -306,16 +310,24 @@ function terminalRunStatus(status: OrchestrationV2RunStatus): boolean {
   );
 }
 
-/** Whether a delegated child's thread is at work now, read the way its own row reads. */
+/**
+ * Whether a delegated child's thread is at work now, read the way its own row reads. One that waits
+ * between turns for agents or background work it started is too: its task ends only with theirs.
+ */
 export function delegatedChildIsWorking(thread: OrchestrationV2ThreadShell): boolean {
-  return threadRuntimeIsActive(shellRuntime(thread)) && thread.blockedOnThreadWait !== true;
+  return (
+    (threadRuntimeIsActive(shellRuntime(thread)) ||
+      (thread.runningSubagentCount ?? 0) > 0 ||
+      backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])) &&
+    thread.blockedOnThreadWait !== true
+  );
 }
 
 // Only work the agent waits on holds it: commands and monitors it left running
 // unmarked, such as a dev server, present the run's own status. The
 // server suppresses the roster while an interruptible activity run exists, so a
 // remaining roster is stronger than checkpoint-oriented waiting.
-export function shellRuntime(thread: OrchestrationV2ThreadShell): ThreadRuntimeSummary | null {
+function readShellRuntime(thread: OrchestrationV2ThreadShell): ThreadRuntimeSummary | null {
   const parkAtIdle =
     backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []) &&
     // These need the user now, whatever still runs.
@@ -347,6 +359,8 @@ export function shellRuntime(thread: OrchestrationV2ThreadShell): ThreadRuntimeS
   };
 }
 
+export const shellRuntime = perRow(readShellRuntime);
+
 export function scopeProject(
   environmentId: EnvironmentId,
   project: OrchestrationProjectShell,
@@ -356,11 +370,24 @@ export function scopeProject(
 
 export type PendingSubagentRequest = "approval" | "user_input";
 
+/**
+ * A captain asks in its messages, which raise attention like any other. The request an older
+ * server stored beside one stays open until the user writes, so it must not flag the thread too.
+ */
+const withoutCaptainQuestion = (thread: OrchestrationV2ThreadShell): OrchestrationV2ThreadShell =>
+  thread.captain != null &&
+  thread.pendingRuntimeRequest?.kind === "user_input" &&
+  thread.pendingRuntimeRequest.blocking === false &&
+  thread.pendingRuntimeRequest.userOnly !== true
+    ? { ...thread, pendingRuntimeRequest: null }
+    : thread;
+
 export function presentThreadShell(
   environmentId: EnvironmentId,
-  thread: OrchestrationV2ThreadShell,
+  shell: OrchestrationV2ThreadShell,
   pendingSubagentRequest: PendingSubagentRequest | null = null,
 ): EnvironmentThreadShell {
+  const thread = withoutCaptainQuestion(shell);
   const updatedAt = iso(thread.updatedAt);
   const latestRun =
     thread.latestRunId === null
@@ -380,6 +407,7 @@ export function presentThreadShell(
         } satisfies ThreadRunSummary);
   const runtime = shellRuntime(thread);
   const waitsOnUserAction = backgroundWorkNeedsUserAction(thread.pendingBackgroundTasks ?? []);
+  const waitsAtNotification = thread.userNotification?.waits === true;
   // The newest of an open question and every marked wait, so a snooze outlasts unrelated runs
   // and any fresh ask wakes it. ISO stamps from the projection, so the newest sorts last.
   const pendingUserInputAt = (thread.pendingBackgroundTasks ?? []).reduce<string | null>(
@@ -391,7 +419,9 @@ export function presentThreadShell(
         : newest,
     thread.pendingRuntimeRequest?.kind === "user_input"
       ? iso(thread.pendingRuntimeRequest.createdAt)
-      : null,
+      : waitsAtNotification
+        ? (thread.userNotification?.at ?? null)
+        : null,
   );
   const pullRequests = threadPullRequestsOf(thread);
   const branchPullRequest = thread.branchPullRequest ?? null;
@@ -420,6 +450,7 @@ export function presentThreadShell(
     forkedFrom: thread.forkedFrom,
     linkOrigin: thread.linkOrigin ?? null,
     delegatedFrom: thread.delegatedFrom ?? null,
+    startedFor: thread.startedFor ?? null,
     handoff: thread.handoff ?? null,
     movedFrom: thread.movedFrom,
     workflowRun: thread.workflowRun ?? null,
@@ -437,7 +468,10 @@ export function presentThreadShell(
       thread.pendingRuntimeRequest.kind !== "auth_refresh",
     // Async questions count too, so a thread with any open question leaves Working. So does a
     // wait on work only the user can finish; that has no card, and its own end wakes the agent.
-    hasPendingUserInput: thread.pendingRuntimeRequest?.kind === "user_input" || waitsOnUserAction,
+    hasPendingUserInput:
+      thread.pendingRuntimeRequest?.kind === "user_input" ||
+      waitsOnUserAction ||
+      waitsAtNotification,
     pendingUserInputAt,
     pendingSubagentRequest,
     pendingGuestMessageCount: thread.pendingGuestMessageCount ?? 0,
@@ -467,6 +501,7 @@ export function presentThreadShell(
       ? {}
       : { activeOrderAt: nullableIso(thread.activeOrderAt) }),
     ...(thread.group ? { group: thread.group } : {}),
+    ...(thread.captain ? { captain: thread.captain } : {}),
     ...(thread.lastVisitedAt === undefined
       ? {}
       : { lastVisitedAt: nullableIso(thread.lastVisitedAt) }),

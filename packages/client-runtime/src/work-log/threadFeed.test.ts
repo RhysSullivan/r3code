@@ -19,6 +19,12 @@ import type {
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import {
+  type CaptainSentElsewhere,
+  captainStoppedUnanswered,
+  type CaptainTurns,
+  selectCaptainConversation,
+} from "../state/captain.ts";
 import { v2Projection } from "../state/orchestrationV2TestFixtures.ts";
 import { mergeOlderHistoryIntoProjection } from "../state/threadHistoryMerge.ts";
 import { summarizeToolGroup } from "./presentation.ts";
@@ -4228,4 +4234,458 @@ it("holds back a run-less reply's footer only while run-less work is active", ()
     false,
   );
   expect(feedReplyIsInProgress(imported, { ...idle, runlessWorkActive: true })).toBe(true);
+});
+
+describe("a captain's chat", () => {
+  const promotedAt = "2026-10-09T09:00:00.000Z";
+  const wake = RunId.make("run-wake");
+  const at = (second: number) => `2026-10-09T10:00:${String(second).padStart(2, "0")}.000Z`;
+  let ordinal = 0;
+  const item = (id: string, second: number, itemRunId: RunId) => ({
+    ...base(id, at(second), ordinal++),
+    runId: itemRunId,
+  });
+  const user = (id: string, second: number, steer = false): OrchestrationV2TurnItem => ({
+    ...item(id, second, runId),
+    type: "user_message",
+    messageId: MessageId.make(id),
+    createdBy: "user",
+    creationSource: "mobile",
+    inputIntent: steer ? "steer" : "turn_start",
+    text: id,
+    attachments: [],
+  });
+  const sent = (id: string, second: number, itemRunId = runId): OrchestrationV2TurnItem => ({
+    ...item(id, second, itemRunId),
+    type: "dynamic_tool",
+    toolName: "t3-code.message_user",
+    input: {},
+    output: { sentMessage: id },
+  });
+  const hiddenWork = (id: string, second: number, itemRunId = runId): OrchestrationV2TurnItem => ({
+    ...item(id, second, itemRunId),
+    type: "command_execution",
+    input: "ls",
+    output: "ok",
+    exitCode: 0,
+  });
+  const shown = (
+    items: ReadonlyArray<OrchestrationV2TurnItem>,
+    running: RunId | null,
+    options: {
+      readonly cache?: ThreadFeedCache;
+      readonly sentMessagesAreReplies?: boolean;
+      readonly compactionHidden?: boolean;
+      readonly showWork?: boolean;
+      readonly turn?: { readonly turnEnded: true };
+      readonly toolCallVisibility?: "showAll" | "zen";
+      readonly hasSubagents?: boolean;
+      readonly expanded?: boolean;
+    } = {},
+  ) =>
+    deriveThreadFeedPresentation(
+      buildThreadFeed(
+        selectCaptainConversation(
+          items.map((entry, index) => projected(entry, index)),
+          { promotedAt: promotedAt } as Parameters<typeof selectCaptainConversation>[1],
+          {
+            showWork: options.showWork ?? true,
+            runs: running === null ? [] : [{ id: running, status: "running" }],
+            latestRun: running === null ? null : { runId: running, ...options.turn },
+          },
+        ),
+      ),
+      running === null
+        ? { runId, status: "completed", startedAt: at(0), completedAt: at(50) }
+        : {
+            runId: running,
+            status: "running",
+            startedAt: at(0),
+            completedAt: null,
+            ...options.turn,
+          },
+      new Set(options.expanded ? [runId] : []),
+      new Set(),
+      running === null ? null : at(0),
+      false,
+      options.cache,
+      {
+        ...(options.hasSubagents ? { hasSubagents: true } : {}),
+        toolCallVisibility: options.toolCallVisibility ?? "showAll",
+        revealedMessageId: null,
+        sentMessagesAreReplies: options.sentMessagesAreReplies ?? true,
+        compactionHidden: options.compactionHidden,
+      },
+    ).map((row) =>
+      row.type === "message"
+        ? row.message.text
+        : row.type === "sent-message"
+          ? row.text
+          : row.type === "run-fold" && row.workingSince !== undefined
+            ? "[working]"
+            : `[${row.type}]`,
+    );
+
+  const ask = user("ask", 1);
+  const work = hiddenWork("work", 2);
+  const reply = sent("reply", 3);
+  const moreWork = hiddenWork("more-work", 4);
+  const steer = user("steer", 5, true);
+  const secondReply = sent("second-reply", 6);
+  const compact = { ...user("/compact", 20), runId: wake };
+  const compaction: OrchestrationV2TurnItem = {
+    ...item("compaction", 21, wake),
+    type: "compaction",
+    driver: ProviderDriverKind.make("codex"),
+    status: "running",
+  };
+
+  it.each<[string, OrchestrationV2TurnItem[], RunId | null, string[]]>([
+    ["greets before anyone wrote", [work], runId, ["[working]", "[thinking]"]],
+    ["works before any reply", [ask, work], runId, ["ask", "[working]", "[thinking]"]],
+    ["replied and still runs", [ask, work, reply], runId, ["ask", "[working]", "reply"]],
+    [
+      "works on after its reply",
+      [ask, work, reply, moreWork],
+      runId,
+      ["ask", "[working]", "reply"],
+    ],
+    [
+      "replied twice in one turn",
+      [ask, reply, moreWork, secondReply],
+      runId,
+      ["ask", "[working]", "reply", "second-reply"],
+    ],
+    [
+      "owes a message sent mid-turn an answer",
+      [ask, reply, steer, moreWork],
+      runId,
+      ["ask", "[working]", "reply", "steer", "[thinking]"],
+    ],
+    [
+      "answered the message sent mid-turn",
+      [ask, reply, steer, secondReply],
+      runId,
+      ["ask", "[working]", "reply", "steer", "second-reply"],
+    ],
+    ["ended its turn", [ask, work, reply], null, ["ask", "[run-fold]", "reply"]],
+    [
+      "is woken by a thread after its reply",
+      [ask, reply, hiddenWork("woken", 20, wake)],
+      wake,
+      ["ask", "reply"],
+    ],
+    [
+      "reports after a thread woke it",
+      [ask, reply, hiddenWork("woken", 20, wake), sent("report", 21, wake)],
+      wake,
+      ["ask", "reply", "[working]", "report"],
+    ],
+    [
+      "owes an answer to a message sent after a woken turn's report",
+      [
+        ask,
+        reply,
+        hiddenWork("woken", 20, wake),
+        sent("report", 21, wake),
+        { ...user("late", 22, true), runId: wake },
+      ],
+      wake,
+      ["ask", "reply", "[working]", "report", "late", "[thinking]"],
+    ],
+    [
+      "compacts, which the command's own row shows",
+      [ask, reply, compact, compaction],
+      wake,
+      ["ask", "reply", "/compact"],
+    ],
+  ])("keeps live rows off a finished reply when it %s", (_state, items, running, expected) => {
+    expect(shown(items, running)).toEqual(expected);
+  });
+
+  it.each<[string, OrchestrationV2TurnItem[], string[]]>([
+    ["worked on after its message", [ask, reply, moreWork], ["ask", "[work]", "reply"]],
+    [
+      "answered a message sent mid-turn and worked on",
+      [ask, work, reply, steer, secondReply, hiddenWork("late-work", 7)],
+      ["ask", "[work]", "reply", "steer", "second-reply"],
+    ],
+    [
+      "only worked after a message sent mid-turn",
+      [ask, reply, steer, secondReply, hiddenWork("late-work", 7)],
+      ["ask", "[work]", "reply", "steer", "second-reply"],
+    ],
+    [
+      "was written to twice before it answered",
+      [ask, work, steer, reply, moreWork],
+      ["ask", "[work]", "steer", "reply"],
+    ],
+    [
+      "was written to twice before it did anything",
+      [ask, steer, reply, moreWork],
+      ["ask", "[work]", "steer", "reply"],
+    ],
+    [
+      "was written to while a thread had woken it",
+      [work, steer, reply, moreWork],
+      ["steer", "[work]", "reply"],
+    ],
+    [
+      "had written before the user did",
+      [work, reply, steer, secondReply, moreWork],
+      ["[work]", "reply", "steer", "second-reply"],
+    ],
+  ])("ends in its message, with the work in one row above, when it %s", (_state, items, rows) => {
+    const place = (row: string) => (row === "[working]" || row === "[run-fold]" ? "[work]" : row);
+    for (const hasSubagents of [false, true]) {
+      // The live row and the settled one share a place, so nothing moves when the turn ends.
+      expect(shown(items, runId, { hasSubagents }).map(place)).toEqual(rows);
+      expect(shown(items, null, { hasSubagents }).map(place)).toEqual(rows);
+    }
+    const work = items.filter((entry) => entry.type === "command_execution").length;
+    expect(
+      shown(items, null, { expanded: true }).filter((row) =>
+        /^\[(activity-group|work-toggle)\]$/.test(row),
+      ),
+    ).toHaveLength(work);
+  });
+
+  it("folds a turn that told the user nothing into the row above the last message", () => {
+    const silent = [
+      { ...hiddenWork("woken", 40, wake), type: "dynamic_tool", toolName: "send", input: {} },
+      hiddenWork("woken-too", 41, wake),
+    ] as OrchestrationV2TurnItem[];
+    const select = (expanded: boolean) =>
+      deriveThreadFeedPresentation(
+        buildThreadFeed(
+          [ask, work, reply, ...silent].map((entry, index) => projected(entry, index)),
+        ),
+        { runId: wake, status: "completed", startedAt: at(40), completedAt: at(42) },
+        new Set(expanded ? [runId] : []),
+        new Set(),
+        null,
+        false,
+        undefined,
+        { toolCallVisibility: "showAll", revealedMessageId: null, sentMessagesAreReplies: true },
+      );
+    expect(select(false).map((row) => row.type)).toEqual(["message", "run-fold", "sent-message"]);
+    // The time between the two turns is no work.
+    expect(select(false)[1]).toMatchObject({ runId, label: "Worked for 4s" });
+    expect(select(true).length).toBeGreaterThan(4);
+  });
+
+  it("keeps the answer from before the promotion while a thread wakes a captain in zen", () => {
+    const answer: OrchestrationV2TurnItem = {
+      ...item("answer", 2, runId),
+      startedAt: DateTime.makeUnsafe("2026-10-09T08:00:00.000Z"),
+      type: "assistant_message",
+      messageId: MessageId.make("answer"),
+      text: "answer",
+      streaming: false,
+    };
+    const woken = [ask, answer, hiddenWork("woken", 20, wake)];
+    const zen = { toolCallVisibility: "zen" } as const;
+    expect(shown(woken, wake, zen)).toEqual(["ask", "answer"]);
+    expect(shown([...woken, sent("report", 21, wake)], wake, zen)).toEqual([
+      "ask",
+      "answer",
+      "report",
+    ]);
+  });
+
+  it("shows live rows for a compaction the client has no row for", () => {
+    expect(shown([ask, reply, compact, compaction], wake, { compactionHidden: true })).toEqual([
+      "ask",
+      "reply",
+      "/compact",
+      "[working]",
+      "[thinking]",
+    ]);
+  });
+
+  it("presents the same rows when a cached feed grows", () => {
+    const cache = createThreadFeedCache();
+    const turn = [ask, work, reply, steer, moreWork, secondReply];
+    for (let length = 1; length <= turn.length; length += 1) {
+      const items = turn.slice(0, length);
+      expect(shown(items, runId, { cache })).toEqual(shown(items, runId));
+    }
+  });
+
+  it("leaves text a regular chat's agent sends mid-turn above its live rows", () => {
+    expect(shown([ask, reply], runId, { sentMessagesAreReplies: false })).toEqual([
+      "ask",
+      "reply",
+      "[working]",
+      "[thinking]",
+    ]);
+  });
+
+  it("shows messages between agents and pages, not what T3 Code or its own threads report", () => {
+    const fromAgent = (id: string, second: number, creationSource: "mcp" | "server") =>
+      ({ ...user(id, second), createdBy: "agent", creationSource }) as OrchestrationV2TurnItem;
+    const report: OrchestrationV2TurnItem = {
+      ...item("report", 3, wake),
+      type: "notification",
+      source: { kind: "system" },
+      outcome: "completed",
+      summary: "Delegated task finished",
+    };
+    const send: OrchestrationV2TurnItem = {
+      ...item("send", 4, runId),
+      type: "dynamic_tool",
+      toolName: "mcp__t3-code__t3_thread_send",
+      input: { threadId: "evergreen", message: "It is yours." },
+      output: { threadId: "evergreen" },
+    };
+    const page: OrchestrationV2TurnItem = {
+      ...item("page", 5, runId),
+      type: "dynamic_tool",
+      toolName: "mcp__t3-code__show_thread_visual",
+      input: { threadId: "worker" },
+      output: { htmlRender: { attachmentId: "captain-1-html", title: "Trend", height: 200 } },
+    };
+    const rows = [
+      fromAgent("from evergreen", 1, "mcp"),
+      fromAgent("prompt", 2, "server"),
+      report,
+      send,
+      page,
+    ].map((entry, index) => projected(entry, index));
+    const select = (sentElsewhere: CaptainSentElsewhere) =>
+      buildThreadFeed(
+        selectCaptainConversation(rows, { promotedAt }, { showWork: true, sentElsewhere }),
+      );
+    expect(select(new Set([send.id]))).toMatchObject([
+      { type: "message", message: { text: "from evergreen" } },
+      // The call itself, as any other chat shows it.
+      { type: "activity-group", activities: [{ projectedItem: { item: { id: send.id } } }] },
+      { type: "html-render", render: { title: "Trend" } },
+    ]);
+    // One it sent after a mere report opens that turn, which otherwise stays hidden.
+    const reported = [report, { ...send, runId: wake }].map((entry, index) =>
+      projected(entry, index),
+    );
+    const afterReport = (sentElsewhere: CaptainSentElsewhere) =>
+      selectCaptainConversation(reported, { promotedAt }, { showWork: true, sentElsewhere }).map(
+        ({ item: { id } }) => id,
+      );
+    expect(afterReport(new Set([send.id]))).toEqual([send.id]);
+    expect(afterReport(new Set())).toEqual([]);
+    // Neither answers the user.
+    const shownRows = selectCaptainConversation(
+      [projected(ask, 0), ...rows],
+      { promotedAt },
+      { showWork: true, sentElsewhere: new Set([send.id]) },
+    );
+    expect(captainStoppedUnanswered(shownRows, false)).toBe(true);
+  });
+
+  describe("a turn another agent's message began", () => {
+    const fromAgent = { ...user("from agent", 1), createdBy: "agent", creationSource: "mcp" };
+    const prompt = fromAgent as OrchestrationV2TurnItem;
+    const note = (id: string, second: number, itemRunId = runId): OrchestrationV2TurnItem => ({
+      ...item(id, second, itemRunId),
+      type: "assistant_message",
+      messageId: MessageId.make(id),
+      text: id,
+      streaming: false,
+    });
+    const interim = note("interim", 2);
+    const closing = note("closing", 5);
+
+    it.each<[string, OrchestrationV2TurnItem[], RunId | null, string[]]>([
+      [
+        "ends in the captain's closing note, below its folded work",
+        [prompt, interim, work, closing],
+        null,
+        ["from agent", "[run-fold]", "closing"],
+      ],
+      ["needs no fold without work", [prompt, closing], null, ["from agent", "closing"]],
+      [
+        "ends in the message the captain sent instead",
+        [prompt, work, reply, closing],
+        null,
+        ["from agent", "[run-fold]", "reply"],
+      ],
+      [
+        "keeps the note to itself while it runs, where a message may still follow",
+        [prompt, work, closing],
+        runId,
+        ["from agent", "[working]", "[thinking]"],
+      ],
+    ])("%s", (_name, items, running, expected) => {
+      expect(shown(items, running)).toEqual(expected);
+    });
+
+    it("swaps its live row for the note in one step, and its timer for the fold after that", () => {
+      const turn = [prompt, work, closing];
+      expect(shown(turn, runId, { turn: { turnEnded: true } })).toEqual([
+        "from agent",
+        "[working]",
+        "closing",
+      ]);
+      expect(shown(turn, null)).toEqual(["from agent", "[run-fold]", "closing"]);
+    });
+
+    it("has messages only from a server that does not say it hides what no one may read", () => {
+      const old = { showWork: false };
+      expect(shown([prompt, interim, work, closing], null, old)).toEqual(["from agent"]);
+      expect(shown([ask, work, reply], null, old)).toEqual(["ask", "reply"]);
+      const secret: OrchestrationV2TurnItem = {
+        ...item("secret", 3, runId),
+        type: "dynamic_tool",
+        toolName: "mcp__t3-code__request_secret",
+        input: { value: "LEAK" },
+      };
+      const rows = [prompt, secret, closing].map((entry, index) => projected(entry, index));
+      const steps = (showWork: boolean) =>
+        selectCaptainConversation(rows, { promotedAt }, { showWork });
+      expect(steps(false)).toHaveLength(1);
+      // The same rows once the server is updated; this device may have got them before.
+      expect(steps(true)).toHaveLength(3);
+      expect(JSON.stringify(steps(true))).not.toContain("LEAK");
+    });
+
+    it("shows no note for an answer the user is still owed, or for a mere report", () => {
+      const texts = (items: OrchestrationV2TurnItem[]) =>
+        shown(items, null).filter((text) => !text.startsWith("["));
+      expect(texts([ask, work, closing])).toEqual(["ask"]);
+      expect(texts([prompt, steer, work, closing])).toEqual(["from agent", "steer"]);
+      const report: OrchestrationV2TurnItem = {
+        ...item("report", 20, wake),
+        type: "notification",
+        source: { kind: "system" },
+        outcome: "completed",
+        summary: "Delegated task finished",
+      };
+      expect(shown([report, hiddenWork("w", 21, wake), note("n", 22, wake)], null)).toEqual([]);
+    });
+
+    it("hides what a stopped turn did, and folds a finished one next to a running one", () => {
+      const rows = [prompt, work, closing].map((entry, index) => projected(entry, index));
+      const ids = (runs: CaptainTurns["runs"]) =>
+        selectCaptainConversation(rows, { promotedAt }, { showWork: true, runs }).map(
+          ({ item: { id } }) => id,
+        );
+      expect(ids([{ id: runId, status: "interrupted" }])).toEqual([prompt.id]);
+      const finished = ids([{ id: runId, status: "completed" }]);
+      expect(finished).toEqual([prompt.id, work.id, closing.id]);
+      expect(
+        ids([
+          { id: runId, status: "completed" },
+          { id: wake, status: "running" },
+        ]),
+      ).toEqual(finished);
+    });
+  });
+
+  it("says a turn stopped without an answer only once it is over", () => {
+    const rows = (items: OrchestrationV2TurnItem[]) =>
+      items.map((entry, index) => projected(entry, index));
+    expect(captainStoppedUnanswered(rows([ask]), true)).toBe(false);
+    expect(captainStoppedUnanswered(rows([ask]), false)).toBe(true);
+    expect(captainStoppedUnanswered(rows([ask, reply]), false)).toBe(false);
+    expect(captainStoppedUnanswered(rows([ask, reply, steer]), false)).toBe(true);
+  });
 });

@@ -70,11 +70,16 @@ const openCode2Runtime = {
 
 const noHttp = HttpClient.make(() => Effect.die("A local binary must not be probed over HTTP"));
 
+// The update check runs the real `npm view`, whose answer or timeout these tests must not wait for.
+const testHost = TestProviderHost.layer({
+  settings: { ...DEFAULT_SERVER_SETTINGS, enableProviderUpdateChecks: false },
+});
+
 const layer = Layer.mergeAll(
   IdAllocator.layer,
   McpProviderSessions.layer,
   ProviderLatestVersions.layer,
-  TestProviderHost.layer(),
+  testHost,
   Layer.succeed(
     ProviderEventLoggers.ProviderEventLoggers,
     ProviderEventLoggers.NoOpProviderEventLoggers,
@@ -95,13 +100,15 @@ const create = (
   config: Partial<OpenCodeSettings>,
   http: HttpClient.HttpClient,
   environment: ResolvedProviderInstanceEnvironment = [],
+  enabled = true,
 ) =>
   OpenCodeDriver.create({
     instanceId: ProviderInstanceId.make("opencode-test"),
     displayName: undefined,
     environment,
-    enabled: true,
-    usageAccess: Effect.succeed(true),
+    enabled,
+    // Reading usage would find the OpenCode key of whoever runs the tests.
+    usageAccess: Effect.succeed(false),
     config: { ...OpenCodeDriver.defaultConfig(), ...config },
   }).pipe(Effect.provideService(HttpClient.HttpClient, http));
 
@@ -944,7 +951,7 @@ const layerUpdate = Layer.mergeAll(
   IdAllocator.layer,
   McpProviderSessions.layer,
   ProviderLatestVersions.layer,
-  TestProviderHost.layer(),
+  testHost,
   Layer.succeed(
     ProviderEventLoggers.ProviderEventLoggers,
     ProviderEventLoggers.NoOpProviderEventLoggers,

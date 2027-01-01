@@ -297,6 +297,14 @@ export function createFileMetadataAtoms<R, E>(
     }
   });
 
+  /** The paths an open thread has shown, which any turn of it may have written. */
+  const retainedPaths = Effect.fnUntraced(function* (ref: ScopedThreadRef) {
+    const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+    const session = yield* SubscriptionRef.get(supervisor.session);
+    if (session._tag === "None") return [];
+    return [...(retainedThreads.get(threadKey(ref))?.sessions.get(session.value)?.keys() ?? [])];
+  });
+
   const rememberFile = Effect.fnUntraced(function* (
     cwd: string,
     file: { relativePath: string; byteLength: number },
@@ -363,6 +371,7 @@ export function createFileMetadataAtoms<R, E>(
     rememberFile,
     seedAfterRead,
     invalidate,
+    retainedPaths,
     refreshPath,
   };
 }

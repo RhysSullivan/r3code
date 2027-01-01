@@ -1,4 +1,5 @@
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { EnvironmentThreadShell } from "./models.ts";
@@ -14,6 +15,8 @@ function shell(
     environmentId: EnvironmentId.make("env-a"),
     projectId: ProjectId.make("project-a"),
     title: id,
+    pullRequests: [],
+    modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
     updatedAt: "2026-04-10T00:00:00.000Z",
     archivedAt: null,
     lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: ThreadId.make(id) },

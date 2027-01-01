@@ -1,4 +1,10 @@
-import type { UsageProviderKind, UsageSummary } from "@t3tools/contracts/usage";
+import {
+  USAGE_CONTRACT_VERSION,
+  type UsageProviderKind,
+  type UsageSummary,
+} from "@t3tools/contracts/usage";
+import { formatUsageContractMismatch } from "@t3tools/shared/usageFormatCopy";
+import { isCompatibleUsageContractVersion } from "@t3tools/shared/usageMerge";
 import { mSource, msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
@@ -87,4 +93,46 @@ export function usageLoadingState(
       for (const provider of progress.providers) providers.add(provider);
   }
   return { partial: everyProvider || providers.size > 0, everyProvider, providers };
+}
+
+/** One environment's line in a usage filter: what keeps its numbers from being current, if anything. */
+export function usageEnvironmentStatus(
+  environment: UsageProgressEnvironment,
+  {
+    refreshing = false,
+    providerLabel,
+  }: {
+    readonly refreshing?: boolean;
+    readonly providerLabel: (provider: UsageProviderKind) => string;
+  },
+  resolve: M = mSource,
+) {
+  const { summary } = environment;
+  if (
+    summary &&
+    !isCompatibleUsageContractVersion(summary.contractVersion, USAGE_CONTRACT_VERSION)
+  ) {
+    return formatUsageContractMismatch(
+      environment.label,
+      {
+        direction:
+          summary.contractVersion < USAGE_CONTRACT_VERSION ? "serverBehind" : "clientBehind",
+      },
+      resolve,
+    );
+  }
+  if (environment.error)
+    return summary
+      ? resolve(msg`${{ error: environment.error }} Showing saved totals.`)
+      : environment.error;
+  if (!environment.isConnected)
+    return summary
+      ? resolve(msg("Disconnected · showing saved usage"))
+      : resolve(msg("Waiting for connection…"));
+  const progress = usageEnvironmentProgress(environment, refreshing);
+  if (progress.phase === "loading") return resolve(msg("Loading usage…"));
+  if (progress.phase === "stale") return resolve(msg("Updating usage…"));
+  if (progress.phase === "partway")
+    return updatingProvidersLabel(progress.providers, providerLabel, resolve);
+  return resolve(msg("Usage up to date"));
 }

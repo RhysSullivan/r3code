@@ -1191,7 +1191,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
           model: input.modelSelection.model,
           now: createdAt,
         });
-        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterStreamEvent>();
         const liveAgent = yield* Ref.make<CursorLiveAgent | null>(null);
         const told = new CursorDeliveredInstructions();
         // Servers the team MCP policy rejected, left out of later turns so they skip the failed start.
@@ -1394,6 +1394,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
             ...(messageId === undefined ? {} : { messageId }),
             providerThreadId,
             driver: CursorAgentSdk.CURSOR_PROVIDER,
+            sendFence: (fence) => Queue.offer(events, fence),
             dispatchIfCurrent: (dispatch) =>
               generation === wakeGeneration ? Effect.asSome(dispatch) : Effect.succeedNone,
             // Cursor starts a new run from this text, so nothing is buffered.
@@ -3468,6 +3469,7 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
           mcpServers: Record<string, McpServerConfig> | undefined,
           promptAccess: ToolAccess | undefined,
           interrupted: string | undefined,
+          captain: boolean,
         ) {
           const rawText = turnInput.message.text;
           if (rawText.trim() === "/compress" && turnInput.message.attachments.length === 0) {
@@ -3502,12 +3504,14 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
           }
           const runtimeInstructions = buildRuntimeInstructions({
             agentFeedback: mcpServers === undefined ? "off" : (turnInput.agentFeedback ?? "off"),
+            groupChats: mcpServers !== undefined && turnInput.groupChats === true,
             harness: "Cursor",
             model: turnInput.modelSelection.model,
             reasoningEffort: cursorSdkReasoningEffort(
               cursorSdkModelSelection(turnInput.modelSelection, adapterOptions.getModels?.() ?? []),
             ),
             runtimePolicy: turnInput.runtimePolicy,
+            pullRequestLinking: !captain,
           });
           // Resend only on a new/compacted/rewound conversation or when the instructions change.
           // They name the turn's model, so they stay on the prompt: changing the durable rule
@@ -3679,8 +3683,9 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
               const mcpServers = blocked.has(T3_MCP_SERVER)
                 ? undefined
                 : cursorMcpServers(mcpSession);
+              // A captain works by its own prompt, without the orchestration instructions.
               const access =
-                mcpServers === undefined
+                mcpServers === undefined || McpProviderSession.isCaptainSession(mcpSession)
                   ? undefined
                   : {
                       device: mcpSession?.capabilities?.has("device") === true,
@@ -3719,12 +3724,15 @@ export const makeCursorAdapter = Effect.fn("makeCursorAdapter")(function* (
                         mcpServers,
                         durable ? undefined : access,
                         carried,
+                        McpProviderSession.isCaptainSession(mcpSession),
                       );
               const compacted = resume === undefined && prompt === undefined;
               // Every inline server goes only here, read again each turn: Cursor checks an agent's own
               // servers against team MCP policy on every run, even when a send replaces them.
               const turnMcpServers: Record<string, McpServerConfig> = {
-                ...(yield* resolveWorkspaceMcpServers(turnInput.runtimePolicy, environment)),
+                ...(McpProviderSession.isCaptainSession(mcpSession)
+                  ? {}
+                  : yield* resolveWorkspaceMcpServers(turnInput.runtimePolicy, environment)),
                 ...mcpServers,
               };
               for (const name of blocked) delete turnMcpServers[name];

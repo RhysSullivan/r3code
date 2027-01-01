@@ -27,12 +27,13 @@ const MAX_KEPT_HTML_RENDERS = 64;
 const MAX_KEPT_TOOL_RESULTS = 64;
 // Screenshots make kept results large; a thread keeps at most this much until its turn ends.
 const MAX_KEPT_TOOL_RESULT_BYTES = 32 * 1024 * 1024;
+const MAX_KEPT_TOOL_CALL_STEPS = 32;
 // A request whose call never comes back for its answer stays until the session ends.
 const MAX_KEPT_APPROVAL_REQUESTS = 8;
 
 // Antigravity truncates long HTML arguments to a marked tail of at most 8,000 characters.
 const BOUNDED_TEXT_MARKER = "[Earlier output truncated]\n\n";
-const KEPT_HTML_END_LENGTH = 8_000;
+const KEPT_TEXT_END_LENGTH = 8_000;
 
 interface KeptHtmlRender {
   readonly path: string | undefined;
@@ -47,6 +48,8 @@ interface KeptHtmlRender {
 interface KeptToolResult {
   readonly toolName: string;
   readonly inputHash: string;
+  /** How a message too long for Antigravity ends. */
+  readonly messageEnd?: string | undefined;
   readonly outputJson: string;
   readonly output: Record<string, unknown>;
 }
@@ -194,6 +197,17 @@ export class McpProviderSessions extends Context.Service<
       reported?: Record<string, unknown>,
     ) => Effect.Effect<Record<string, unknown> | undefined>;
     readonly clearToolResults: (threadId: ThreadId) => Effect.Effect<void>;
+    // The model writes all calls of a step before it sees the result of any. An adapter that knows
+    // the step a call is from says so, by the id the provider's client sends along with the call.
+    readonly recordToolCallStep: (
+      threadId: ThreadId,
+      toolCallId: string,
+      step: string,
+    ) => Effect.Effect<void>;
+    readonly toolCallStep: (
+      threadId: ThreadId,
+      toolCallId: string,
+    ) => Effect.Effect<string | undefined>;
     // The provider's client hands an adapter a server name and the message. This is how the
     // adapter learns a request is T3's own, and what it names, from T3 itself: kept from when
     // T3 asks until it has the answer. Recording returns the request's own id, and only that id
@@ -285,6 +299,9 @@ const matchingPageIndex = (kept: ReadonlyArray<KeptHtmlRender>, input: PageInput
   return matches.length === 1 ? matches[0]! : -1;
 };
 
+const messageOf = (input: unknown): string | undefined =>
+  Predicate.isObject(input) && typeof input.message === "string" ? input.message : undefined;
+
 const matchingToolResultIndex = (
   kept: ReadonlyArray<KeptToolResult>,
   toolName: string,
@@ -304,7 +321,14 @@ const matchingToolResultIndex = (
   const matches = kept.flatMap((entry, index) =>
     entry.toolName === toolName && entry.inputHash === inputHash ? [index] : [],
   );
-  if (matches.length === 0) return -1;
+  if (matches.length === 0) {
+    const message = messageOf(input);
+    if (!message?.startsWith(BOUNDED_TEXT_MARKER)) return -1;
+    const end = message.slice(BOUNDED_TEXT_MARKER.length);
+    return kept.findIndex(
+      (entry) => entry.toolName === toolName && entry.messageEnd?.endsWith(end) === true,
+    );
+  }
   if (matches.length === 1) return matches[0]!;
   // Identical outputs (e.g. repeated send_to_user calls) are interchangeable; differing outputs
   // (e.g. parallel identical-input delegate_task calls) stay unclaimed to avoid misattribution.
@@ -344,6 +368,7 @@ interface ThreadStoreState {
   readonly htmlRenders: ReadonlyMap<ThreadId, ReadonlyArray<KeptHtmlRender>>;
   readonly toolResultState: ToolResultState;
   readonly approvalRequests: ReadonlyMap<ThreadId, ReadonlyArray<KeptApprovalRequest>>;
+  readonly toolCallSteps: ReadonlyMap<ThreadId, ReadonlyArray<readonly [id: string, step: string]>>;
 }
 
 const make = Effect.gen(function* () {
@@ -394,6 +419,7 @@ const make = Effect.gen(function* () {
     htmlRenders: new Map(),
     toolResultState: { entries: new Map(), epochs: new Map() },
     approvalRequests: new Map(),
+    toolCallSteps: new Map(),
   });
   const approvalRequestsShownBy = yield* Ref.make<ReadonlySet<ProviderInstanceId>>(new Set());
   const toolResultImagesRecoveredBy = yield* Ref.make<ReadonlySet<ProviderInstanceId>>(new Set());
@@ -552,6 +578,7 @@ const make = Effect.gen(function* () {
           htmlRenders: withoutThread(current.htmlRenders, config.threadId),
           toolResultState: clearThreadToolResults(current.toolResultState, config.threadId),
           approvalRequests: withoutThread(current.approvalRequests, config.threadId),
+          toolCallSteps: withoutThread(current.toolCallSteps, config.threadId),
         };
       });
     }),
@@ -564,6 +591,7 @@ const make = Effect.gen(function* () {
         htmlRenders: withoutThread(current.htmlRenders, threadId),
         toolResultState: clearThreadToolResults(current.toolResultState, threadId),
         approvalRequests: withoutThread(current.approvalRequests, threadId),
+        toolCallSteps: withoutThread(current.toolCallSteps, threadId),
       }));
     }),
     recordHtmlRender: Effect.fn("McpProviderSessions.recordHtmlRender")(
@@ -581,7 +609,7 @@ const make = Effect.gen(function* () {
                 htmlLength: input.html.length,
                 htmlHash: hashText(input.html),
                 // Copy the tail so its backing storage cannot retain the entire HTML string.
-                htmlEnd: Buffer.from(input.html.slice(-KEPT_HTML_END_LENGTH), "utf16le").toString(
+                htmlEnd: Buffer.from(input.html.slice(-KEPT_TEXT_END_LENGTH), "utf16le").toString(
                   "utf16le",
                 ),
                 reference,
@@ -620,9 +648,14 @@ const make = Effect.gen(function* () {
       function (threadId, toolName, input, output, options) {
         const providerSessionId = options?.providerSessionId;
         const canonicalTool = resolveT3McpToolId(toolName) ?? toolName;
+        const message = messageOf(input);
         const entry: KeptToolResult = {
           toolName: canonicalTool,
           inputHash: hashToolInput(input),
+          messageEnd:
+            message !== undefined && message.length > KEPT_TEXT_END_LENGTH
+              ? message.slice(-KEPT_TEXT_END_LENGTH)
+              : undefined,
           outputJson: stableStringify(output),
           output,
         };
@@ -675,6 +708,26 @@ const make = Effect.gen(function* () {
         ...current,
         toolResultState: clearThreadToolResults(current.toolResultState, threadId),
       }));
+    }),
+    recordToolCallStep: Effect.fn("McpProviderSessions.recordToolCallStep")(
+      function (threadId, toolCallId, step) {
+        return Ref.update(store, (current) => ({
+          ...current,
+          toolCallSteps: new Map(current.toolCallSteps).set(
+            threadId,
+            [...(current.toolCallSteps.get(threadId) ?? []), [toolCallId, step] as const].slice(
+              -MAX_KEPT_TOOL_CALL_STEPS,
+            ),
+          ),
+        }));
+      },
+    ),
+    toolCallStep: Effect.fn("McpProviderSessions.toolCallStep")(function (threadId, toolCallId) {
+      return Ref.get(store).pipe(
+        Effect.map(
+          (current) => current.toolCallSteps.get(threadId)?.find(([id]) => id === toolCallId)?.[1],
+        ),
+      );
     }),
     recordApprovalRequest: Effect.fn("McpProviderSessions.recordApprovalRequest")(
       function (threadId, request) {

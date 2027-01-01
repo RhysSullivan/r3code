@@ -609,7 +609,9 @@ export interface AcpAdapterFlavor {
   /** The agent may run another model than session/new reports, so the model is always written. */
   readonly alwaysSetModel?: boolean;
   /** Values the client shows for options a new session's selection leaves unset. */
-  readonly unsetOptionDefaults?: Effect.Effect<NonNullable<ModelSelection["options"]>>;
+  readonly unsetOptionDefaults?: (
+    model: string,
+  ) => Effect.Effect<NonNullable<ModelSelection["options"]>>;
   /**
    * The agent advertises its model option only after `session/new` returns
    * (Kiro sends it in a `config_option_update`), so in-session model switching
@@ -851,7 +853,22 @@ export interface AcpAdapterFlavor {
    */
   readonly postSettleCommandHold?: {
     readonly timeout: Duration.Input;
+    /** Optional upper bound when a provider can prove the command process is still alive. */
+    readonly maxTimeout?: Duration.Input;
+    /** How often to recheck a still-live command after the initial quiet hold. */
+    readonly processPollInterval?: Duration.Input;
     readonly isCommand: (toolCall: AcpToolCallState) => boolean;
+    /** Captures command processes when the tool first appears. */
+    readonly prepareCommand?: (
+      runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+      toolCall: AcpToolCallState,
+    ) => Effect.Effect<unknown | undefined>;
+    /** true means alive, false means gone, undefined means it could not be matched safely. */
+    readonly isCommandAlive?: (
+      runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+      toolCall: AcpToolCallState,
+      state: unknown,
+    ) => Effect.Effect<boolean | undefined>;
   };
   readonly deferFinalizeForBackgroundWork?: AcpNegotiatedFlag;
   /**
@@ -2180,6 +2197,7 @@ interface ActiveAcpTurn {
   readonly stoppedAwaitingApprovalToolCallIds: Set<string>;
   readonly toolUpdatesSkipped: Map<string, number>;
   readonly toolStartedAt: Map<string, DateTime.Utc>;
+  readonly toolProcessStates: Map<string, unknown>;
   /** Running command rows. `streaming` ones hold output the stored row does not have yet. */
   readonly liveCommandRows: Map<string, "stored" | "streaming">;
   /** Characters of tool output that arrived since the tool's row was stored; see `holdsOutput`. */
@@ -3177,7 +3195,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         // Client terminals run with server privileges; apply turn policy and prior user approvals.
         const clientPolicyGrants = makeAcpClientPolicyGrants();
         let latestRuntimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy = input.runtimePolicy;
-        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterStreamEvent>();
         const activeTurn = yield* Ref.make<ActiveAcpTurn | null>(null);
         const promptSuggestionsEnabled = input.promptSuggestions ?? Effect.succeed(false);
         // Agents read client capabilities once at initialize, so the setting reaches new sessions.
@@ -7191,6 +7209,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           };
           const startedAt = context.toolStartedAt.get(toolCall.toolCallId) ?? now;
           context.toolStartedAt.set(toolCall.toolCallId, startedAt);
+          if (
+            context.toolProcessStates.has(toolCall.toolCallId) === false &&
+            flavor.postSettleCommandHold?.prepareCommand !== undefined &&
+            flavor.postSettleCommandHold.isCommand(toolCall)
+          ) {
+            const state = yield* flavor.postSettleCommandHold.prepareCommand(runtime, toolCall);
+            context.toolProcessStates.set(toolCall.toolCallId, state);
+          }
           const completedAt = completedAtForStatus(status, now);
           const title = toolCall.title ?? null;
           yield* emitProviderEvent({
@@ -7935,6 +7961,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             providerThreadId: route.providerThreadId,
             driver,
             detail: null,
+            sendFence: (fence) => Queue.offer(events, fence),
             ...(notification === null ? {} : { notification }),
             clearIfCurrent,
             onRunEndedWithoutStarting: clearIfCurrent,
@@ -10610,7 +10637,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         });
 
         // Read before the session exists: its own config updates replace what the client showed.
-        const unsetOptionDefaults = yield* flavor.unsetOptionDefaults ?? Effect.succeed([]);
+        const unsetOptionDefaults = yield* (
+          flavor.unsetOptionDefaults?.(input.modelSelection.model) ?? Effect.succeed([])
+        );
         const initialStart = yield* Effect.result(
           startAcpRuntime(input.threadId, input.initialNativeThreadId),
         );
@@ -10673,6 +10702,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           negotiatedImage:
             started.initializeResult.agentCapabilities?.promptCapabilities?.image === true,
         });
+        const imagesNotShown =
+          supportsImagePrompts || flavor.buildAttachmentPrompt !== undefined
+            ? undefined
+            : "this agent does not take images";
 
         const activateSession = Effect.fnUntraced(function* (
           sessionId: string,
@@ -11757,6 +11790,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const hold = flavor.postSettleCommandHold;
           if (hold === undefined) return;
           const timeoutMillis = Duration.toMillis(hold.timeout);
+          const maxTimeoutMillis = Duration.toMillis(hold.maxTimeout ?? hold.timeout);
+          let processCheckedAt = 0;
           while (true) {
             const awaited = yield* Ref.get(detachedAwaitedToolIds);
             const watched = toolCallIds.flatMap((toolCallId) => {
@@ -11767,8 +11802,44 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             const now = yield* Clock.currentTimeMillis;
             const remaining =
               Math.min(...watched.map(({ progressAt }) => progressAt)) + timeoutMillis - now;
+            const pollMillis = Duration.toMillis(hold.processPollInterval ?? hold.timeout);
+            const processDue =
+              hold.isCommandAlive !== undefined && now >= processCheckedAt + pollMillis;
+            if (processDue) {
+              processCheckedAt = now;
+              const owners = yield* Ref.get(detachedUnawaitedTools);
+              const states = yield* Effect.forEach(
+                watched,
+                ({ toolCallId }) => {
+                  const owner = owners.get(toolCallId);
+                  const tool = owner?.tools.get(toolCallId);
+                  return owner === undefined || tool === undefined || runtime === undefined
+                    ? Effect.undefined
+                    : hold.isCommandAlive!(runtime, tool, owner.toolProcessStates.get(toolCallId));
+                },
+                { concurrency: "unbounded" },
+              );
+              const alive = states.some((state) => state === true);
+              const gone = states.length > 0 && states.every((state) => state === false);
+              const startedAt = Math.min(
+                ...watched.map(({ toolCallId }) => {
+                  const owner = owners.get(toolCallId);
+                  return owner === undefined
+                    ? now
+                    : DateTime.toEpochMillis(
+                        owner.toolStartedAt.get(toolCallId) ?? owner.startedAt,
+                      );
+                }),
+              );
+              if (alive && now - startedAt < maxTimeoutMillis) continue;
+              if (gone) processCheckedAt = now;
+              else if (remaining > 0) {
+                yield* Effect.sleep(Duration.millis(Math.min(remaining, pollMillis)));
+                continue;
+              }
+            }
             if (remaining > 0) {
-              yield* Effect.sleep(Duration.millis(remaining));
+              yield* Effect.sleep(Duration.millis(Math.min(remaining, pollMillis)));
               continue;
             }
             const released = new Set(
@@ -12043,33 +12114,107 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             if (hold === undefined) return;
             if (!context.promptSettled || context.finalized) return;
             const timeoutMillis = Duration.toMillis(hold.timeout);
+            const maxTimeoutMillis = Duration.toMillis(hold.maxTimeout ?? hold.timeout);
             const isRunningCommand = (tool: AcpToolCallState) =>
               toolStatus(tool.status) === "running" && hold.isCommand(tool);
             let quietSince = yield* Clock.currentTimeMillis;
+            let processCheckedAt = quietSince;
             // Armed even without a command yet: a pending reply can still start one.
             yield* Effect.gen(function* () {
               while (!context.finalized) {
                 quietSince = Math.max(quietSince, context.lastProgressAt);
                 const now = yield* Clock.currentTimeMillis;
-                const remaining = quietSince + timeoutMillis - now;
-                if (remaining > 0) {
-                  yield* Effect.sleep(Duration.millis(remaining));
+                const runningCommands = [...context.tools.values()].filter(isRunningCommand);
+                const canCheckProcess =
+                  runningCommands.length > 0 &&
+                  !hasDeferredBackgroundWork(context, isRunningCommand) &&
+                  hold.isCommandAlive !== undefined &&
+                  runtime !== undefined;
+                const quietDueAt = quietSince + timeoutMillis;
+                const processDueAt =
+                  processCheckedAt + Duration.toMillis(hold.processPollInterval ?? hold.timeout);
+                const dueAt = canCheckProcess ? Math.min(quietDueAt, processDueAt) : quietDueAt;
+                if (now < dueAt) {
+                  yield* Effect.sleep(Duration.millis(dueAt - now));
                   continue;
                 }
+                const quietDue = now >= quietDueAt;
+                const processDue = canCheckProcess && now >= processDueAt;
                 if (
-                  context.tools.values().some(isRunningCommand) &&
+                  runningCommands.length > 0 &&
                   !hasDeferredBackgroundWork(context, isRunningCommand)
                 ) {
-                  // No longer waited on, but still running: detach it so its runtime survives.
-                  for (const tool of context.tools.values()) {
-                    if (!isRunningCommand(tool)) continue;
-                    context.unawaitedToolCallIds.add(tool.toolCallId);
-                    holdExpiredCommandIds.add(tool.toolCallId);
+                  let processState: boolean | undefined;
+                  if (processDue) {
+                    processCheckedAt = now;
+                    processState = yield* Effect.forEach(
+                      runningCommands,
+                      (tool) =>
+                        hold.isCommandAlive!(
+                          runtime!,
+                          tool,
+                          context.toolProcessStates.get(tool.toolCallId),
+                        ),
+                      { concurrency: "unbounded" },
+                    ).pipe(
+                      Effect.map((states) =>
+                        states.every((state) => state === false)
+                          ? false
+                          : states.some((state) => state === true)
+                            ? true
+                            : undefined,
+                      ),
+                    );
+                    if (
+                      processState === true &&
+                      now -
+                        Math.min(
+                          ...runningCommands.map((tool) =>
+                            DateTime.toEpochMillis(
+                              context.toolStartedAt.get(tool.toolCallId) ?? context.startedAt,
+                            ),
+                          ),
+                        ) <
+                        maxTimeoutMillis
+                    ) {
+                      quietSince = now;
+                      continue;
+                    }
+                    const startedAt = Math.min(
+                      ...runningCommands.map((tool) =>
+                        DateTime.toEpochMillis(
+                          context.toolStartedAt.get(tool.toolCallId) ?? context.startedAt,
+                        ),
+                      ),
+                    );
+                    if (processState === true && now - startedAt >= maxTimeoutMillis) {
+                      for (const tool of runningCommands) {
+                        context.unawaitedToolCallIds.add(tool.toolCallId);
+                        holdExpiredCommandIds.add(tool.toolCallId);
+                      }
+                      yield* finalizeTurn(context, context.promptSettledStatus ?? "completed");
+                      return;
+                    }
+                    if (processState === false) {
+                      yield* finalizeTurn(context, context.promptSettledStatus ?? "completed");
+                      return;
+                    }
+                    if (!quietDue) continue;
                   }
-                  yield* finalizeTurn(context, context.promptSettledStatus ?? "completed");
-                  return;
+                  if (quietDue) {
+                    // No longer waited on, or safely matched process is gone. Detach only when
+                    // the provider cannot prove the command ended, preserving the old fallback.
+                    if (processState === undefined || processState === true) {
+                      for (const tool of runningCommands) {
+                        context.unawaitedToolCallIds.add(tool.toolCallId);
+                        holdExpiredCommandIds.add(tool.toolCallId);
+                      }
+                    }
+                    yield* finalizeTurn(context, context.promptSettledStatus ?? "completed");
+                    return;
+                  }
+                  continue;
                 }
-                // Something else still holds the turn; count silence again once it clears.
                 quietSince = now;
               }
             }).pipe(Effect.forkIn(sessionScope), Effect.asVoid);
@@ -12376,9 +12521,10 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         ) {
           const mcpSession = yield* mcpSessions.read(turnInput.threadId);
           const toolExposure = mcpToolExposureMode(flavor.deferMcpTools);
+          const captain = McpProviderSession.isCaptainSession(mcpSession);
           const instructionState = {
             interactionMode: turnInput.runtimePolicy.interactionMode,
-            hasT3Mcp: mcpSession !== undefined,
+            hasT3Mcp: mcpSession !== undefined && !captain,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
             hasBrowserTools: mcpSession?.capabilities?.has("preview") === true,
             ...(toolExposure === undefined ? {} : { toolExposure }),
@@ -12403,6 +12549,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             attachments: turnInput.message.attachments,
             resolveAttachmentPath: host.resolveAttachmentPath,
             resolveExtractedTextPath: host.resolveExtractedTextPath,
+            imagesNotShown,
           });
           // A name with a second slash reads as a path unless the session advertises it.
           const firstWord = /^\/(\S+)/u.exec(userText.trimStart())?.[1]?.toLowerCase();
@@ -12447,14 +12594,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           );
           const runtimeInstructions = buildRuntimeInstructions({
             agentFeedback: instructionState.hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
+            groupChats: instructionState.hasT3Mcp && turnInput.groupChats === true,
             harness: flavor.runtimeHarness ?? driver,
             model: turnInput.modelSelection.model,
             reasoningEffort:
               thoughtLevel?.type === "select" ? thoughtLevel.currentValue : undefined,
             runtimePolicy: turnInput.runtimePolicy,
             pullRequestLinking:
-              sessionSetup === null ||
-              flavor.sessionCarriesPullRequestLinking?.(sessionSetup.initializeResult) !== true,
+              !captain &&
+              (sessionSetup === null ||
+                flavor.sessionCarriesPullRequestLinking?.(sessionSetup.initializeResult) !== true),
           });
           const runtimeInstructionsDigest = runtimeInstructionDigest(runtimeInstructions);
           // The agent keeps its own history, so resend only after compaction or when the text changes.
@@ -13236,6 +13385,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               stoppedAwaitingApprovalToolCallIds: new Set(),
               toolUpdatesSkipped: new Map(),
               toolStartedAt: new Map(),
+              toolProcessStates: new Map(),
               liveCommandRows: new Map(),
               heldOutput: new Map(),
               subagents: new Map(),
@@ -13559,6 +13709,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                     cause,
                     // The prompt is sent from a forked fiber, and its failures settle the turn
                     // instead of reaching here, so no prompt was sent when this fails.
+                    promptNotTaken: true,
                     ...(refusedWithSessionIntact(cause) ? { refusedBeforePrompt: true } : {}),
                   }),
               ),
@@ -13585,6 +13736,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             attachments: turnInput.message.attachments,
             resolveAttachmentPath: host.resolveAttachmentPath,
             resolveExtractedTextPath: host.resolveExtractedTextPath,
+            imagesNotShown,
           });
           const attachmentBlocks = yield* promptAttachmentBlocks(
             text,
@@ -14257,6 +14409,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 attachments: turnInput.message.attachments,
                 resolveAttachmentPath: host.resolveAttachmentPath,
                 resolveExtractedTextPath: host.resolveExtractedTextPath,
+                imagesNotShown,
               });
               const images = yield* imageAttachmentBlocks(turnInput.message.attachments);
               const isNativeSlashCommand = SLASH_COMMAND_PATTERN.test(

@@ -128,8 +128,13 @@ describe("preview stream control", () => {
       vi.advanceTimersByTime(500);
       const params = new URL(FakeSocket.current.url).searchParams;
       expect([params.get("maxWidth"), params.get("maxHeight")]).toEqual(["1600", "1200"]);
-      // Support is per connection.
-      expect(client.setFrameCap(1800, 1300)).toBe(false);
+      // Support is per connection, so a size from before its first message waits for that.
+      expect(client.setFrameCap(1800, 1300)).toBe(true);
+      expect(FakeSocket.current.sent).toEqual([]);
+      FakeSocket.current.message(JSON.stringify({ type: "frameCapSupported" }));
+      expect(FakeSocket.current.sent).toEqual([
+        '{"type":"frameCap","maxWidth":1800,"maxHeight":1300}',
+      ]);
       client.stop();
     } finally {
       vi.useRealTimers();

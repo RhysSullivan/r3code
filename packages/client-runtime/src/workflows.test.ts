@@ -145,7 +145,7 @@ describe("the list of runs", () => {
     expect(told({ status: "waiting", detail: "sleep night" })).toBe("Sleeping: Sleeping at night");
     expect(told({ status: "waiting", detail: "ci" })).toBe("Waiting: Waiting for ci");
     expect(told({ status: "waiting", detail: "approve" }, [question("a")])).toBe(
-      "Needs you: Asks: Ship?",
+      "Waiting: Asks: Ship?",
     );
     expect(told({ status: "paused", detail: "build: exit 1\n  at build.ts" })).toBe(
       "Paused: build: exit 1",
@@ -158,7 +158,7 @@ describe("the list of runs", () => {
     );
   });
 
-  it("says a run needs you while a run it invoked asks, whatever else it is at", () => {
+  it("says a run waits while a run it invoked asks, whatever else it is at", () => {
     const told = (fields: Partial<WorkflowRun>) => {
       const groups = groupWorkflowRuns(
         [],
@@ -172,9 +172,9 @@ describe("the list of runs", () => {
       return `${workflowRunState(parent).word}: ${workflowRunNow(parent)}`;
     };
     for (const detail of ["agent review", "sleep night", "queue builders"]) {
-      expect(told({ status: "waiting", detail })).toBe("Needs you: child: Asks: Ship?");
+      expect(told({ status: "waiting", detail })).toBe("Waiting: child: Asks: Ship?");
     }
-    expect(told({ status: "running" })).toBe("Needs you: child: Asks: Ship?");
+    expect(told({ status: "running" })).toBe("Waiting: child: Asks: Ship?");
   });
 
   it("sorts runs into what waits on a person, what is under way, and everything", () => {

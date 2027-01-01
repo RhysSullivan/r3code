@@ -32,10 +32,7 @@ import {
   type RunStopPresentation,
   type UsageLimitNoticeRows,
 } from "./threadExecution.ts";
-import {
-  deriveThreadCheckpointSummaries,
-  type ThreadCheckpointSummary,
-} from "./threadCheckpoints.ts";
+import { latestThreadCheckpointTime } from "./threadCheckpoints.ts";
 import type {
   EnvironmentThread,
   EnvironmentThreadOutline,
@@ -67,7 +64,6 @@ const EMPTY_VISIBLE_TURN_ITEMS: OrchestrationV2ThreadProjection["visibleTurnItem
 );
 const EMPTY_THREAD_STRUCTURE_TURN_ITEMS: ReadonlyArray<ThreadStructureVisibleTurnItem> =
   Object.freeze([]);
-const EMPTY_CHECKPOINT_SUMMARIES: ReadonlyArray<ThreadCheckpointSummary> = Object.freeze([]);
 
 /**
  * Changes when the agent may have changed the workspace, so file views and host images refresh.
@@ -154,6 +150,9 @@ function queueWorkflowStatesEqual(
   return (
     left.activeRun === right.activeRun &&
     left.isHeld === right.isHeld &&
+    left.wait?.reason === right.wait?.reason &&
+    left.wait?.sinceMs === right.wait?.sinceMs &&
+    left.wait?.looksSent === right.wait?.looksSent &&
     left.canSendNow === right.canSendNow &&
     left.canPromoteToSteer === right.canPromoteToSteer &&
     left.promoteSkipsCompaction === right.promoteSkipsCompaction &&
@@ -162,6 +161,7 @@ function queueWorkflowStatesEqual(
       (queued, index) =>
         queued.run === right.queuedRuns[index]!.run &&
         queued.stopBlocksPromotion === right.queuedRuns[index]!.stopBlocksPromotion &&
+        queued.looksSent === right.queuedRuns[index]!.looksSent &&
         queued.message === right.queuedRuns[index]!.message,
     )
   );
@@ -663,7 +663,7 @@ export function makeRunStopSelector() {
 
 /** @public */
 export function makeQueuedCountSelector() {
-  let previous: Pick<OrchestrationV2ThreadProjection, "runs" | "messages"> | null = null;
+  let previous: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages"> | null = null;
   let count = 0;
   return (state: EnvironmentThreadState): number => {
     const projection = Option.getOrNull(state.data);
@@ -673,14 +673,15 @@ export function makeQueuedCountSelector() {
     } else if (
       previous === null ||
       projection.runs !== previous.runs ||
+      (projection.thread.captain == null) !== (previous.thread.captain == null) ||
       (projection.messages !== previous.messages &&
         !isNonWorkflowMessageReplacement(previous.messages, projection.messages, null))
     ) {
-      const { runs, messages } = projection;
-      previous = { runs, messages };
+      const { thread, runs, messages } = projection;
+      previous = { thread, runs, messages };
       count = getUserQueuedThreadRuns(previous).length;
     } else if (projection.messages !== previous.messages) {
-      previous = { runs: projection.runs, messages: projection.messages };
+      previous = { ...previous, messages: projection.messages };
     }
     return count;
   };
@@ -716,39 +717,6 @@ function makeWorkflowAgentCountsSelector() {
       subagents = source.subagents;
       const next = deriveWorkflowAgentCounts(subagents);
       if (changedWorkflowAgents(value, next).size > 0) value = next;
-    }
-    return value;
-  };
-}
-
-/** @public */
-export function makeCheckpointSummariesSelector() {
-  let previous: Pick<ThreadStructure, "checkpoints" | "checkpointScopes" | "messages"> | null =
-    null;
-  let value = EMPTY_CHECKPOINT_SUMMARIES;
-  return (
-    projection: Pick<ThreadStructure, "checkpoints" | "checkpointScopes" | "messages"> | null,
-  ): ReadonlyArray<ThreadCheckpointSummary> => {
-    if (projection === null) {
-      previous = null;
-      value = EMPTY_CHECKPOINT_SUMMARIES;
-    } else if (
-      projection.checkpoints !== previous?.checkpoints ||
-      projection.checkpointScopes !== previous?.checkpointScopes ||
-      projection.messages !== previous?.messages
-    ) {
-      const { checkpoints, checkpointScopes, messages } = projection;
-      const next = deriveThreadCheckpointSummaries({ checkpoints, checkpointScopes, messages });
-      // The same checkpoints give the same summaries; messages only pick each assistant message.
-      if (
-        checkpoints !== previous?.checkpoints ||
-        checkpointScopes !== previous?.checkpointScopes ||
-        next.some(
-          (summary, index) => summary.assistantMessageId !== value[index]?.assistantMessageId,
-        )
-      )
-        value = next;
-      previous = { checkpoints, checkpointScopes, messages };
     }
     return value;
   };
@@ -1062,9 +1030,9 @@ export function createEnvironmentThreadDetailAtoms<E>(
       Atom.withLabel(`environment-thread-workflow-agent-counts:${key}`),
     );
   });
-  const checkpointSummariesAtomFamily = structureFamily(
-    "environment-thread-checkpoint-summaries",
-    makeCheckpointSummariesSelector,
+  const latestCheckpointTimeAtomFamily = structureFamily(
+    "environment-thread-latest-checkpoint-time",
+    () => latestThreadCheckpointTime,
   );
 
   const lastVisitedAtAtomFamily = Atom.family((key: string) =>
@@ -1131,7 +1099,7 @@ export function createEnvironmentThreadDetailAtoms<E>(
     Atom.make((get) =>
       deriveWorkspaceMutationId(
         get(quietVisibleTurnItemsAtomFamily(key)),
-        get(checkpointSummariesAtomFamily(key)).at(-1)?.completedAt ?? null,
+        get(latestCheckpointTimeAtomFamily(key)),
       ),
     ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-workspace-mutation-id:${key}`)),
   );
@@ -1149,8 +1117,6 @@ export function createEnvironmentThreadDetailAtoms<E>(
     subagentsSourceAtom: (ref: ScopedThreadRef) => subagentsSourceAtomFamily(threadKey(ref)),
     workflowAgentCountsAtom: (ref: ScopedThreadRef) =>
       workflowAgentCountsAtomFamily(threadKey(ref)),
-    checkpointSummariesAtom: (ref: ScopedThreadRef) =>
-      checkpointSummariesAtomFamily(threadKey(ref)),
     stateAtom: (ref: ScopedThreadRef) => threadStateValueAtomFamily(threadKey(ref)),
     threadAtom: (ref: ScopedThreadRef) => threadAtomFamily(threadKey(ref)),
     latestForkTargetAtom: (ref: ScopedThreadRef | null) =>

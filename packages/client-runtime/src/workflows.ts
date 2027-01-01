@@ -423,7 +423,7 @@ export function workflowRunState(
 } {
   const { run } = node;
   const input = {
-    word: resolve(msg({ context: "workflow run status: it waits on a person" })`Needs you`),
+    word: resolve(msg({ context: "workflow run status: it waits on a person" })`Waiting`),
     tone: "input",
   } as const;
   const working = {

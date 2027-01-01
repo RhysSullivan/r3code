@@ -491,7 +491,8 @@ export function getThreadListOrderedSection(input: {
 export type ThreadListVariant = "card" | "slim" | "folder";
 export type ProjectFolderDot = "attention" | "failed" | "unread" | "working";
 
-export const PROJECT_FOLDER_PREVIEW_COUNT = 6;
+/** Our fork: an open folder lists every thread, so upstream's "Show more" row never appears. */
+export const PROJECT_FOLDER_PREVIEW_COUNT = Infinity;
 
 export interface ThreadListProjectFolders {
   readonly groups: ReadonlyArray<{
@@ -536,6 +537,14 @@ export function resolveProjectFolderDot(
   }
   return hasFailed ? "failed" : hasWorking ? "working" : hasUnread ? "unread" : null;
 }
+
+/** The most urgent state among the threads that are neither snoozed nor settled. */
+export const openThreadsDot = (threads: ReadonlyArray<EnvironmentThreadShell>, now: string) =>
+  resolveProjectFolderDot(
+    filterVisibleThreadListThreads(threads).filter(
+      (thread) => thread.settledOverride !== "settled" && !effectiveSnoozed(thread, { now }),
+    ),
+  );
 
 /** Group active threads into boring-mode project folders and slice each folder's preview. */
 function buildProjectFolderSections(input: {
@@ -1296,6 +1305,11 @@ export function buildThreadListItems(input: {
   readonly inboxReturnAt?: (thread: EnvironmentThreadShell) => number | undefined;
   readonly snoozedShelfExpanded?: boolean;
   readonly settledShelfExpanded?: boolean;
+  /**
+   * Snoozed and settled threads stand in place of the others while true, and are left out while
+   * false. Leave it out to list them as shelves below.
+   */
+  readonly putAway?: boolean;
   readonly selectedThreadKey?: string | null;
   readonly queuedThreadKeys?: ReadonlySet<string>;
   /** Whether the shelf may list a settled row yet; older settled rows load in pages. */
@@ -1411,8 +1425,8 @@ export function buildThreadListItems(input: {
     snoozedThreads: partition.snoozedThreads,
     settledThreads: partition.settledThreads,
     workingShelfExpanded: input.workingShelfExpanded === true,
-    snoozedShelfExpanded: input.snoozedShelfExpanded === true,
-    settledShelfExpanded: input.settledShelfExpanded !== false,
+    snoozedShelfExpanded: input.putAway ?? input.snoozedShelfExpanded === true,
+    settledShelfExpanded: input.putAway ?? input.settledShelfExpanded !== false,
     workingRouteThreadKey: selectedThreadKey,
     parkedRouteThreadKey: selectedThreadKey,
     settledLimit: input.settledLimit ?? Number.POSITIVE_INFINITY,
@@ -1420,6 +1434,9 @@ export function buildThreadListItems(input: {
     unloadedSettledCount: input.unloadedSettledCount,
   });
 
+  const hasPutAway = shelves.snoozedCount + shelves.settledCount > 0;
+  const listsOthers = input.putAway !== true || !hasPutAway;
+  const listsPutAway = input.putAway !== false;
   const items: ThreadListItem[] = [];
   const groupHeadings: ThreadListGroupHeadingPlacement[] = [];
   const groupIcons = threadGroupIcons(input.threads);
@@ -1457,9 +1474,13 @@ export function buildThreadListItems(input: {
       });
     }
   };
-  push("pinned", orderedPinned, { variant: "card", snoozed: false, pinned: true });
+  if (listsOthers) {
+    push("pinned", orderedPinned, { variant: "card", snoozed: false, pinned: true });
+  }
   let folders: ThreadListProjectFolder[] | null = null;
-  if (projectFolders !== null) {
+  if (!listsOthers) {
+    // Nothing of them is in the list.
+  } else if (projectFolders !== null) {
     const built = buildProjectFolderSections({
       projectFolders,
       activeThreads: orderedActive,
@@ -1471,27 +1492,33 @@ export function buildThreadListItems(input: {
   } else {
     push("active", orderedActive, { variant: "card", snoozed: false, pinned: false });
   }
-  const workingShelfHeaderIndex = shelves.workingCount > 0 ? items.length : null;
-  push(
-    "working",
-    shelves.visibleWorkingThreads,
-    { variant: "card", snoozed: false, pinned: false },
-    input.workingShelfExpanded ? partition.workingThreads : null,
-  );
-  const snoozedShelfHeaderIndex = shelves.snoozedCount > 0 ? items.length : null;
-  push(
-    "snoozed",
-    shelves.visibleSnoozedThreads,
-    { variant: "slim", snoozed: true, pinned: false },
-    input.snoozedShelfExpanded ? partition.snoozedThreads : null,
-  );
-  const settledShelfHeaderIndex = shelves.settledCount > 0 ? items.length : null;
-  push(
-    "settled",
-    shelves.renderedSettledThreads,
-    { variant: "slim", snoozed: false, pinned: false },
-    input.settledShelfExpanded !== false ? partition.settledThreads : null,
-  );
+  const workingShelfHeaderIndex = listsOthers && shelves.workingCount > 0 ? items.length : null;
+  if (listsOthers) {
+    push(
+      "working",
+      shelves.visibleWorkingThreads,
+      { variant: "card", snoozed: false, pinned: false },
+      input.workingShelfExpanded ? partition.workingThreads : null,
+    );
+  }
+  const snoozedShelfHeaderIndex = listsPutAway && shelves.snoozedCount > 0 ? items.length : null;
+  if (listsPutAway) {
+    push(
+      "snoozed",
+      shelves.visibleSnoozedThreads,
+      { variant: "slim", snoozed: true, pinned: false },
+      (input.putAway ?? input.snoozedShelfExpanded) ? partition.snoozedThreads : null,
+    );
+  }
+  const settledShelfHeaderIndex = listsPutAway && shelves.settledCount > 0 ? items.length : null;
+  if (listsPutAway) {
+    push(
+      "settled",
+      shelves.renderedSettledThreads,
+      { variant: "slim", snoozed: false, pinned: false },
+      (input.putAway ?? input.settledShelfExpanded) !== false ? partition.settledThreads : null,
+    );
+  }
   const last = items.at(-1);
   if (last) {
     items[items.length - 1] = { ...last, isLast: true };

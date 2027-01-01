@@ -49,7 +49,7 @@ export function cursorUsageResponseToLimits(
       if (usedPercent === undefined || !Number.isFinite(usedPercent)) continue;
       windows.push({
         id,
-        kind: "monthly",
+        kind: windowDurationMins === 7 * 24 * 60 ? "weekly" : "monthly",
         label,
         usedPercent: clampPercent(usedPercent),
         ...(resetsAt ? { resetsAt } : {}),

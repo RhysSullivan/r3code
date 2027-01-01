@@ -12,6 +12,7 @@ import { SecretProviderId } from "@t3tools/contracts/secretReference";
 import { DEFAULT_SERVER_SETTINGS, SecretProviderKind } from "@t3tools/contracts/settings";
 import { VcsProcessTimeoutError } from "@t3tools/contracts/vcs";
 import type * as SourceControlHost from "@t3tools/source-control-core/server/SourceControlHost";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as GitHubCredentials from "./GitHubCredentials.ts";
@@ -42,7 +43,7 @@ function harness(
   signedOut: ReadonlyArray<string> = [],
   tokens: Record<string, string> = {},
   activeLogin: string | null = "personal",
-  tokenFailure?: "timeout" | "--hostname" | "--user",
+  tokenFailure?: "timeout" | "keyring" | "--hostname" | "--user",
   loginAtDefaultLookup = activeLogin,
 ) {
   const calls: Array<ReadonlyArray<string>> = [];
@@ -108,7 +109,9 @@ function harness(
       };
     });
   const run: typeof answer = (input) =>
-    tokenFailure === "timeout" && input.args[0] === "auth"
+    input.args[0] === "auth" &&
+    (tokenFailure === "timeout" ||
+      (tokenFailure === "keyring" && input.env?.DBUS_SESSION_BUS_ADDRESS !== "unix:path=/dev/null"))
       ? Effect.sync(() => calls.push(input.args)).pipe(
           Effect.andThen(
             new VcsProcessTimeoutError({
@@ -318,6 +321,51 @@ describe("GitHubCredentials", () => {
       }).pipe(Effect.provide(layer));
     },
   );
+
+  it.effect(
+    "recovers a blocked Linux keyring lookup without switching the requested account",
+    () => {
+      const { layer } = harness(
+        { "github.com": { account: "work" } },
+        [],
+        {},
+        "personal",
+        "keyring",
+      );
+      return Effect.gen(function* () {
+        const credentials = yield* GitHubCredentials.GitHubCredentials;
+        const result = yield* credentials.get("github.com");
+        expect(result.account).toBe("work");
+        expect(Redacted.value(result.token)).toBe("token-for-work");
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.Environment, {
+          DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus",
+        }),
+      );
+    },
+  );
+
+  it.effect("keeps a timed-out pinned account when the file lookup has no credential", () => {
+    const { layer, calls } = harness(
+      { "github.com": { account: "work" } },
+      ["work"],
+      {},
+      "personal",
+      "keyring",
+    );
+    return Effect.gen(function* () {
+      const credentials = yield* GitHubCredentials.GitHubCredentials;
+      const error = yield* Effect.flip(credentials.get("github.com"));
+      expect(error._tag).toBe("GitHubCliTimeoutError");
+      expect(calls.map((args) => args.at(-1))).toEqual(["work", "work"]);
+    }).pipe(
+      Effect.provide(layer),
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provideService(HostProcess.Environment, {}),
+    );
+  });
 
   it.effect("remembers a gh that timed out, so the next readers do not each wait on it", () => {
     const { layer, calls } = harness({}, [], {}, "personal", "timeout");

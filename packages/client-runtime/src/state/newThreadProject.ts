@@ -1,4 +1,4 @@
-import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { isManagedDriverAllowed } from "@t3tools/contracts/managedPolicy";
 import { isProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ServerConfig, ServerProvider } from "@t3tools/contracts/server";
@@ -60,7 +60,7 @@ export function projectHasReadyProvider(
  * The checkout a new thread opens on when nobody picked a machine: `project`, unless its machine
  * has no ready provider and another of the group's `members` is on one that does.
  */
-export function selectProjectWithProvider<TProject extends EnvironmentProject>(
+function selectProjectWithProvider<TProject extends EnvironmentProject>(
   project: TProject,
   members: ReadonlyArray<TProject>,
   hasReadyProvider: (project: TProject) => boolean | null,
@@ -78,21 +78,82 @@ export function selectProjectWithProvider<TProject extends EnvironmentProject>(
   );
 }
 
-/** `selectProjectWithProvider` over the checkouts `settings` group with `project`. */
+/**
+ * The connected machines whose settings ask for new threads, in the order given. One where this
+ * client `canOperate` nothing is left out: no thread can start there.
+ */
+export const environmentsForNewThreads = (
+  connectedIds: ReadonlyArray<EnvironmentId>,
+  configs: ReadonlyMap<
+    EnvironmentId,
+    { readonly settings?: { readonly newThreadsStartHere?: boolean } }
+  >,
+  canOperate: (id: EnvironmentId) => boolean,
+): ReadonlyArray<EnvironmentId> =>
+  connectedIds.filter(
+    (id) => configs.get(id)?.settings?.newThreadsStartHere === true && canOperate(id),
+  );
+
+/**
+ * `project`, or the group's checkout on a machine of `startOn` that can start a thread; then as
+ * `selectProjectWithProvider`. A machine the user `picked` by hand for this draft beats `startOn`
+ * when it has the project.
+ */
+export function selectNewThreadProject<TProject extends EnvironmentProject>(
+  project: TProject,
+  members: ReadonlyArray<TProject>,
+  hasReadyProvider: (project: TProject) => boolean | null,
+  startOn: ReadonlyArray<EnvironmentId>,
+  picked: EnvironmentId | null = null,
+): TProject {
+  if (startOn.length > 0 && picked !== null) {
+    const kept =
+      project.environmentId === picked
+        ? project
+        : selectGroupDefaultProject(
+            members.filter(
+              (member) => member.environmentId === picked && isPickableProjectMember(member),
+            ),
+          );
+    if (kept) return kept;
+  }
+  const wanted =
+    startOn.length === 0 || startOn.includes(project.environmentId)
+      ? undefined
+      : selectGroupDefaultProject(
+          members.filter(
+            (member) =>
+              startOn.includes(member.environmentId) &&
+              isPickableProjectMember(member) &&
+              hasReadyProvider(member) === true,
+          ),
+        );
+  return wanted ?? selectProjectWithProvider(project, members, hasReadyProvider);
+}
+
+/** `selectNewThreadProject` over the checkouts `settings` group with `project`. */
 export function resolveNewThreadProject<TProject extends EnvironmentProject>(input: {
   readonly project: TProject;
   readonly projects: ReadonlyArray<TProject>;
   readonly settings: ProjectGroupingSettings;
   readonly hasReadyProvider: (project: TProject) => boolean | null;
+  /** From `environmentsForNewThreads`. */
+  readonly startOn: ReadonlyArray<EnvironmentId>;
+  /** The machine the user picked by hand for the draft this opens, if any. */
+  readonly picked?: EnvironmentId | null;
 }): TProject {
-  const { hasReadyProvider, project, projects, settings } = input;
-  if (hasReadyProvider(project) !== false) return project;
+  const { hasReadyProvider, picked = null, project, projects, settings, startOn } = input;
+  const stays =
+    startOn.length === 0 || (picked === null && startOn.includes(project.environmentId));
+  if (stays && hasReadyProvider(project) !== false) return project;
   const groupKey = deriveLogicalProjectKeyFromSettings(project, settings);
-  return selectProjectWithProvider(
+  return selectNewThreadProject(
     project,
     projects.filter(
       (candidate) => deriveLogicalProjectKeyFromSettings(candidate, settings) === groupKey,
     ),
     hasReadyProvider,
+    startOn,
+    picked,
   );
 }

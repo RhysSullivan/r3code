@@ -7,7 +7,11 @@ import { describe, expect, it } from "vite-plus/test";
 
 import type { EnvironmentProject } from "./models.ts";
 import { chooseLoadBalancedEnvironment } from "../load-balancing.ts";
-import { projectHasReadyProvider, resolveNewThreadProject } from "./newThreadProject.ts";
+import {
+  environmentsForNewThreads,
+  projectHasReadyProvider,
+  resolveNewThreadProject,
+} from "./newThreadProject.ts";
 import {
   buildProjectGroups,
   derivePhysicalProjectKey,
@@ -330,6 +334,7 @@ describe("buildProjectGroups", () => {
         project: local,
         projects: [local, remote],
         settings: settings("repository"),
+        startOn: [],
         hasReadyProvider: (project) =>
           project === local
             ? projectHasReadyProvider(true, { providers: [localProvider] }, project.id)
@@ -349,6 +354,55 @@ describe("buildProjectGroups", () => {
     expect(opensOn(checked)).toBe("remote");
     expect(opensOn({ ...checked, models: [model] })).toBe("remote");
     expect(opensOn({ ...checked, models: [model], modelsRetained: true })).toBe("local");
+  });
+
+  it("starts a new thread on a connected machine that asks for it and has the project", () => {
+    const wants = EnvironmentId.make("remote");
+    const local = makeProject("local", "/work/demo", { repositoryIdentity });
+    const remote = makeProject("remote", "/srv/demo", {
+      environmentId: wants,
+      repositoryIdentity,
+    });
+    const onlyLocal = makeProject("only-local", "/work/notes", { repositoryIdentity: null });
+    const opensOn = ({
+      asks = true,
+      connected = true,
+      ready = true,
+      operates = true,
+      from = local,
+      projects = [local, remote, onlyLocal],
+      picked = null as EnvironmentId | null,
+    } = {}) =>
+      resolveNewThreadProject({
+        project: from,
+        picked,
+        projects,
+        settings: settings("repository"),
+        startOn: environmentsForNewThreads(
+          connected ? [environmentId, wants] : [environmentId],
+          new Map([
+            [environmentId, { settings: { newThreadsStartHere: false } }],
+            [wants, { settings: { newThreadsStartHere: asks } }],
+          ]),
+          () => operates,
+        ),
+        hasReadyProvider: (project) => project.environmentId === environmentId || ready,
+      }).id;
+
+    expect(opensOn()).toBe("remote");
+    expect(opensOn({ from: remote })).toBe("remote");
+    // As before: off, away, without a provider, or without the project.
+    expect(opensOn({ asks: false })).toBe("local");
+    expect(opensOn({ connected: false })).toBe("local");
+    expect(opensOn({ ready: false })).toBe("local");
+    expect(opensOn({ operates: false })).toBe("local");
+    expect(opensOn({ from: onlyLocal })).toBe("only-local");
+    expect(opensOn({ projects: [local, onlyLocal] })).toBe("local");
+    // A machine picked by hand wins wherever it has the project.
+    expect(opensOn({ picked: environmentId })).toBe("local");
+    expect(opensOn({ picked: environmentId, from: remote })).toBe("local");
+    expect(opensOn({ picked: environmentId, projects: [remote], from: remote })).toBe("remote");
+    expect(opensOn({ picked: wants, asks: false })).toBe("local");
   });
 
   it("groups UNC checkouts against git's forward-slash UNC repository root", () => {

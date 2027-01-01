@@ -1,3 +1,4 @@
+import { isAgentGroupThread } from "@t3tools/contracts/agentGroups";
 import { ProjectId, type EnvironmentId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   foldSearchQuery,
@@ -127,10 +128,9 @@ export type ThreadListSectionSorters<T extends PartitionableThread> = ReturnType
 >;
 
 /**
- * Visible threads for a thread list: unarchived, not shown under a listed parent
- * (subagents, side chats, or delegated tasks in `delegatedUnderParent`), within
- * the optional environment/project scope, and without departed handoff copies
- * whose continuation is also listed.
+ * Threads a thread list shows: unarchived, in scope, not under a listed parent (subagents, side
+ * chats, `delegatedUnderParent`), and no handoff copy whose continuation is listed. Group chats
+ * have a section of their own.
  */
 export function filterVisibleThreadListThreads<T extends VisibleThreadListThread>(
   threads: readonly T[],
@@ -142,6 +142,7 @@ export function filterVisibleThreadListThreads<T extends VisibleThreadListThread
   const listed = threads.filter(
     (thread) =>
       thread.archivedAt === null &&
+      !isAgentGroupThread(thread.id) &&
       !isShownUnderParent(
         { environmentId: thread.environmentId, threadId: thread.id },
         thread.lineage,
@@ -182,6 +183,7 @@ export type PartitionableThread = Pick<
   | "environmentId"
   | "handoff"
   | "group"
+  | "captain"
   | "hasActionableProposedPlan"
   | "hasPendingApprovals"
   | "hasPendingUserInput"
@@ -209,6 +211,7 @@ export type PartitionableThread = Pick<
   | "activeOrderKey"
 > & {
   readonly source?: Pick<EnvironmentThreadShell["source"], "pendingRuntimeRequest">;
+  readonly delegatedFrom?: EnvironmentThreadShell["delegatedFrom"];
 };
 
 export interface PartitionThreadListInput<T extends PartitionableThread> {
@@ -249,6 +252,19 @@ export interface ThreadListPartition<T> {
   readonly searchableThreads: readonly T[];
   readonly nextSnoozeWakeAt: string | null;
 }
+
+/** A captain in a group brings the group along, so its members stay under their heading. */
+const captainsFirst = <T extends PartitionableThread>(
+  threads: readonly T[],
+  showsGroups: boolean,
+): readonly T[] => {
+  const captains = threads.filter((thread) => thread.captain);
+  if (captains.length === 0) return threads;
+  const groupIds = new Set(showsGroups ? captains.flatMap(({ group }) => group?.id ?? []) : []);
+  const leads = (thread: T) =>
+    Boolean(thread.captain) || (thread.group != null && groupIds.has(thread.group.id));
+  return [...threads.filter(leads), ...threads.filter((thread) => !leads(thread))];
+};
 
 export function partitionThreadList<T extends PartitionableThread>(
   input: PartitionThreadListInput<T>,
@@ -297,6 +313,8 @@ export function partitionThreadList<T extends PartitionableThread>(
         !isPinned &&
         workingShelfEnabled &&
         !thread.group &&
+        // A captain is always at work, and its row is where the user finds everything it runs.
+        !thread.captain &&
         checkWorking(thread),
     });
     pushToSection(ownSection, thread, pinned, active, working, snoozed, settled);
@@ -307,7 +325,7 @@ export function partitionThreadList<T extends PartitionableThread>(
     input.sortSections?.pinned(pinned) ?? sortPinnedThreadsByOrderKey(pinned),
   );
   // Project folders show flat rows, so hidden groups must not change send order.
-  const activeThreads = input.sortActiveBySend
+  const sortedActiveThreads = input.sortActiveBySend
     ? sortWorkingThreadsBySend(active)
     : adjacentGroupMembers(
         workingShelfEnabled
@@ -316,6 +334,7 @@ export function partitionThreadList<T extends PartitionableThread>(
               sortActiveThreadsByOrderKey(active, undefined, visibleThreads)),
         true,
       );
+  const activeThreads = captainsFirst(sortedActiveThreads, !input.sortActiveBySend);
   const workingThreads = adjacentGroupMembers(sortWorkingThreadsBySend(working), true);
   const snoozedByWake = sortSnoozedThreads(snoozed);
   const snoozedThreads = adjacentGroupMembers(snoozedByWake, true);

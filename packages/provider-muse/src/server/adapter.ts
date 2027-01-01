@@ -253,7 +253,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
         lastError: null,
       };
       const events = yield* Queue.unbounded<
-        ProviderAdapter.ProviderAdapterEvent,
+        ProviderAdapter.ProviderAdapterStreamEvent,
         ProviderAdapter.ProviderAdapterError | Cause.Done
       >();
       type Inbox =
@@ -1409,6 +1409,7 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
                 providerThreadId: thread.id,
                 driver: MUSE_PROVIDER,
                 detail: null,
+                sendFence: (fence) => Queue.offer(events, fence),
                 ...(notification ? { notification } : {}),
                 dispatchIfCurrent: (dispatch) =>
                   wake === held ? Effect.asSome(dispatch) : Effect.succeedNone,
@@ -2210,10 +2211,12 @@ export const makeMuseAdapter = Effect.fn("makeMuseAdapter")(function* (
                     text:
                       buildRuntimeInstructions({
                         agentFeedback: hasT3Mcp ? (turnInput.agentFeedback ?? "off") : "off",
+                        groupChats: hasT3Mcp && turnInput.groupChats === true,
                         harness: "Muse Code",
                         model: session.model ?? undefined,
                         reasoningEffort: effort,
                         runtimePolicy: turnInput.runtimePolicy,
+                        pullRequestLinking: turnInput.appThread.captain == null,
                       }) +
                       (hasBrowserTools ? `\n${T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()}\n` : ""),
                   },

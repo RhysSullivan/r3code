@@ -157,6 +157,10 @@ export function isProviderNativeImageAttachment(attachment: ChatAttachment): boo
   );
 }
 
+/** Tells the model it is missing an image, so it neither guesses nor overlooks it. */
+export const imageNotShownNote = (name: string, reason: string) =>
+  `[You cannot see the image "${name}": ${reason}. Do not guess what it shows. Open its saved file, or have an agent that can read files look at it.]`;
+
 export function hasWavHeader(bytes: Buffer, size: number): boolean {
   if (
     size <= 44 ||
@@ -178,6 +182,8 @@ export const providerMessageTextWithAttachmentPaths = Effect.fn(
   readonly resolveExtractedTextPath?:
     | ((path: string) => Effect.Effect<string | undefined>)
     | undefined;
+  /** Why this provider gets none of the images, when it does not. */
+  readonly imagesNotShown?: string | undefined;
 }) {
   let text = input.text;
   // The text-input budget must never hide the existence of an attachment.
@@ -192,6 +198,13 @@ export const providerMessageTextWithAttachmentPaths = Effect.fn(
         ? `[Attached ${attachment.type} "${attachment.name}" is unavailable: could not resolve a saved path for attachment '${attachment.id}'.]`
         : `[Attached ${attachment.type} "${attachment.name}" is saved at: ${path}${extracted ? ` (text extracted to: ${extracted})` : ""}]`;
     text = text ? `${text}\n\n${context}` : context;
+    if (!attachment.mimeType.toLowerCase().startsWith("image/")) continue;
+    const notShown = !isProviderSendTurnSupportedImageMimeType(attachment.mimeType)
+      ? `its format, ${attachment.mimeType}, cannot be shown to you`
+      : attachment.type === "image"
+        ? input.imagesNotShown
+        : undefined;
+    if (notShown !== undefined) text += `\n\n${imageNotShownNote(attachment.name, notShown)}`;
   }
 
   const truncationNotice =

@@ -335,6 +335,17 @@ export const ProviderAdapterEvent = Schema.Union([
 ]);
 export type ProviderAdapterEvent = typeof ProviderAdapterEvent.Type;
 
+/**
+ * Marks a place in an adapter's stream of events. `reached` runs once every run that reads them has
+ * processed what came before it, or has stopped reading. Text that a run holds back stays held.
+ */
+export interface ProviderAdapterEventsFence {
+  readonly type: "events.fence";
+  readonly reached: () => void;
+}
+/** What an adapter's stream carries. Only the events themselves are ever stored. */
+export type ProviderAdapterStreamEvent = ProviderAdapterEvent | ProviderAdapterEventsFence;
+
 export class ProviderAdapterCapabilitiesError extends Schema.TaggedError<ProviderAdapterCapabilitiesError>()(
   "ProviderAdapterCapabilitiesError",
   {
@@ -493,6 +504,11 @@ export class ProviderAdapterTurnStartError extends Schema.TaggedError<ProviderAd
     cause: Schema.optional(Schema.Defect()),
     /** The agent received no part of the turn, so context staged for it is still unsent. */
     refusedBeforePrompt: Schema.optional(Schema.Boolean),
+    /**
+     * The agent certainly did not take the prompt, so starting again repeats nothing. Without this
+     * nor `refusedBeforePrompt`, it may have: the request went out and nobody answered it.
+     */
+    promptNotTaken: Schema.optional(Schema.Boolean),
   },
 ) {
   override get message(): string {
@@ -682,6 +698,7 @@ export interface ProviderAdapterEnsureThreadInput {
 
 export interface ProviderAdapterTurnInput {
   readonly agentFeedback?: AgentFeedbackMode;
+  readonly groupChats?: boolean;
   readonly appThread: OrchestrationV2AppThread;
   readonly threadId: ThreadId;
   readonly runId: RunId;
@@ -804,8 +821,6 @@ export interface ProviderAdapterRollbackThreadInput {
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly target: ProviderAdapterRollbackTarget;
   readonly providerThreadTurns: ReadonlyArray<OrchestrationV2ProviderTurn>;
-  /** Whether files are restored next, which background work left running could overwrite. */
-  readonly restoreFiles?: boolean;
 }
 
 export interface ProviderAdapterForkThreadInput {
@@ -840,7 +855,8 @@ export interface ProviderAdapterPreparedCompaction {
 }
 
 export interface ProviderAdapterEventSubscription {
-  readonly events: Stream.Stream<ProviderAdapterEvent, ProviderAdapterError>;
+  readonly events: Stream.Stream<ProviderAdapterStreamEvent, ProviderAdapterError>;
+  /** Call it once the last event is processed: a fence still on its way counts as passed then. */
   readonly close: Effect.Effect<void>;
 }
 
@@ -931,7 +947,7 @@ export interface ProviderAdapterSessionRuntime {
   ) => ((workspaceKey?: string) => Effect.Effect<boolean>) | undefined;
   /** A running session may outlive the login whose allowance it reports. */
   readonly isUsageLoginCurrent?: (retryLogin?: ServerProviderAuth) => boolean;
-  readonly events: Stream.Stream<ProviderAdapterEvent, ProviderAdapterError>;
+  readonly events: Stream.Stream<ProviderAdapterStreamEvent, ProviderAdapterError>;
   /** Called with the original item after the event pump has persisted or forwarded its update. */
   readonly onTurnItemDelivered?: (item: OrchestrationV2TurnItem) => void;
   /** Manager runtimes broadcast independent subscriptions; adapters may expose only a single-consumer stream. */

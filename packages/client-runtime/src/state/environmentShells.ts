@@ -48,6 +48,7 @@ import type { DeferredShellSnapshot } from "./shellPullRequests.ts";
 import {
   applyShellStreamEvents,
   applyShellStreamEventsWithStatus,
+  heldAncestors,
   type ShellStreamEvent,
   mergeShellSnapshotProjects,
   reuseUnchangedThreadShells,
@@ -390,7 +391,9 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
   // those fibers first and this flush sees a stable latestLiveSnapshot.
   yield* Effect.addFinalizer(() => flushLiveShellSnapshot);
 
-  yield* runCachePersistence(persistence, persist, "10 seconds", {
+  // Each save rewrites the whole list, about 1 MB with 500 threads, and with agents at work it always
+  // has changes. A start from an older copy resumes from its cursor.
+  yield* runCachePersistence(persistence, persist, "1 minute", {
     after: SAVE_AFTER_LAUNCH,
     orOnce: ConnectionWakeups.awaitAppClosed(Option.getOrUndefined(wakeups)?.appState),
   }).pipe(Effect.forkScoped);
@@ -1359,6 +1362,9 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
         }
 
         const current = yield* SubscriptionRef.get(state);
+        const ancestors = Option.isNone(current.snapshot)
+          ? []
+          : heldAncestors(current.snapshot.value.threads);
         const subscribeInput: ShellSubscribeInput =
           Option.isNone(current.snapshot) || !(resumingHeldRows || loaded?.kind === "snapshot")
             ? { ...omission, requestCompletionMarker: true as const }
@@ -1367,6 +1373,7 @@ export const makeEnvironmentShellState = Effect.fn("EnvironmentShellState.make")
                 ...(current.snapshot.value.eventLogId === undefined
                   ? {}
                   : { eventLogId: current.snapshot.value.eventLogId }),
+                ...(ancestors.length === 0 ? {} : { heldAncestors: ancestors }),
                 // Only rows the client already held may be refused; a cursor from the snapshot just
                 // loaded falls back to the socket snapshot, so a refusal cannot loop.
                 ...(resumingHeldRows ? { httpSnapshotFallback: true as const } : {}),

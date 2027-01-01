@@ -601,14 +601,14 @@ describe("derived thread state through a streamed message", () => {
     );
     const details = createEnvironmentThreadDetailAtoms(() => stateAtom);
     const queue = details.queueWorkflowAtom(ref);
-    const checkpoints = details.checkpointSummariesAtom(ref);
+    const mutationId = details.workspaceMutationIdAtom(ref);
     const registry = AtomRegistry.make();
     registry.mount(queue);
-    registry.mount(checkpoints);
+    registry.mount(mutationId);
     let projection = initial;
     return {
       queue: () => registry.get(queue),
-      checkpoints: () => registry.get(checkpoints),
+      mutationId: () => registry.get(mutationId),
       apply: (event: Parameters<typeof applyOrchestrationV2ProjectionEvent>[1]) => {
         projection = applyOrchestrationV2ProjectionEvent(projection, event)!;
         registry.set(
@@ -639,21 +639,20 @@ describe("derived thread state through a streamed message", () => {
     expect(thread.queue()?.queuedRuns.map((queued) => queued.text)).toEqual(["Then run lint"]);
   });
 
-  it("keeps checkpoint summaries through streamed text and follows new assistant messages and checkpoints", () => {
+  it("keeps the workspace revision through streamed text and new messages until a turn ends", () => {
     using thread = setup();
-    const first = thread.checkpoints();
+    const first = thread.mutationId();
     thread.apply(messageUpdated({ ...streamed, text: "Hello", updatedAt: later }));
     thread.apply(messageUpdated({ ...streamed, text: "Hello there", updatedAt: later }));
-    expect(thread.checkpoints()).toBe(first);
+    expect(thread.mutationId()).toBe(first);
 
     const followUp = { ...streamed, id: MessageId.make("message-follow-up"), text: "Done" };
     thread.apply(messageUpdated(followUp));
-    expect(thread.checkpoints().map((summary) => summary.assistantMessageId)).toEqual([
-      followUp.id,
-    ]);
+    expect(thread.mutationId()).toBe(first);
 
-    thread.apply(checkpointCaptured(2));
-    expect(thread.checkpoints().map((summary) => summary.checkpointTurnCount)).toEqual([1, 2]);
+    thread.apply({ ...checkpointCaptured(2), payload: { ...checkpoint(2), capturedAt: later } });
+    expect(thread.mutationId()).toBe(JSON.stringify([null, DateTime.formatIso(later)]));
+    expect(thread.mutationId()).not.toBe(first);
   });
 });
 

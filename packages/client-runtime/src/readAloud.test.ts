@@ -2,13 +2,16 @@ import { expect, it, vi } from "vite-plus/test";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { DEFAULT_READ_ALOUD_SETTINGS } from "@t3tools/contracts/readAloud";
 import { readAloudTapAtShown } from "@t3tools/shared/read-aloud";
+import type { PreparedConnection } from "./connection/model.ts";
 import {
   appleSystemSpeechRate,
+  createEnvironmentReadAloud,
   createReadAloudController,
   createReadAloudWarmup,
   createTimedWords,
   isAppleWebKit,
   readAloudButtonAction,
+  type RunEnvironmentSpeech,
   type SpeechPlayback,
   type SpokenWord,
 } from "./readAloud.ts";
@@ -788,4 +791,27 @@ it("scales Apple system speech rates above 1x and detects Apple WebKit user agen
   ]) {
     expect(isAppleWebKit(ua)).toBe(false);
   }
+});
+
+it("pays for no speech when a recording started while the models loaded", async () => {
+  const catalog = deferred<unknown>();
+  let recording = false;
+  const run = vi.fn(() => catalog.promise);
+  const readAloud = createEnvironmentReadAloud({
+    connection: () => ({}) as PreparedConnection,
+    run: run as unknown as RunEnvironmentSpeech,
+    beforeSynthesis: () => {
+      if (recording) throw new Error("recording");
+    },
+  });
+  const settings = {
+    ...DEFAULT_READ_ALOUD_SETTINGS,
+    provider: "xai" as const,
+    environmentId: EnvironmentId.make("env"),
+  };
+  const started = readAloud.start("text", settings, new AbortController().signal, undefined);
+  recording = true;
+  catalog.resolve({ models: [], defaultModel: "model" });
+  await expect(started).rejects.toThrow("recording");
+  expect(run).toHaveBeenCalledTimes(1);
 });

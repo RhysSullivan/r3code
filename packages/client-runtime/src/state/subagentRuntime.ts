@@ -105,6 +105,21 @@ export function isLiveSubagentTurnItem(item: OrchestrationV2TurnItem): boolean {
   return item.type === "subagent" && isOrchestrationV2WorkActive(item.status);
 }
 
+/** More agents than this in one place get a scroll area of their own, so they never bury the chat. */
+export const AGENT_ROWS_BEFORE_SCROLL = 8;
+/** Rows mounted at first in that area, and added each time its end nears. */
+export const AGENT_ROWS_PAGE = 30;
+
+/** Puts running agents first once the rows need scrolling, so none runs out of sight. */
+export function orderAgentRows<T>(
+  rows: ReadonlyArray<T>,
+  itemOf: (row: T) => OrchestrationV2TurnItem,
+): ReadonlyArray<T> {
+  if (rows.length <= AGENT_ROWS_BEFORE_SCROLL) return rows;
+  const isLive = (row: T) => isLiveSubagentTurnItem(itemOf(row));
+  return [...rows.filter(isLive), ...rows.filter((row) => !isLive(row))];
+}
+
 /** The workflows whose agent counts differ, so timelines rebuild only from where those launched. */
 export function changedWorkflowAgents(
   previous: WorkflowAgentCounts | undefined,

@@ -14,26 +14,23 @@ import type {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { deriveThreadCheckpointSummaries } from "./threadCheckpoints.ts";
 import {
   addableTaskFolderRepositories,
-  deriveTurnRepositoryChanges,
   repositoryCheckpointScopeIds,
-  repositoryFilePath,
-  repositorySectionForPath,
   repositorySectionSummary,
   resolveThreadGitCheckout,
   reviewRepositoryChoices,
   reviewSectionForRepository,
   resolveWorktreeRepositorySelection,
-  rewindFileRestore,
   THREAD_REPOSITORY_SECTIONS_VISIBLE,
   isRelativePathInsideFolder,
   threadChangedRepositories,
   threadGitRepositories,
   threadRepositoryScopes,
+  pinThreadRepository,
+  threadRepositoryPins,
   threadRepositorySections,
-  turnDiffSections,
+  updateThreadRepositoryPins,
   worktreeRepositoryChoices,
 } from "./threadRepositories.ts";
 
@@ -312,48 +309,6 @@ describe("threadRepositorySections", () => {
   });
 });
 
-describe("rewindFileRestore", () => {
-  const projection = { checkpointScopes: scopes, checkpoints };
-  const missingRoot = (appRunOrdinal: number | null) =>
-    ({ status: "missing", appRunOrdinal }) as const;
-  const linkedProjectFolder = { projectIsWorktree: false };
-
-  it.each([
-    {
-      why: "a ready snapshot restores every file",
-      checkpoint: { status: "ready", appRunOrdinal: 1 } as const,
-      taskFolder: null,
-      restores: "files",
-    },
-    {
-      why: "a linked project folder restores a repository's own checkpoint",
-      checkpoint: missingRoot(1),
-      taskFolder: linkedProjectFolder,
-      restores: "repositories",
-    },
-    {
-      why: "the thread start restores a repository's baseline",
-      checkpoint: missingRoot(null),
-      taskFolder: linkedProjectFolder,
-      restores: "repositories",
-    },
-    {
-      why: "no repository changed after the target",
-      checkpoint: missingRoot(3),
-      taskFolder: linkedProjectFolder,
-      restores: null,
-    },
-    {
-      why: "a worktree project folder needs its own snapshot",
-      checkpoint: missingRoot(1),
-      taskFolder: { projectIsWorktree: true },
-      restores: null,
-    },
-  ])("$why", ({ checkpoint: target, taskFolder, restores }) => {
-    expect(rewindFileRestore({ projection, checkpoint: target, taskFolder })).toBe(restores);
-  });
-});
-
 describe("isRelativePathInsideFolder", () => {
   it.each([
     ["api", undefined, true],
@@ -408,93 +363,6 @@ describe("worktree repository selection", () => {
   });
 });
 
-describe("deriveTurnRepositoryChanges", () => {
-  it("groups each run's repository checkpoints and marks a repository without a baseline", () => {
-    const byRun = deriveTurnRepositoryChanges({ checkpoints, checkpointScopes: scopes });
-    expect([...byRun.keys()]).toEqual(["run-1", "run-2"]);
-    expect(byRun.get(RunId.make("run-1"))).toEqual([
-      {
-        scopeId: "scope-api",
-        name: "api",
-        repositoryPath: "/work/wrapper/services/api",
-        cwd: "/work/wrapper/services/api",
-        relativePath: "services/api",
-        files: [file("src/index.ts", 4, 2)],
-        baselineMissing: false,
-      },
-      {
-        scopeId: "scope-web",
-        name: "web",
-        repositoryPath: "/work/wrapper/web",
-        cwd: "/work/wrapper/web",
-        relativePath: "web",
-        files: [],
-        baselineMissing: true,
-      },
-    ]);
-  });
-});
-
-describe("turn changes", () => {
-  const summaries = deriveThreadCheckpointSummaries({
-    checkpoints,
-    checkpointScopes: scopes,
-    messages: [],
-  });
-
-  it("attaches repositories to the thread's own turn summary and no summary of their own", () => {
-    expect(summaries.map((summary) => [summary.runId, summary.status])).toEqual([
-      ["run-1", "missing"],
-      ["run-2", "missing"],
-    ]);
-    expect(summaries[0]!.repositories?.map((repository) => repository.name)).toEqual([
-      "api",
-      "web",
-    ]);
-  });
-});
-
-describe("turnDiffSections", () => {
-  const sections = turnDiffSections(
-    {
-      diff: "diff --git a/README.md b/README.md\n",
-      repositories: [
-        { name: "api", repositoryPath: "/work/api", relativePath: "api", diff: "diff api\n" },
-        { name: "empty", repositoryPath: "/work/empty", relativePath: "empty", diff: "" },
-        {
-          name: "api-client",
-          repositoryPath: "/work/api/client",
-          relativePath: "api/client",
-          diff: "diff client\n",
-        },
-        { name: "shared", repositoryPath: "/shared", relativePath: "../shared", diff: "diff s\n" },
-      ],
-    },
-    "wrapper",
-  );
-
-  it("puts the thread folder first and drops empty patches", () => {
-    expect(sections.map(({ key, name, relativePath }) => [key, name, relativePath])).toEqual([
-      [".", "wrapper", ""],
-      ["/work/api", "api", "api"],
-      ["/work/api/client", "api-client", "api/client"],
-      ["/shared", "shared", "../shared"],
-    ]);
-    expect(turnDiffSections({ diff: "" }, "wrapper")).toEqual([]);
-    expect(turnDiffSections({ diff: "", repositories: [] }, "wrapper")).toEqual([]);
-  });
-
-  it("maps a thread-relative path back to the innermost repository", () => {
-    expect(repositoryFilePath("api/client", "src/a.ts")).toBe("api/client/src/a.ts");
-    expect(repositoryFilePath("", "src/a.ts")).toBe("src/a.ts");
-    const match = repositorySectionForPath(sections, "api/client/src/a.ts");
-    expect([match?.section.name, match?.path]).toEqual(["api-client", "src/a.ts"]);
-    expect(repositorySectionForPath(sections, "../shared/x.ts")?.path).toBe("x.ts");
-    expect(repositorySectionForPath(sections, "README.md")).toBeNull();
-    expect(repositorySectionForPath(sections, "apiary/x.ts")).toBeNull();
-  });
-});
-
 describe("repositorySectionSummary", () => {
   const baseStatus: VcsStatusResult = {
     isRepo: true,
@@ -537,5 +405,18 @@ describe("repositorySectionSummary", () => {
       changedFiles: 7,
       pullRequest: null,
     });
+  });
+});
+
+describe("thread repository pins", () => {
+  const ref = (threadId: string) => ({ environmentId: "env", threadId }) as never;
+
+  it("keeps each thread's pins apart and the same object when nothing changes", () => {
+    const pins = updateThreadRepositoryPins({}, ref("a"), (pinned) =>
+      pinThreadRepository(pinned, { repositoryPath: "/repo", name: "repo" }),
+    );
+    expect(threadRepositoryPins(pins, ref("a"))).toHaveLength(1);
+    expect(threadRepositoryPins(pins, ref("b"))).toEqual([]);
+    expect(updateThreadRepositoryPins(pins, ref("a"), (pinned) => pinned)).toBe(pins);
   });
 });

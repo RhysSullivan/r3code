@@ -36,6 +36,7 @@ import {
   commandlessCommandLabel,
   workEntryCommandDescription,
   contextCompactionLabel,
+  contextCompactionTokenCounts,
   isCommandCompletion,
   providerErrorPresentation,
   liveThoughtLine,
@@ -88,6 +89,7 @@ import {
   type OrchestrationV2UserMessageInputIntent,
   idleCompactionOf,
   isCompactionCommandMessage,
+  isOrchestrationV2WorkActive,
 } from "@t3tools/contracts/orchestrationV2";
 import {
   classifyToolActivity,
@@ -108,6 +110,7 @@ import {
   compactDynamicToolOutput,
   homeWidgetIdFromToolItem,
   htmlRenderFromToolItem,
+  sentMessageExtrasFromToolItem,
   sentMessageFromToolItem,
   mcpAppFromToolItem,
 } from "@t3tools/shared/toolOutput";
@@ -237,6 +240,8 @@ type RawThreadFeedEntry = (
       /** Citations name the tool item, as sent messages have no message id. */
       readonly itemId: TurnItemId;
       readonly text: string;
+      /** The page it shows under its text. */
+      readonly page?: HtmlRenderReference;
     }
   | {
       readonly type: "mcp-app";
@@ -322,7 +327,6 @@ type ThreadFeedEntryContent =
       /** Only live turns with agents can toggle their work. */
       readonly workingSince?: string;
       readonly agents?: { readonly active: number; readonly total: number };
-      readonly agentsOnly?: boolean;
       /** Every agent running in the thread, on the latest fold only. */
       readonly threadActiveAgents?: number;
       readonly id: string;
@@ -525,6 +529,55 @@ export function threadFeedCompactionLabels(
     }
   }
   return labelsByEntryId;
+}
+
+/**
+ * A compaction's divider text. A finished one leads with why T3 Code compacted, when it did so
+ * without being asked, and says what it saved.
+ */
+export function contextCompactionDividerLabel(
+  entry: ThreadFeedActivityGroup,
+  labels: { readonly title: string; readonly compacting: string } | undefined,
+  active: boolean,
+  resolve: M = mSource,
+  locale?: string,
+): string {
+  const label = entry.activities[0]!.summary;
+  const item = entry.activities[0]!.projectedItem.item;
+  if (item.type !== "compaction") return label;
+  const failure = item.status === "failed" ? item.summary?.trim() : undefined;
+  if (failure) return `${label} · ${failure}`;
+  if (active && labels) return labels.compacting;
+  const compacted =
+    item.status !== "failed" &&
+    item.status !== "cancelled" &&
+    item.status !== "interrupted" &&
+    !isOrchestrationV2WorkActive(item.status);
+  const tokens = compacted ? contextCompactionTokenCounts(item, locale) : null;
+  const title = labels?.title;
+  const text =
+    title === undefined || !compacted
+      ? label
+      : tokens
+        ? resolve(
+            msg`${{ title }} ${{ before: tokens.before }} → ${{ after: tokens.after }} tokens`,
+          )
+        : title;
+  // Non-breaking spaces keep "549K → 16.8K tokens" on one line when the label wraps.
+  return text.replace(/ (→|tokens)/g, "\u00A0$1").replace(/→ /g, "→\u00A0");
+}
+
+/** The divider that stands in for a compaction until the provider reports it. */
+export function compactionCommandDividerLabel(
+  message: Parameters<typeof idleCompactionOf>[0],
+  active: boolean,
+  resolve: M = mSource,
+): string {
+  if (!active) return resolve(msg("Context compaction"));
+  const reason = idleCompactionOf(message);
+  return reason === undefined
+    ? resolve(msg("Compacting context"))
+    : resolve(IDLE_COMPACTING_LABELS[reason]);
 }
 
 function isResumeCompactionAnswerGroup(entry: ThreadFeedActivityGroup): boolean {
@@ -1640,6 +1693,36 @@ interface FeedRunGroup {
   wakeNoticeIndexes: Set<number>;
 }
 
+/**
+ * The runs in which a captain told the user nothing, such as one a thread woke, each with the run
+ * of the last message above it. Its work folds there, so no row of its own follows that message.
+ */
+function silentRunTargets(
+  feed: ReadonlyArray<ThreadFeedEntry>,
+  unfinishedRunIds: ReadonlySet<RunId>,
+): ReadonlyMap<RunId, RunId> {
+  const isWork = (entry: ThreadFeedEntry) => entry.type === "activity-group";
+  const speaking = new Set(feed.flatMap((entry) => (isWork(entry) ? [] : [feedEntryRunId(entry)])));
+  const targets = new Map<RunId, RunId>();
+  let target: RunId | null = null;
+  for (const entry of feed) {
+    const runId = feedEntryRunId(entry);
+    if (runId === null) continue;
+    if (speaking.has(runId)) target = runId;
+    else if (target !== null && !targets.has(runId) && !unfinishedRunIds.has(runId)) {
+      targets.set(runId, target);
+    }
+  }
+  return targets;
+}
+
+/** The first message the user wrote in a run. */
+interface FirstPrompt {
+  /** A captain's message from the same run stands above it. */
+  readonly followsSentMessage: boolean;
+  readonly nextEntryId: string | undefined;
+}
+
 /** Wakes that keep their own fold: the run still answering, and a latest run that did not complete. */
 function separateSubagentWakeRunIds(latestRun: ThreadFeedLatestRun | null): ReadonlySet<RunId> {
   return latestRun === null || latestRun.status === "completed"
@@ -1655,12 +1738,14 @@ function groupFeedEntriesByRun(
   feed: ReadonlyArray<ThreadFeedEntry>,
   separateWakeRunIds: ReadonlySet<RunId> = new Set(),
   foldBackgroundUpdates = false,
+  sentMessagesAreReplies = false,
   foldTargets?: ReadonlyMap<RunId, RunId>,
 ): {
   groupsByRunId: Map<RunId, FeedRunGroup>;
   runlessKey: RunId | null;
   wakeTargetByRunId: ReadonlyMap<RunId, RunId>;
   wakeEntryIds: ReadonlySet<string>;
+  firstPrompts: ReadonlyMap<RunId, FirstPrompt>;
 } {
   const promptIndexByRunId = new Map<RunId, number>();
   for (const [index, entry] of feed.entries()) {
@@ -1678,12 +1763,26 @@ function groupFeedEntriesByRun(
   let runlessKey: RunId | null = null;
   let responseKey: RunId | null = null;
   let pendingUserBoundary: string | null = null;
-  const wakeTargetByRunId = new Map<RunId, RunId>();
+  const wakeTargetByRunId = new Map<RunId, RunId>(
+    sentMessagesAreReplies ? silentRunTargets(feed, separateWakeRunIds) : [],
+  );
   const wakeEntryIds = new Set<string>();
   const wakes = createSubagentWakeMatcher();
+  const firstPrompts = new Map<RunId, FirstPrompt>();
   let previousKey: RunId | null = null;
   for (const [index, entry] of feed.entries()) {
     if (entry.type === "message" && entry.message.role === "user") {
+      if (entry.message.runId != null) {
+        const promptedRunId = wakeTargetByRunId.get(entry.message.runId) ?? entry.message.runId;
+        if (!firstPrompts.has(promptedRunId)) {
+          const before = groupsByRunId.get(promptedRunId)?.entries ?? [];
+          const next = feed[index + 1];
+          firstPrompts.set(promptedRunId, {
+            followsSentMessage: before.some(({ type }) => type === "sent-message"),
+            nextEntryId: next && feedEntryRunId(next) === entry.message.runId ? next.id : undefined,
+          });
+        }
+      }
       const steerGroup =
         isSteerMessage(entry.message) && entry.message.runId != null
           ? groupsByRunId.get(
@@ -1755,7 +1854,7 @@ function groupFeedEntriesByRun(
     if (wakeEntryIds.has(entry.id)) group.wakeNoticeIndexes.add(group.entries.length);
     group.entries.push(entry);
   }
-  return { groupsByRunId, runlessKey, wakeTargetByRunId, wakeEntryIds };
+  return { groupsByRunId, runlessKey, wakeTargetByRunId, wakeEntryIds, firstPrompts };
 }
 
 function feedWakeFoldTargets(
@@ -1857,11 +1956,13 @@ function deriveThreadFeedRunFolds(
   foldAgents: boolean,
   cutOffRun: CutOffRun | undefined,
   foldBackgroundUpdates: boolean,
+  sentMessagesAreReplies: boolean,
 ): ReadonlyMap<string, ThreadFeedRunFold> {
-  const { groupsByRunId, runlessKey, wakeEntryIds } = groupFeedEntriesByRun(
+  const { groupsByRunId, runlessKey, wakeEntryIds, firstPrompts } = groupFeedEntriesByRun(
     feed,
     separateSubagentWakeRunIds(latestRun),
     foldBackgroundUpdates,
+    sentMessagesAreReplies,
     foldTargets,
   );
   const activeRunId = unsettledRunId(latestRun);
@@ -1976,14 +2077,24 @@ function deriveThreadFeedRunFolds(
         : resolve(msg("Worked"));
     // The top row keeps the whole turn's time. Work after a steer folds under
     // its own row below that steer, keyed apart so each segment opens alone.
+    // A captain's turn ends with its message, so one row above it holds all.
+    const steerSegments = sentMessagesAreReplies ? [] : group.steerSegments;
+    // A captain's row takes the place of the live one: below the user's first message, unless the
+    // captain wrote first.
+    const firstPrompt = firstPrompts.get(runId);
+    const captainAnchorId = !sentMessagesAreReplies
+      ? undefined
+      : firstPrompt === undefined || firstPrompt.followsSentMessage
+        ? firstEntry.id
+        : (firstPrompt.nextEntryId ?? firstEntry.id);
     const segments = [
       {
         runId,
-        entries: group.entries.slice(0, group.steerSegments[0]?.startIndex),
+        entries: group.entries.slice(0, steerSegments[0]?.startIndex),
         label,
       },
-      ...group.steerSegments.map(({ startIndex, steer }, index) => {
-        const entries = group.entries.slice(startIndex, group.steerSegments[index + 1]?.startIndex);
+      ...steerSegments.map(({ startIndex, steer }, index) => {
+        const entries = group.entries.slice(startIndex, steerSegments[index + 1]?.startIndex);
         const segmentMs = computeElapsedMs(
           steer.createdAt,
           entries.map(feedEntryEnd).reduce<string | null>(maxIsoTimestamp, null) ?? steer.createdAt,
@@ -2013,7 +2124,7 @@ function deriveThreadFeedRunFolds(
             )
           : [],
       );
-      foldsByAnchorId.set(firstHiddenEntry.id, {
+      foldsByAnchorId.set(captainAnchorId ?? firstHiddenEntry.id, {
         ...(deferredWorkItemIds.length > 0 ? { deferredWorkItemIds } : {}),
         runId: segment.runId,
         createdAt: firstHiddenEntry.createdAt,
@@ -2181,6 +2292,8 @@ function presentationRestart(
     previous.display.hasSubagents !== display.hasSubagents ||
     previous.display.environmentId !== display.environmentId ||
     previous.display.childThreadInputs !== display.childThreadInputs ||
+    previous.display.sentMessagesAreReplies !== display.sentMessagesAreReplies ||
+    previous.display.compactionHidden !== display.compactionHidden ||
     !setsEqual(previous.expandedRunIds, expandedRunIds) ||
     !setsEqual(previous.expandedWorkGroupIds, expandedWorkGroupIds)
   ) {
@@ -2339,6 +2452,7 @@ function zenAnswerMessageIds(
   answering: boolean,
   answeringRunId: RunId | null,
   foldRetainedAssistantIds: ReadonlySet<string>,
+  sentMessagesAreReplies: boolean | undefined,
 ): ReadonlySet<MessageId> {
   const replies: Array<{ readonly message: ThreadFeedMessage; readonly index: number }> = [];
   const lastReplyByResponse = new Map<string, MessageId>();
@@ -2373,6 +2487,11 @@ function zenAnswerMessageIds(
         }
       }
     }
+  }
+  // A captain hides the wake-ups that start a response, so its running turn starts at its own rows.
+  if (sentMessagesAreReplies && answeringRunId !== null) {
+    const first = feed.findIndex((entry) => feedEntryRunId(entry) === answeringRunId);
+    answeringFrom = first < 0 ? feed.length : first;
   }
   const terminal = new Set(lastReplyByResponse.values());
   return new Set(
@@ -2466,6 +2585,13 @@ export interface ThreadFeedDisplay {
   /** Bare commands run in cmd or PowerShell, where `\` separates paths. */
   readonly windowsHost?: boolean;
   readonly cutOffRun?: CutOffRun | undefined;
+  /**
+   * A captain's chat: the messages it sends are its replies and its other work is hidden. Live
+   * rows stand above the running turn's first reply, and never below a reply.
+   */
+  readonly sentMessagesAreReplies?: boolean | undefined;
+  /** No row stands in for a running compaction, so its turn needs the live rows. */
+  readonly compactionHidden?: boolean | undefined;
 }
 
 /** What decides which fold a message lands in. */
@@ -2489,6 +2615,9 @@ function isAgentGroup(entry: ThreadFeedEntry): entry is ThreadFeedActivityGroup 
     entry.type === "activity-group" && entry.activities[0]?.projectedItem.item.type === "subagent"
   );
 }
+
+/** Our fork: every agent shows, so upstream's "Show more" toggle never appears. */
+const FOLDED_AGENT_LIMIT = Infinity;
 
 function mobileAgentRows(
   agents: ThreadFeedActivity[],
@@ -2528,12 +2657,13 @@ function mobileAgentRows(
   // Select across the fold, then render at the original launch positions.
   const routine = [...running, ...settled];
   const showAll = expandedGroups.has(groupId);
-  for (const activity of showAll ? routine : routine.slice(0, 2)) visible.add(activity);
+  for (const activity of showAll ? routine : routine.slice(0, FOLDED_AGENT_LIMIT))
+    visible.add(activity);
   const toggle =
-    routine.length > 2
+    routine.length > FOLDED_AGENT_LIMIT
       ? {
           groupId,
-          count: routine.length - 2,
+          count: routine.length - FOLDED_AGENT_LIMIT,
           expanded: showAll,
           summary: subagentGroupSummary(
             agents.map(({ projectedItem }) => projectedItem.item),
@@ -2602,10 +2732,15 @@ export function deriveThreadFeedPresentation(
   const zen = toolCallVisibility === "zen";
   const foldBackgroundUpdates = foldsBackgroundUpdates(display);
   const answering = isWorking && latestRun?.turnEnded !== true;
+  const lastSpoken = display.sentMessagesAreReplies
+    ? feed.findLast((entry) => entry.type === "sent-message" || entry.type === "message")
+    : undefined;
+  const answered = lastSpoken !== undefined && !isUserMessageEntry(lastSpoken);
   const { groupsByRunId, runlessKey } = groupFeedEntriesByRun(
     start === 0 ? feed : feed.slice(start),
     separateSubagentWakeRunIds(latestRun),
     foldBackgroundUpdates,
+    display.sentMessagesAreReplies === true,
   );
   const foldRetainedAssistantIds = deriveFeedFoldRetainedAssistantIds(
     groupsByRunId,
@@ -2619,6 +2754,7 @@ export function deriveThreadFeedPresentation(
         answering,
         answering ? activeRunId : null,
         foldRetainedAssistantIds,
+        display.sentMessagesAreReplies,
       )
     : null;
   const trailingActivityGroupIds = new Set<string>();
@@ -2721,6 +2857,7 @@ export function deriveThreadFeedPresentation(
         display.hasSubagents === true,
         display.cutOffRun,
         foldBackgroundUpdates,
+        display.sentMessagesAreReplies === true,
       );
   const collapsedEntryIds = new Set<string>();
   for (const fold of foldsByAnchorId.values()) {
@@ -2742,7 +2879,7 @@ export function deriveThreadFeedPresentation(
     isWorking &&
     activeWorkStartedAt !== null &&
     liveRunId !== null &&
-    !compactionCommandRunIds.has(liveRunId)
+    (display.compactionHidden || !compactionCommandRunIds.has(liveRunId))
       ? liveRunFoldRow(liveRunId, activeWorkStartedAt, resolve)
       : null;
   const agentsByRun = new Map<RunId, ReturnType<typeof mobileAgentRows>>();
@@ -2787,20 +2924,32 @@ export function deriveThreadFeedPresentation(
     };
   }
   let liveFoldPlaced = false;
+  let activeRunPrompted = false;
   // Earlier turns can hold the run's own items (a subagent it continued), so wait for its prompt.
   let liveFoldReady =
     liveFold !== null &&
     activeRunId !== null &&
-    !sourceFeed.some((entry) => isUserMessageEntry(entry) && feedEntryRunId(entry) === activeRunId);
+    (display.sentMessagesAreReplies ||
+      !sourceFeed.some(
+        (entry) => isUserMessageEntry(entry) && feedEntryRunId(entry) === activeRunId,
+      ));
   for (let sourceIndex = 0; sourceIndex < sourceFeed.length; sourceIndex += 1) {
     const entry = sourceFeed[sourceIndex]!;
     const feedIndex = sourceFeedIndices[sourceIndex]!;
     if (liveFold !== null && !liveFoldPlaced && feedEntryRunId(entry) === activeRunId) {
       if (isUserMessageEntry(entry)) {
         liveFoldReady = activeRunId !== null || entry === runlessPrompt;
+        // It stays below a captain's first prompt when the user writes again.
+        if (display.sentMessagesAreReplies && activeRunPrompted) {
+          result.push(liveFold);
+          liveFoldPlaced = true;
+        }
+        activeRunPrompted = true;
       } else if (
         liveFoldReady &&
-        (!staysOutOfFold(entry) || (liveAgents && isAgentGroup(entry))) &&
+        (!staysOutOfFold(entry) ||
+          (liveAgents && isAgentGroup(entry)) ||
+          (display.sentMessagesAreReplies && entry.type === "sent-message")) &&
         !(entry.type === "activity-group" && isContextCompactionActivityGroup(entry))
       ) {
         result.push(liveFold);
@@ -2943,7 +3092,7 @@ export function deriveThreadFeedPresentation(
     }
   }
   const lastContentRow = result.at(-1);
-  if (liveFold !== null && !liveFoldPlaced) result.push(liveFold);
+  if (liveFold !== null && !liveFoldPlaced && !answered) result.push(liveFold);
   const latestRow = result.at(-1);
   const replyIsStreaming =
     latestRow?.type === "message" &&
@@ -2954,7 +3103,10 @@ export function deriveThreadFeedPresentation(
     activeWorkStartedAt !== null &&
     latestRun?.turnEnded !== true &&
     !replyIsStreaming &&
-    (activeRunId === null || !compactionCommandRunIds.has(activeRunId)) &&
+    !answered &&
+    (activeRunId === null ||
+      display.compactionHidden ||
+      !compactionCommandRunIds.has(activeRunId)) &&
     !result.some(
       (row) =>
         row.id === LIVE_ACTIVITY_ROW_ID ||
@@ -2978,7 +3130,9 @@ export function deriveThreadFeedPresentation(
         isLiveSubagentTurnItem(projectedItem.item),
       ).length === waitingOn;
     if (!waitAlreadyShown || providerStartingLabel !== undefined) {
-      const zenPreview = waitingOn > 0 || !zen ? null : liveAnswerPreview(feed);
+      // A captain's running text is hidden, so any text in its feed is an older answer.
+      const zenPreview =
+        waitingOn > 0 || !zen || display.sentMessagesAreReplies ? null : liveAnswerPreview(feed);
       result.push(
         thinkingRow(
           activeWorkStartedAt,
@@ -2998,20 +3152,6 @@ export function deriveThreadFeedPresentation(
         ),
       );
     }
-  }
-  // Zen and pruned histories can have an agent family without a visible work fold.
-  if (display.hasSubagents && !result.some((row) => row.type === "run-fold" && row.agents)) {
-    const last = result.at(-1);
-    const runId = RunId.make("runless:agents");
-    result.push({
-      type: "run-fold",
-      id: "thread-agents",
-      createdAt: last?.createdAt ?? latestRun?.startedAt ?? "",
-      runId,
-      agentsOnly: true,
-      label: resolve(msg("Agents")),
-      expanded: false,
-    });
   }
   result.push(...pendingSecrets, ...pendingSteers);
   // Reused rows are final: the user message after them never continues a work log.
@@ -3106,7 +3246,6 @@ export function runFoldAgentsLink(
       active: true,
     };
   }
-  if (fold.agentsOnly) return { label: fold.label, active: false };
   const count = fold.agents?.total ?? 0;
   if (fold.expanded || count === 0) return null;
   return {
@@ -3733,7 +3872,8 @@ export function buildThreadFeed(
   const compactedRunIds = new Set<RunId>();
   for (let i = 0; i < visibleTurnItems.length; i += 1) {
     const item = visibleTurnItems[i]!.item;
-    if (item.type === "user_input_request" && item.questionAnswer) {
+    // The card does not say who answered, so an agent's answer keeps its own, attributed message.
+    if (item.type === "user_input_request" && item.questionAnswer && !item.answeredBy) {
       foldedAnswerRunIdByMessageId.set(`async-answer:${item.questionAnswer.requestId}`, item.runId);
     } else if (item.type === "subagent" && item.origin === "app_owned" && item.runId !== null) {
       const children = delegatedChildrenByRun.get(item.runId);
@@ -3858,6 +3998,8 @@ export function buildThreadFeed(
         ? sentMessageFromToolItem(item)
         : undefined;
     if (sentMessage !== undefined) {
+      const { htmlRender: page } =
+        item.type === "dynamic_tool" ? sentMessageExtrasFromToolItem(item) : {};
       const entry: RawThreadFeedEntry = {
         type: "sent-message",
         id: `sent-message:${row.visibility}:${row.sourceThreadId}:${row.sourceItemId}`,
@@ -3866,6 +4008,7 @@ export function buildThreadFeed(
         runId: item.runId,
         itemId: item.id,
         text: sentMessage,
+        ...(page === undefined ? {} : { page }),
       };
       projectedEntriesCache.set(row, { attemptId, locale, entries: [entry] });
       entries.push(entry);

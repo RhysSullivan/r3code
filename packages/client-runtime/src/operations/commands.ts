@@ -1,3 +1,4 @@
+import type { CaptainMove } from "../state/captain.ts";
 import { msg } from "gt-i18n";
 import { translatableMessage, withI18nMessage } from "../errors/translatable.ts";
 import { remapComposerContextAttachments } from "@t3tools/shared/composerContextReferences";
@@ -189,6 +190,17 @@ export interface SetThreadGroupInput extends ThreadCommandInput {
   readonly expectedGroup?: ThreadGroup | null;
 }
 
+export interface SetThreadCaptainInput extends ThreadCommandInput {
+  readonly captain: boolean;
+  /** The thread is a Claude Project's main chat, which Labs does not gate. */
+  readonly captainForProject?: boolean;
+}
+
+export interface AssignThreadCaptainInput extends ThreadCommandInput {
+  /** The captain to move it to, or the one to take it back from. */
+  readonly move: CaptainMove;
+}
+
 interface StartThreadBootstrap {
   readonly createThread?: {
     readonly projectId: ProjectId;
@@ -201,6 +213,10 @@ interface StartThreadBootstrap {
     readonly createdAt: string;
     /** The group the new thread starts in. */
     readonly group?: ThreadGroup;
+    /** Starts the new thread as a captain. */
+    readonly captain?: boolean;
+    /** That captain is a Claude Project's main chat, which Labs does not gate. */
+    readonly captainForProject?: boolean;
   };
   /**
    * Avoids a round trip to fetch thread metadata when preparing a worktree for a loaded thread.
@@ -312,6 +328,12 @@ export interface PromoteQueuedRunInput extends ThreadCommandInput {
   readonly restartForSkillAttemptId?: RunAttemptId;
   readonly queuedRunId: RunId;
   readonly targetRunId: RunId;
+}
+
+export interface WithdrawMessageInput extends ThreadCommandInput {
+  readonly messageId: MessageId;
+  /** The message was to create the thread. */
+  readonly startsThread: boolean;
 }
 
 export interface CancelQueuedRunInput extends ThreadCommandInput {
@@ -981,6 +1003,40 @@ export const setThreadGroup = Effect.fn("EnvironmentCommands.setThreadGroup")(fu
   });
 });
 
+export const setThreadCaptain = Effect.fn("EnvironmentCommands.setThreadCaptain")(function* (
+  input: SetThreadCaptainInput,
+) {
+  return yield* dispatch({
+    type: "thread.captain.set",
+    commandId: yield* allocateCommandId(input),
+    threadId: input.threadId,
+    captain: input.captain,
+    ...(input.captainForProject === true ? { captainForProject: true } : {}),
+  });
+});
+
+export const assignThreadCaptain = Effect.fn("EnvironmentCommands.assignThreadCaptain")(function* (
+  input: AssignThreadCaptainInput,
+) {
+  return yield* dispatch({
+    type: "thread.captain.assign",
+    commandId: yield* allocateCommandId(input),
+    threadId: input.threadId,
+    ...("to" in input.move
+      ? {
+          captainThreadId: input.move.to,
+          ...(input.move.linkedCaptain === undefined
+            ? {}
+            : { linkedCaptain: input.move.linkedCaptain }),
+        }
+      : {
+          captainThreadId: null,
+          ...("from" in input.move ? { expectedCaptainThreadId: input.move.from } : {}),
+          ...(input.move.listUnder === undefined ? {} : { listUnder: input.move.listUnder }),
+        }),
+  });
+});
+
 // Servers without native resume dispatch command.text verbatim; newer ones clear
 // it when manualContinuationOfRunId is set.
 const MANUAL_CONTINUATION_FALLBACK_TEXT = "Continue where you left off.";
@@ -1054,6 +1110,12 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
       interactionMode: input.interactionMode,
       workspaceStrategy,
       ...(bootstrap?.group === undefined ? {} : { group: bootstrap.group }),
+      ...(bootstrap?.captain === true
+        ? {
+            captain: true,
+            ...(bootstrap.captainForProject === true ? { captainForProject: true } : {}),
+          }
+        : {}),
       initialMessage: {
         messageId: input.message.messageId,
         text: input.message.text,
@@ -1426,6 +1488,55 @@ export const cancelQueuedRun = Effect.fn("EnvironmentCommands.cancelQueuedRun")(
     threadId: input.threadId,
     runId: input.runId,
   });
+});
+
+/**
+ * Takes back a message whose send may have reached the host: "started" when the agent already has
+ * it, otherwise it will not run.
+ */
+export const withdrawMessage = Effect.fn("EnvironmentCommands.withdrawMessage")(function* (
+  input: WithdrawMessageInput,
+) {
+  const read = getProjection(input.threadId, { fields: ["runs", "messages"] });
+  for (let attempt = 0; ; attempt += 1) {
+    const projection = yield* read.pipe(
+      Effect.catchTags({
+        // The launch may never have got as far as creating the thread. A failed lookup looks the
+        // same, so the host's thread rows decide.
+        OrchestrationV2GetThreadProjectionError: Effect.fnUntraced(function* (error) {
+          if (!input.startsThread) return yield* error;
+          const family = yield* request(ORCHESTRATION_V2_WS_METHODS.getThreadFamily, {
+            threadId: input.threadId,
+          });
+          return family.threads.some((thread) => thread.id === input.threadId)
+            ? yield* error
+            : null;
+        }),
+      }),
+    );
+    if (projection === null) return "withdrawn" as const;
+    const run = projection.runs.find((candidate) => candidate.userMessageId === input.messageId);
+    if (run === undefined) {
+      // A steered message belongs to a run that another message started.
+      return projection.messages.some((message) => message.id === input.messageId)
+        ? ("started" as const)
+        : ("withdrawn" as const);
+    }
+    if (run.status !== "queued") {
+      return run.status === "cancelled" && run.startedAt === null
+        ? ("withdrawn" as const)
+        : ("started" as const);
+    }
+    const cancelled = yield* cancelQueuedRun({ threadId: input.threadId, runId: run.id }).pipe(
+      Effect.as(true),
+      // Its turn can begin between the read and the cancel; the next read tells.
+      Effect.catchTags({
+        OrchestrationV2DispatchCommandError: (error) =>
+          attempt < 2 ? Effect.succeed(false) : Effect.fail(error),
+      }),
+    );
+    if (cancelled) return "withdrawn" as const;
+  }
 });
 
 export const reorderQueuedRun = Effect.fn("EnvironmentCommands.reorderQueuedRun")(function* (

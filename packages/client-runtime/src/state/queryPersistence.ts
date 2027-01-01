@@ -21,11 +21,21 @@ export class EnvironmentQueryStore extends Context.Reference<{
 export interface QueryPersistence<A> {
   readonly load: (environmentId: EnvironmentId, key: string) => Effect.Effect<Option.Option<A>>;
   readonly save: (environmentId: EnvironmentId, key: string, value: A) => Effect.Effect<void>;
+  /** What was saved is shown only while its machine is away, and not until it answers. */
+  readonly isForAway?: boolean | undefined;
 }
 
-export function persistQuery<A, I>(schema: Schema.Codec<A, I>): QueryPersistence<A> {
+/**
+ * `isForAway` is for a list that is wrong once it is old, such as what still waits for the user:
+ * after a restart it would show what they were done with long ago.
+ */
+export function persistQuery<A, I>(
+  schema: Schema.Codec<A, I>,
+  { isForAway }: { readonly isForAway?: boolean } = {},
+): QueryPersistence<A> {
   const codec = Schema.fromJsonString(Schema.toCodecJson(schema));
   return {
+    isForAway,
     load: Effect.fn("queryPersistence.load")(function* (environmentId, key) {
       const store = yield* EnvironmentQueryStore;
       if (store === null) return Option.none<A>();

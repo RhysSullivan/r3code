@@ -42,6 +42,19 @@ describe("Cursor usage limits", () => {
     );
   });
 
+  it("recognizes a weekly Grok Build cycle and preserves a small charge", () => {
+    const limits = cursorUsageResponseToLimits(
+      {
+        billingCycleStart: Date.parse(checkedAt),
+        billingCycleEnd: Date.parse(checkedAt) + 7 * 86400000,
+        planUsage: { totalPercentUsed: 0.163 },
+      },
+      checkedAt,
+    );
+    expect(limits.windows[0]).toMatchObject({ kind: "weekly", usedPercent: 0.163 });
+    expect(cursorUsageResponseToLimits({ planUsage: {} }, checkedAt).windows).toEqual([]);
+  });
+
   it.effect("exchanges an API key to read its account limits", () =>
     Effect.gen(function* () {
       const requests: Array<readonly [string, string | undefined]> = [];

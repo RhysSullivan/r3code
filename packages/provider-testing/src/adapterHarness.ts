@@ -201,6 +201,8 @@ export interface StartTurnOptions {
   /** The thread as the server stored it, when that is behind the adapter's latest event. */
   readonly providerThread?: OrchestrationV2ProviderThread;
   readonly runId?: RunId;
+  /** Runs the turn as a task delegated by this thread. */
+  readonly parentThreadId?: ThreadId;
   readonly attemptId?: RunAttemptId;
   readonly rootNodeId?: NodeId;
   readonly messageId?: MessageId;
@@ -511,11 +513,13 @@ export const open = Effect.fn("AdapterHarness.open")(function* (
   };
 
   const collectorFiber = yield* Stream.runForEach(session.events, (event) =>
-    Effect.sync(() => {
-      recorded.push(event);
-      syncDerivedMaps();
-      if (event.type === "turn_item.updated") session.onTurnItemDelivered?.(event.turnItem);
-    }).pipe(Effect.andThen(notifyWaiters(event))),
+    event.type === "events.fence"
+      ? Effect.sync(event.reached)
+      : Effect.sync(() => {
+          recorded.push(event);
+          syncDerivedMaps();
+          if (event.type === "turn_item.updated") session.onTurnItemDelivered?.(event.turnItem);
+        }).pipe(Effect.andThen(notifyWaiters(event))),
   ).pipe(
     Effect.exit,
     Effect.flatMap((exit) =>
@@ -737,7 +741,17 @@ export const open = Effect.fn("AdapterHarness.open")(function* (
         const turnModel = turnOptions.modelSelection ?? modelSelection;
         const turnPolicy = runtimePolicy({ ...policy, ...turnOptions.runtimePolicy });
         const input: ProviderAdapter.ProviderAdapterTurnInput = {
-          appThread: thread,
+          appThread:
+            turnOptions.parentThreadId === undefined
+              ? thread
+              : {
+                  ...thread,
+                  lineage: {
+                    parentThreadId: turnOptions.parentThreadId,
+                    relationshipToParent: "subagent",
+                    rootThreadId: turnOptions.parentThreadId,
+                  },
+                },
           threadId,
           runId,
           runOrdinal: ordinal,

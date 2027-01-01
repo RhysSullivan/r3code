@@ -2666,6 +2666,47 @@ describe("persisted environment queries", () => {
   );
 });
 
+describe("a saved list that is wrong once it is old", () => {
+  const persistence: QueryPersistence<string> = {
+    isForAway: true,
+    load: () => Effect.succeedSome("from yesterday"),
+    save: () => Effect.void,
+  };
+  const dataOf = <A, E>(
+    registry: AtomRegistry.AtomRegistry,
+    atom: Atom.Atom<AsyncResult.AsyncResult<A, E>>,
+  ) => Option.getOrUndefined(AsyncResult.value(registry.get(atom)));
+
+  it.effect("is not shown while its machine is about to answer", () =>
+    Effect.gen(function* () {
+      const answer = yield* Deferred.make<string>();
+      const query = yield* makeEnvironmentQueryHarness(Deferred.await(answer), {
+        persistence,
+        initialState: queryConnectionState({ phase: "connecting" }),
+      });
+      const registry = yield* mountEnvironmentQuery(query.atom);
+      yield* Effect.yieldNow;
+      expect(dataOf(registry, query.atom)).toBeUndefined();
+      yield* SubscriptionRef.set(query.supervisorState, queryConnectionState());
+      yield* Effect.yieldNow;
+      expect(dataOf(registry, query.atom)).toBeUndefined();
+      yield* Deferred.succeed(answer, "now");
+      expect(yield* readEnvironmentQuery(registry, query.atom)).toBe("now");
+    }),
+  );
+
+  it.effect("is shown while its machine is away", () =>
+    Effect.gen(function* () {
+      const query = yield* makeEnvironmentQueryHarness(Effect.succeed("now"), {
+        persistence,
+        initialState: queryConnectionState({ phase: "offline", network: "offline" }),
+      });
+      const registry = yield* mountEnvironmentQuery(query.atom);
+      expect(yield* readEnvironmentQuery(registry, query.atom)).toBe("from yesterday");
+    }),
+  );
+});
+
 describe("atomCommandFailureMessage", () => {
   class RefusedError extends Schema.TaggedError<RefusedError>()("RefusedError", {
     message: Schema.String,

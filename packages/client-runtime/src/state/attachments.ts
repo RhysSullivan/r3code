@@ -1,17 +1,22 @@
-import type {
-  AttachmentCreateUploadUrlInput,
-  AttachmentCreateUploadUrlResult,
-  AttachmentDeleteInput,
+import {
+  ATTACHMENT_UPLOAD_OFFSET_PARAM,
+  ATTACHMENT_UPLOAD_URL_TTL_MS,
+  type AttachmentCreateClientUploadUrlResult,
+  type AttachmentCreateUploadUrlInput,
+  type AttachmentDeleteInput,
 } from "@t3tools/contracts/assets";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  UNLIMITED_FILE_BYTES,
 } from "@t3tools/contracts/chatAttachment";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Result from "effect/Result";
 import { GENERIC_MIME_TYPES, imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import { mSource, msg, plural, part } from "gt-i18n";
 import type { M } from "gt-i18n";
@@ -22,9 +27,11 @@ import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { ConnectionTransientError } from "../connection/model.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import type { IndirectUploadRoute } from "../connection/routes.ts";
-import { translatableDetail } from "../errors/translatable.ts";
+import { translatableDetail, translatableError } from "../errors/translatable.ts";
 import { isLostTransportCause } from "../rpc/client.ts";
+import { attachmentUploadAdvice } from "./attachmentUploads.ts";
 import { createCheckHttpOriginCommand } from "./connections.ts";
+import { shouldRetryThreadOutboxDelivery } from "./threadOutbox.ts";
 import {
   createEnvironmentRpcCommand,
   awaitAtomResult,
@@ -60,6 +67,16 @@ export function isAssetAttachmentNotFoundFailure(error: unknown): boolean {
     "_tag" in error &&
     error._tag === "AssetAttachmentNotFoundError"
   );
+}
+
+/** The server's own sentence when its drive has no room for a file, or is not there. */
+export function attachmentStorageMessage(error: unknown): string | null {
+  return error instanceof Error &&
+    "_tag" in error &&
+    (error._tag === "AttachmentStorageFullError" ||
+      error._tag === "AttachmentStorageUnavailableError")
+    ? error.message
+    : null;
 }
 
 /** Typed as transient, so a send that needs the upload keeps its message and tries again. */
@@ -112,13 +129,13 @@ export function verifyPersistedAttachmentUpload<A, E>(input: {
   );
 }
 
-type AttachmentCreateUploadUrlCommand<E> = AtomCommand<
+export type AttachmentCreateUploadUrlCommand<E> = AtomCommand<
   { readonly environmentId: EnvironmentId; readonly input: AttachmentCreateUploadUrlInput },
-  AttachmentCreateUploadUrlResult,
+  AttachmentCreateClientUploadUrlResult,
   E
 >;
 
-type AttachmentRemoveCommand<E> = AtomCommand<
+export type AttachmentRemoveCommand<E> = AtomCommand<
   { readonly environmentId: EnvironmentId; readonly input: AttachmentDeleteInput },
   unknown,
   E
@@ -218,15 +235,139 @@ export function runAttachmentUploadCycle<E, RE, TE>(input: {
   ).pipe(Effect.withSpan("Attachments.runUploadCycle"));
 }
 
-/**
- * The contract caps what a turn may reference, so a larger advertised value must not admit
- * files the send would then refuse.
- */
-export function clampFileAttachmentUploadBytes(advertisedMaxUploadBytes: number): number {
-  return Math.min(advertisedMaxUploadBytes, PROVIDER_SEND_TURN_MAX_FILE_BYTES);
+/** From this size on, a file goes to a server that can take it in pieces. */
+export const RESUMABLE_UPLOAD_MIN_BYTES = 8 * 1024 * 1024;
+
+const RETRY_WAIT_MAX_MS = 15_000;
+/** Statuses of a proxy whose server is restarting, or of a request that was cut off. */
+const BROKEN_CONNECTION_STATUSES = new Set([408, 429, 502, 503, 504]);
+/** Any other answer that repeats this often, with no byte stored in between, ends the upload. */
+const MAX_REFUSED_PIECES = 6;
+
+export interface UploadPieceAnswer {
+  readonly status: number;
+  /** From the answer's body, when the piece was stored. */
+  readonly receivedBytes: number | null;
 }
 
-/** The largest file a server takes: null when it takes none, the contract's cap until its config is known. */
+/**
+ * Uploads a file piece by piece until the server has all of it. A lost connection, an app that
+ * slept and a server restart only pause it: the server is asked what it has, and the upload goes on
+ * from there. Interrupting it leaves the pieces for the next try with the same `resumeKey`; delete
+ * the id from `onMinted` when the file is no longer wanted.
+ */
+export const runResumableUpload = Effect.fn("Attachments.runResumableUpload")(function* <
+  E,
+  PE,
+>(input: {
+  readonly registry: AtomRegistry.AtomRegistry;
+  readonly createUploadUrl: AttachmentCreateUploadUrlCommand<E>;
+  readonly environmentId: EnvironmentId;
+  readonly upload: AttachmentCreateUploadUrlInput;
+  readonly resumeKey: string;
+  /** Asked for each piece, because a reconnect can change the route. */
+  readonly pieceBytes: () => number;
+  readonly onMinted: (attachmentId: string) => void;
+  /** Bytes the server has or was sent, of the whole file. */
+  readonly onProgress: (sentBytes: number) => void;
+  readonly resolveUploadUrl: (relativeUrl: string) => string | null;
+  /** Called for each lost piece request: the address may no longer be the right one. */
+  readonly onConnectionLost: () => void;
+  /** Sends one piece. `null` is a lost connection; a failure is final. */
+  readonly sendPiece: (piece: {
+    readonly url: string;
+    readonly offset: number;
+    readonly length: number;
+  }) => Effect.Effect<UploadPieceAnswer | null, PE>;
+}): Effect.fn.Return<AttachmentUploadCycleResult> {
+  const { sizeBytes } = input.upload;
+  let attachmentId: string | null = null;
+  let breaks = 0;
+  let refusals = 0;
+  let reached = 0;
+  const pause = Effect.suspend(() =>
+    Effect.sleep(Math.min(RETRY_WAIT_MAX_MS, 500 * 2 ** Math.min(breaks++, 5))),
+  );
+  while (true) {
+    const mintedAt = yield* Clock.currentTimeMillis;
+    const minted = yield* Effect.exit(
+      input.createUploadUrl.run(input.registry, {
+        environmentId: input.environmentId,
+        input: { ...input.upload, type: "file", resumeKey: input.resumeKey },
+      }),
+    );
+    if (Exit.isFailure(minted)) {
+      if (Cause.hasInterruptsOnly(minted.cause)) return yield* Effect.interrupt;
+      const error = requestError(minted.cause);
+      if (!shouldRetryThreadOutboxDelivery(error)) {
+        return { status: "failed", step: "mint", attachmentId, error };
+      }
+      yield* pause;
+      continue;
+    }
+    attachmentId = minted.value.attachmentId;
+    input.onMinted(attachmentId);
+    let offset: number = minted.value.receivedBytes ?? 0;
+    // Pieces that break off still get the file across, however often they do.
+    if (offset > reached) refusals = 0;
+    reached = Math.max(reached, offset);
+    input.onProgress(offset);
+    while (true) {
+      if (offset >= sizeBytes) return { status: "uploaded", attachmentId };
+      if ((yield* Clock.currentTimeMillis) - mintedAt > ATTACHMENT_UPLOAD_URL_TTL_MS / 2) break;
+      const base = input.resolveUploadUrl(minted.value.relativeUrl);
+      if (base === null) {
+        yield* pause;
+        break;
+      }
+      const sent = yield* Effect.result(
+        input.sendPiece({
+          url: `${base}?${ATTACHMENT_UPLOAD_OFFSET_PARAM}=${offset}`,
+          offset,
+          length: Math.min(input.pieceBytes(), sizeBytes - offset),
+        }),
+      );
+      if (Result.isFailure(sent)) {
+        return { status: "failed", step: "transfer", attachmentId, error: sent.failure };
+      }
+      const answer = sent.success;
+      if (answer === null) input.onConnectionLost();
+      if (answer !== null && answer.receivedBytes !== null && answer.receivedBytes > offset) {
+        offset = answer.receivedBytes;
+        reached = Math.max(reached, offset);
+        input.onProgress(offset);
+        breaks = 0;
+        refusals = 0;
+        continue;
+      }
+      if (answer !== null && !BROKEN_CONNECTION_STATUSES.has(answer.status)) {
+        refusals += 1;
+        if (refusals >= MAX_REFUSED_PIECES) {
+          return {
+            status: "failed",
+            step: "transfer",
+            attachmentId,
+            error: translatableError(
+              attachmentUploadAdvice(answer.status) ??
+                msg`Upload rejected (${{ status: answer.status }})`,
+            ),
+          };
+        }
+      }
+      // Ask again what the server has: part of the piece may have arrived, the address may have
+      // expired, and a full drive is explained by that answer.
+      yield* pause;
+      break;
+    }
+  }
+});
+
+/** The limit of an app that sends a file whole, in one request: the native preview app. */
+export function clampFileAttachmentUploadBytes(advertisedMaxUploadBytes: number): number {
+  return Math.min(advertisedMaxUploadBytes, PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES);
+}
+
+/** The largest file a server takes: null when it takes none, any size until its config is known. */
 export function serverFileAttachmentLimit(
   config:
     | {
@@ -237,22 +378,21 @@ export function serverFileAttachmentLimit(
     | null
     | undefined,
 ): number | null {
-  if (!config) return PROVIDER_SEND_TURN_MAX_FILE_BYTES;
-  const advertised = config.environment.capabilities.fileAttachments?.maxUploadBytes;
-  return advertised === undefined ? null : clampFileAttachmentUploadBytes(advertised);
+  if (!config) return UNLIMITED_FILE_BYTES;
+  return config.environment.capabilities.fileAttachments?.maxUploadBytes ?? null;
 }
 
 /**
- * A server offers more than the usual cap to a client on a direct route. A client takes the
- * offer only when it can stream the file and its own route is direct.
+ * A server that takes a file in one request offers more than the usual cap only on a direct
+ * route, and its client checks its own route too. Pieces pass every route.
  */
 export function directFileAttachmentUploadBytes(
   advertisedMaxUploadBytes: number,
   directRoute: boolean,
 ): number {
-  return directRoute
-    ? Math.min(advertisedMaxUploadBytes, PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES)
-    : clampFileAttachmentUploadBytes(advertisedMaxUploadBytes);
+  return directRoute || advertisedMaxUploadBytes > PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES
+    ? advertisedMaxUploadBytes
+    : Math.min(advertisedMaxUploadBytes, PROVIDER_SEND_TURN_MAX_FILE_BYTES);
 }
 
 const kilobyteFormats = new Map<string | undefined, Intl.NumberFormat>();
@@ -285,6 +425,14 @@ export function formatAttachmentSize(
     megabyteFormats.set(locale, format);
   }
   return resolve(msg`${{ size: format.format(sizeBytes / (1024 * 1024)) }} MB`);
+}
+
+/**
+ * Whether a picture over the image limit goes to this server as it is, as a file. A server that
+ * takes files of any size scales the picture down for the agent itself.
+ */
+export function takesLargeImagesAsFiles(maxFileBytes: number | null | undefined): boolean {
+  return (maxFileBytes ?? 0) > PROVIDER_SEND_TURN_MAX_DIRECT_FILE_BYTES;
 }
 
 export function fileAttachmentTooLargeMessage(

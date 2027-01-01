@@ -1,9 +1,11 @@
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
-import type {
-  OrchestrationV2ShellSnapshot,
-  OrchestrationV2ShellStreamItem,
-  OrchestrationV2ThreadShell,
-  OrchestrationV2ThreadShellPatch,
+import {
+  isListedThreadLineage,
+  type OrchestrationV2ShellSnapshot,
+  type OrchestrationV2ShellStreamItem,
+  type OrchestrationV2SubscribeShellInput,
+  type OrchestrationV2ThreadShell,
+  type OrchestrationV2ThreadShellPatch,
 } from "@t3tools/contracts/orchestrationV2";
 import { sameData } from "./sameData.ts";
 
@@ -426,4 +428,22 @@ export function applyShellStreamEvents(
   events: ReadonlyArray<ShellStreamEvent>,
 ): OrchestrationV2ShellSnapshot {
   return applyShellStreamEventsWithStatus(snapshot, events).snapshot;
+}
+
+/** The rows on the way from each subagent up to a listed one, each with where the way goes next. */
+export function heldAncestors(
+  threads: OrchestrationV2ShellSnapshot["threads"],
+): NonNullable<OrchestrationV2SubscribeShellInput["heldAncestors"]> {
+  const ancestorIds = new Set(
+    threads.flatMap(({ lineage }) =>
+      isListedThreadLineage(lineage) || lineage.parentThreadId === null
+        ? []
+        : [lineage.parentThreadId],
+    ),
+  );
+  return threads.flatMap(({ id, lineage }) =>
+    ancestorIds.has(id)
+      ? [[id, isListedThreadLineage(lineage) ? null : lineage.parentThreadId] as const]
+      : [],
+  );
 }

@@ -63,6 +63,9 @@ const isPreviewStreamDialog = (value: unknown): value is PreviewStreamControl["d
 export type PreviewStreamInput =
   | { readonly type: "takeControl" }
   | { readonly type: "releaseControl" }
+  /** Ends a tab held for the user: gives it to the agent, or deletes it. */
+  | { readonly type: "handBack" }
+  | { readonly type: "cancelHold" }
   | {
       readonly type: "dialog";
       /** The dialog the person saw; another may have opened since. */
@@ -243,6 +246,8 @@ export interface PreviewStreamTarget {
   readonly interactive?: boolean;
   /** Starts with frame streaming paused while keeping viewer presence attached. */
   readonly paused?: boolean;
+  /** This viewer shows a held tab's site, Done and Cancel. The server shows such a tab to no other. */
+  readonly userHold?: boolean;
 }
 
 export interface PreviewStreamEvents {
@@ -288,6 +293,10 @@ export function createPreviewStreamClient(
   let maxWidth = Math.max(1, Math.round(target.maxWidth));
   let maxHeight = Math.max(1, Math.round(target.maxHeight));
   let frameCapSupported = false;
+  // Whether this connection said anything yet. A server that takes caps says so first.
+  let announced = false;
+  let connectedCap = "";
+  const cap = () => JSON.stringify({ type: "frameCap", maxWidth, maxHeight });
   const streamUrl = () => {
     const query = new URLSearchParams({
       threadId: target.threadId,
@@ -297,6 +306,7 @@ export function createPreviewStreamClient(
     });
     if (target.interactive === false) query.set("interactive", "false");
     if (paused) query.set("paused", "true");
+    if (target.userHold) query.set("userHold", "true");
     return withDeviceHubQuery(`${target.access.wsBase}/ws?${query.toString()}`, target.access);
   };
   let stopped = false;
@@ -325,7 +335,8 @@ export function createPreviewStreamClient(
   const connect = () => {
     if (stopped) return;
     const connectedPaused = paused;
-    frameCapSupported = false;
+    frameCapSupported = announced = false;
+    connectedCap = cap();
     const ws = new WebSocket(streamUrl());
     ws.binaryType = "arraybuffer";
     socket = ws;
@@ -381,8 +392,17 @@ export function createPreviewStreamClient(
         selectedIndex,
         message: reason,
       } = message as Record<string, unknown>;
+      const first = !announced;
+      announced = true;
       if (type === "frameCapSupported") {
         frameCapSupported = true;
+        if (first && connectedCap !== cap()) ws.send(cap());
+      } else if (first && connectedCap !== cap()) {
+        // An older server only takes the new size with a new connection.
+        socket = null;
+        ws.close();
+        connect();
+        return;
       } else if (type === "hostSetup") {
         hostSetup = decodeHostSetup(event.data);
       } else if (type === "unavailable" && typeof reason === "string") {
@@ -532,8 +552,11 @@ export function createPreviewStreamClient(
       if (stopped || (nextWidth === maxWidth && nextHeight === maxHeight)) return true;
       maxWidth = nextWidth;
       maxHeight = nextHeight;
+      // A panel still settles while it connects. A new connection would drop control, and with it
+      // what the user types, so the size waits for the server's first word.
+      if (!announced) return true;
       if (socket?.readyState !== WebSocket.OPEN || !frameCapSupported) return false;
-      socket.send(JSON.stringify({ type: "frameCap", maxWidth, maxHeight }));
+      socket.send(cap());
       return true;
     },
     stop: () => {

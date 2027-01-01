@@ -92,6 +92,7 @@ import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import {
   htmlRenderFromToolItem,
   SEND_TO_USER_TOOL_NAME,
+  sentMessageExtrasFromToolItem,
   sentMessageFromToolItem,
 } from "@t3tools/shared/toolOutput";
 import { compareSemverVersions } from "@t3tools/shared/semver";
@@ -252,12 +253,18 @@ interface ActiveTurn {
   steerReconciliation: Fiber.Fiber<void> | undefined;
   // Reconnects replay finished tools, so each nested html_render / send_to_user takes its record only once.
   readonly takenPages: Set<string>;
-  readonly takenSentMessages: Map<string, string | null>;
+  readonly takenSentMessages: Map<string, SentMessage | null>;
   heldEnd: (TurnTerminal & { readonly marker?: ExecutionMarker }) | undefined;
   awaitingStart: boolean;
   /** Prefixes tool IDs, which some models repeat in other turns, threads and subagents. */
   readonly scope: string;
   usedSubagents: boolean;
+}
+
+/** What the user was shown, and what it is in their Notifications by. */
+interface SentMessage {
+  readonly sentMessage: string;
+  readonly workDoneId?: string;
 }
 
 interface SubagentCall {
@@ -551,7 +558,7 @@ const sessionRules = (
   mcpServerName: string | null,
   userTools: UserToolRules,
 ): ReadonlyArray<Rule> => [
-  ...(policy.runtimeMode === "full-access"
+  ...(policy.runtimeMode === "full-access" || policy.runtimeMode === "auto"
     ? [rule("*", "allow")]
     : [
         rule("shell", "ask"),
@@ -1222,7 +1229,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         }
       }).pipe(Effect.timeoutOption(remaining));
     });
-    const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent, Cause.Done>();
+    const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterStreamEvent, Cause.Done>();
     const threads = new Map<string, ThreadState>();
     type McpTarget = { readonly name: string; readonly directory: string };
     const mcpKey = (mcp: McpTarget) => `${mcp.directory}\0${mcp.name}`;
@@ -1936,7 +1943,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       const nestedSentMessages: Array<{
         readonly index: number;
         readonly messageId: string;
-        readonly sentMessage: string;
+        readonly sent: SentMessage;
       }> = [];
       const seenSentMessages = new Set<string>();
       if (mcpServerName !== undefined) {
@@ -1948,8 +1955,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           const existing = turn.takenSentMessages.get(messageId);
           if (existing !== undefined) {
             if (existing !== null) {
-              seenSentMessages.add(existing);
-              nestedSentMessages.push({ index, messageId, sentMessage: existing });
+              seenSentMessages.add(existing.sentMessage);
+              nestedSentMessages.push({ index, messageId, sent: existing });
             }
             continue;
           }
@@ -1958,14 +1965,17 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             SEND_TO_USER_TOOL_NAME,
             input,
           );
-          const sentMessage = sentMessageFromToolItem({
-            toolName: SEND_TO_USER_TOOL_NAME,
-            output: recovered,
-          });
-          turn.takenSentMessages.set(messageId, sentMessage ?? null);
-          if (sentMessage !== undefined) {
-            seenSentMessages.add(sentMessage);
-            nestedSentMessages.push({ index, messageId, sentMessage });
+          const item = { toolName: SEND_TO_USER_TOOL_NAME, output: recovered };
+          const sentMessage = sentMessageFromToolItem(item);
+          const { workDoneId } = sentMessageExtrasFromToolItem(item);
+          const sent =
+            sentMessage === undefined
+              ? null
+              : { sentMessage, ...(workDoneId === undefined ? {} : { workDoneId }) };
+          turn.takenSentMessages.set(messageId, sent);
+          if (sent !== null) {
+            seenSentMessages.add(sent.sentMessage);
+            nestedSentMessages.push({ index, messageId, sent });
           }
         }
       }
@@ -2009,12 +2019,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         readonly toolName: string;
         readonly input: Record<string, unknown>;
         readonly output: Record<string, unknown>;
-      }> = nestedSentMessages.map(({ index, messageId, sentMessage }) => ({
+      }> = nestedSentMessages.map(({ index, messageId, sent }) => ({
         index,
         id: messageId,
         toolName: `t3-code.${SEND_TO_USER_TOOL_NAME}`,
-        input: { message: sentMessage },
-        output: { sentMessage },
+        input: { message: sent.sentMessage },
+        output: { ...sent },
       }));
       for (const { index, input } of pages) {
         const pageId = `${nativeId}:${HTML_RENDER_TOOL_NAME}:${index}`;
@@ -3217,6 +3227,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         driver,
         detail: wake.detail,
         messageId: wake.messageId,
+        sendFence: (fence) => Queue.offer(events, fence),
         ...(notification === null ? {} : { notification }),
         dispatchIfCurrent: (dispatch) =>
           wake.dropped ? Effect.succeedNone : Effect.asSome(dispatch),
@@ -5978,8 +5989,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       registered: ReadonlyArray<{ readonly name: string }> = [],
     ) {
       const plan = policy.interactionMode === "plan";
+      const allowAll = policy.runtimeMode === "full-access" || policy.runtimeMode === "auto";
       const paths =
-        policy.runtimeMode === "full-access" && !plan
+        allowAll && !plan
           ? []
           : yield* pathsFor(thread.directory, plan ? [thread.agent, "plan"] : [thread.agent]);
       const tools =
@@ -5996,7 +6008,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       return sessionRules(
         policy,
         paths,
-        policy.runtimeMode === "full-access" ? [] : thread.grants,
+        allowAll ? [] : thread.grants,
         appThreadId === null ? null : yield* mcpServerNameFor(appThreadId),
         {
           // An external server may be that desktop app, so its browser stays.
@@ -6332,6 +6344,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       return seen;
     };
 
+    // An external server may not share T3's attachment directory.
+    const imagesNotShown = connection.external
+      ? "this OpenCode server may not have T3 Code's files"
+      : undefined;
+
     const promptText = Effect.fnUntraced(function* (
       turnInput: ProviderAdapter.ProviderAdapterTurnInput,
     ) {
@@ -6341,14 +6358,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           attachments: turnInput.message.attachments,
           resolveAttachmentPath: host.resolveAttachmentPath,
           resolveExtractedTextPath: host.resolveExtractedTextPath,
+          imagesNotShown,
         }),
       );
     });
 
     const promptImages = Effect.fnUntraced(function* (attachments: ReadonlyArray<ChatAttachment>) {
       const images: Array<PromptImages.PromptImage> = [];
-      // An external server may not share T3's attachment directory.
-      if (connection.external) return images;
+      if (imagesNotShown !== undefined) return images;
       for (const attachment of attachments) {
         if (!isProviderNativeImageAttachment(attachment)) continue;
         const path = host.resolveAttachmentPath(attachment);
@@ -6698,18 +6715,21 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               environment: connection.environment,
             }),
       );
+      const captain = McpProviderSession.isCaptainSession(mcpSession);
       const runtime = {
         agentFeedback: mcpAvailable ? (turnInput.agentFeedback ?? "off") : "off",
+        groupChats: mcpAvailable && turnInput.groupChats === true,
         harness: "OpenCode",
         runtimePolicy: turnInput.runtimePolicy,
+        pullRequestLinking: !captain,
       };
       const guidance = [
         t3OrchestrationSystemPrompt(
-          mcpAvailable,
+          mcpAvailable && !captain,
           mcpSession?.capabilities?.has("device") === true,
           mcpSession?.capabilities?.has("preview") === true,
         ),
-        mcpAvailable
+        mcpAvailable && !captain
           ? 'To wait for a background shell you started (tests, a build), call `t3_background_wait` with `taskIds: ["<shellId>"]` before you end your turn. If it ends only after the user acts, such as approving a sign-in link you sent, also pass `needsUserAction: true`. Do not mark work you leave running, or PRs.'
           : undefined,
       ];
@@ -6969,6 +6989,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       return mentions.filter((name) => known.has(name));
     });
 
+    /** Inputs whose submission began. A start that fails before that sent nothing. */
+    const submittedPrompts = new WeakSet<ProviderAdapter.ProviderAdapterTurnInput>();
     const submit = Effect.fnUntraced(function* (
       sessionId: string,
       turnInput: ProviderAdapter.ProviderAdapterTurnInput,
@@ -7501,6 +7523,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           startingTurns.delete(turnInput);
           if (started === undefined) return;
           const { state, sessionId, turn, promptId } = started;
+          submittedPrompts.add(turnInput);
           turn.submitting = true;
           yield* submit(sessionId, turnInput, state, turn, promptId).pipe(
             Effect.ensuring(
@@ -7557,6 +7580,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                     providerThreadId: turnInput.providerThread.id,
                     runId: turnInput.runId,
                     cause,
+                    ...(submittedPrompts.has(turnInput) ? {} : { promptNotTaken: true }),
                   }),
             ),
           ),
@@ -7616,6 +7640,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                 attachments: steerInput.message.attachments,
                 resolveAttachmentPath: host.resolveAttachmentPath,
                 resolveExtractedTextPath: host.resolveExtractedTextPath,
+                imagesNotShown,
               }),
             );
             const skills = yield* skillsMentioned(

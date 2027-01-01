@@ -1,31 +1,25 @@
 import { mSource, msg, plural, part } from "gt-i18n";
 import type { M } from "gt-i18n";
-import type { CheckpointScopeId, RunId } from "@t3tools/contracts/baseSchemas";
-import type { ThreadTurnRepositoryDiff } from "@t3tools/contracts/checkpointDiff";
+import type { CheckpointScopeId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { VcsStatusResult } from "@t3tools/contracts/git";
-import {
-  repositoryRewindCheckpoint,
-  type OrchestrationV2Checkpoint,
-  type OrchestrationV2CheckpointFileTotals,
-  type OrchestrationV2CheckpointScope,
-  type OrchestrationV2ThreadProjection,
+import type {
+  OrchestrationV2CheckpointScope,
+  OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
 import {
   TASK_FOLDER_DEFAULT_REPOSITORIES_MAX,
   type TaskFolder,
   type WorkspaceFolder,
 } from "@t3tools/contracts/workspaceFolders";
-import { quoteGitPatchPath, unquoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import { fileBasename, isAbsolutePath } from "@t3tools/shared/path";
-
-type ChangedFiles = OrchestrationV2Checkpoint["files"];
 
 /** One tracked Git repository a thread reaches. */
 export interface ThreadRepositoryScope {
   readonly scopeId: CheckpointScopeId;
   /** Display name. */
   readonly name: string;
-  /** Stable identity; matches `ThreadTurnDiff.repositories[].repositoryPath`. */
+  /** Stable identity: the tracked path of the project folder. */
   readonly repositoryPath: string;
   /** The repository folder on the environment's disk; file paths resolve against it. */
   readonly cwd: string;
@@ -36,52 +30,7 @@ export interface ThreadRepositoryScope {
   readonly relativePath?: string;
 }
 
-/** What one turn changed in one repository. `files` paths are relative to the repository. */
-export interface TurnRepositoryChanges extends ThreadRepositoryScope {
-  /** May be a prefix of the changed files when `filesTotal` is set. */
-  readonly files: ChangedFiles;
-  readonly filesTotal?: OrchestrationV2CheckpointFileTotals;
-  /** The turn changed this repository, but nothing was recorded before it to compare with. */
-  readonly baselineMissing: boolean;
-}
-
-interface ChangedFileList {
-  readonly files: ChangedFiles;
-  readonly filesTotal?: OrchestrationV2CheckpointFileTotals | undefined;
-}
-
-/** A turn's own files plus its repositories; `ThreadCheckpointSummary` has this shape. */
-export interface TurnChangesSource extends ChangedFileList {
-  readonly repositories?: ReadonlyArray<TurnRepositoryChanges> | undefined;
-}
-
-export interface TurnChanges {
-  /** Files changed in the thread's own folder, relative to it. */
-  readonly rootFiles: ChangedFiles;
-  readonly repositories: ReadonlyArray<TurnRepositoryChanges>;
-  /** Across the thread's folder and every repository. */
-  readonly totals: OrchestrationV2CheckpointFileTotals;
-}
-
-/** One patch of a turn diff. Its file paths are relative to `relativePath`. */
-export interface TurnDiffSection {
-  readonly key: string;
-  readonly name: string;
-  /** Null for the thread's own folder. */
-  readonly repositoryPath: string | null;
-  /** Empty for the thread's own folder. */
-  readonly relativePath: string;
-  readonly diff: string;
-}
-
-const ROOT_SECTION_KEY = ".";
-const NO_REPOSITORY_CHANGES: ReadonlyArray<TurnRepositoryChanges> = Object.freeze([]);
-const NO_TURN_REPOSITORY_CHANGES: ReadonlyMap<
-  RunId,
-  ReadonlyArray<TurnRepositoryChanges>
-> = new Map();
-
-export function isRepositoryCheckpointScope(
+function isRepositoryCheckpointScope(
   scope: Pick<OrchestrationV2CheckpointScope, "repositoryPath">,
 ): boolean {
   return typeof scope.repositoryPath === "string";
@@ -92,35 +41,6 @@ export function repositoryCheckpointScopeIds(
   scopes: ReadonlyArray<Pick<OrchestrationV2CheckpointScope, "id" | "repositoryPath">>,
 ): ReadonlySet<CheckpointScopeId> {
   return new Set(scopes.flatMap((scope) => (isRepositoryCheckpointScope(scope) ? [scope.id] : [])));
-}
-
-/**
- * What a rewind to `checkpoint`, the thread's own rewind target, can restore on disk: every file,
- * only the repositories of a task folder whose project folder has no snapshot, or nothing.
- * The server refuses a file rewind this does not offer.
- */
-export function rewindFileRestore(input: {
-  readonly projection: Pick<OrchestrationV2ThreadProjection, "checkpoints" | "checkpointScopes">;
-  readonly checkpoint:
-    | Pick<OrchestrationV2Checkpoint, "status" | "appRunOrdinal" | "conversationOnly">
-    | undefined;
-  readonly taskFolder: Pick<TaskFolder, "projectIsWorktree"> | null | undefined;
-}): "files" | "repositories" | null {
-  const { checkpoint, projection } = input;
-  if (checkpoint === undefined || checkpoint.conversationOnly) return null;
-  if (checkpoint.status === "ready") return "files";
-  if (checkpoint.status !== "missing" || input.taskFolder?.projectIsWorktree !== false) return null;
-  const targetOrdinal = checkpoint.appRunOrdinal ?? 0;
-  return projection.checkpointScopes.some(
-    (scope) =>
-      isRepositoryCheckpointScope(scope) &&
-      repositoryRewindCheckpoint(
-        projection.checkpoints.filter((candidate) => candidate.scopeId === scope.id),
-        targetOrdinal,
-      ) !== null,
-  )
-    ? "repositories"
-    : null;
 }
 
 function pathSegments(path: string): { root: string; segments: string[] } | undefined {
@@ -203,187 +123,6 @@ export function threadRepositoryScopes(
           ],
     )
     .sort(byNameThenPath);
-}
-
-// Rows compare a turn's repositories by identity, so an unchanged turn keeps the same objects
-// while later turns append checkpoints.
-const changesByCheckpoint = new WeakMap<
-  OrchestrationV2Checkpoint,
-  {
-    readonly scope: OrchestrationV2CheckpointScope;
-    readonly threadCwd: string | undefined;
-    readonly changes: TurnRepositoryChanges;
-  }
->();
-const turnChangesByFirst = new WeakMap<
-  TurnRepositoryChanges,
-  ReadonlyArray<TurnRepositoryChanges>
->();
-
-/**
- * Per run, the repositories it changed, by name and then path. A run that changed none has no
- * entry. Unchanged runs keep their array across calls.
- */
-export function deriveTurnRepositoryChanges(
-  projection: Pick<OrchestrationV2ThreadProjection, "checkpoints" | "checkpointScopes">,
-): ReadonlyMap<RunId, ReadonlyArray<TurnRepositoryChanges>> {
-  const scopes = projection.checkpointScopes;
-  if (!scopes.some(isRepositoryCheckpointScope)) return NO_TURN_REPOSITORY_CHANGES;
-  const scopeById = new Map(scopes.map((scope) => [scope.id, scope]));
-  const withoutBaseline = new Set<string>();
-  for (const checkpoint of projection.checkpoints) {
-    if (checkpoint.status === "missing") {
-      withoutBaseline.add(`${checkpoint.scopeId}\u0000${checkpoint.ordinalWithinScope + 1}`);
-    }
-  }
-  const byRun = new Map<RunId, TurnRepositoryChanges[]>();
-  for (const checkpoint of projection.checkpoints) {
-    if (checkpoint.runId === null || checkpoint.status !== "ready") continue;
-    const scope = scopeById.get(checkpoint.scopeId);
-    if (scope?.repositoryPath === undefined) continue;
-    const baselineMissing =
-      checkpoint.files.length === 0 &&
-      withoutBaseline.has(`${checkpoint.scopeId}\u0000${checkpoint.ordinalWithinScope}`);
-    if (checkpoint.files.length === 0 && !baselineMissing) continue;
-    const threadCwd =
-      scope.parentScopeId === null ? undefined : scopeById.get(scope.parentScopeId)?.cwd;
-    const cached = changesByCheckpoint.get(checkpoint);
-    let changes = cached?.changes;
-    if (
-      cached === undefined ||
-      changes === undefined ||
-      cached.scope !== scope ||
-      cached.threadCwd !== threadCwd ||
-      changes.baselineMissing !== baselineMissing
-    ) {
-      changes = {
-        ...repositoryScope(scope, scope.repositoryPath, threadCwd),
-        files: checkpoint.files,
-        ...(checkpoint.filesTotal === undefined ? {} : { filesTotal: checkpoint.filesTotal }),
-        baselineMissing,
-      };
-      changesByCheckpoint.set(checkpoint, { scope, threadCwd, changes });
-    }
-    const forRun = byRun.get(checkpoint.runId);
-    if (forRun === undefined) byRun.set(checkpoint.runId, [changes]);
-    else forRun.push(changes);
-  }
-  const stable = new Map<RunId, ReadonlyArray<TurnRepositoryChanges>>();
-  for (const [runId, repositories] of byRun) {
-    repositories.sort(byNameThenPath);
-    const first = repositories[0]!;
-    const previous = turnChangesByFirst.get(first);
-    if (
-      previous !== undefined &&
-      previous.length === repositories.length &&
-      previous.every((entry, index) => entry === repositories[index])
-    ) {
-      stable.set(runId, previous);
-    } else {
-      turnChangesByFirst.set(first, repositories);
-      stable.set(runId, repositories);
-    }
-  }
-  return stable;
-}
-
-/** Totals for a file list that may be a prefix of what changed. */
-function changedFileTotals(list: ChangedFileList): OrchestrationV2CheckpointFileTotals {
-  if (list.filesTotal !== undefined) return list.filesTotal;
-  let additions = 0;
-  let deletions = 0;
-  for (const file of list.files) {
-    additions += file.additions;
-    deletions += file.deletions;
-  }
-  return { count: list.files.length, additions, deletions };
-}
-
-/** A turn's changed files: the thread folder's own, then each repository's, with totals. */
-export function turnChanges(turn: TurnChangesSource): TurnChanges {
-  const repositories = turn.repositories ?? NO_REPOSITORY_CHANGES;
-  const totals = { ...changedFileTotals(turn) };
-  for (const repository of repositories) {
-    const repositoryTotals = changedFileTotals(repository);
-    totals.count += repositoryTotals.count;
-    totals.additions += repositoryTotals.additions;
-    totals.deletions += repositoryTotals.deletions;
-  }
-  return { rootFiles: turn.files, repositories, totals };
-}
-
-/**
- * Whether a turn has changes to show. The thread folder's own checkpoint need not be ready: a
- * plain folder holding repositories never has one, and its turns still change those repositories.
- */
-export function turnHasChanges(turn: TurnChangesSource): boolean {
-  return turn.files.length > 0 || (turn.repositories?.length ?? 0) > 0;
-}
-
-/** A repository file's path from the thread's folder, as the turn diff sections name it. */
-export function repositoryFilePath(relativePath: string, filePath: string): string {
-  return relativePath === "" || relativePath === "." ? filePath : `${relativePath}/${filePath}`;
-}
-
-/**
- * The patches of a turn diff, the thread folder's own first. Empty patches are left out, so a
- * diff without repositories gives its one patch or nothing.
- */
-export function turnDiffSections(
-  diff: {
-    readonly diff: string;
-    readonly repositories?: ReadonlyArray<ThreadTurnRepositoryDiff> | undefined;
-  },
-  rootName: string,
-): ReadonlyArray<TurnDiffSection> {
-  const root: ReadonlyArray<TurnDiffSection> =
-    diff.diff.trim() === ""
-      ? []
-      : [
-          {
-            key: ROOT_SECTION_KEY,
-            name: rootName,
-            repositoryPath: null,
-            relativePath: "",
-            diff: diff.diff,
-          },
-        ];
-  return [
-    ...root,
-    ...(diff.repositories ?? []).flatMap((repository) =>
-      repository.diff.trim() === ""
-        ? []
-        : [
-            {
-              key: repository.repositoryPath,
-              name: repository.name,
-              repositoryPath: repository.repositoryPath,
-              relativePath: repository.relativePath,
-              diff: repository.diff,
-            },
-          ],
-    ),
-  ];
-}
-
-/**
- * The repository section a thread-relative path belongs to, and the path inside that repository.
- * Null for a file of the thread's own folder.
- */
-export function repositorySectionForPath(
-  sections: ReadonlyArray<TurnDiffSection>,
-  filePath: string,
-): { readonly section: TurnDiffSection; readonly path: string } | null {
-  let match: { readonly section: TurnDiffSection; readonly path: string } | null = null;
-  for (const section of sections) {
-    if (section.repositoryPath === null || section.relativePath === "") continue;
-    const prefix = `${section.relativePath}/`;
-    if (!filePath.startsWith(prefix)) continue;
-    if (match === null || section.relativePath.length > match.section.relativePath.length) {
-      match = { section, path: filePath.slice(prefix.length) };
-    }
-  }
-  return match;
 }
 
 /** How many repository sections a thread shows before the rest fold behind "Show N more". */
@@ -824,113 +563,70 @@ export function repositorySectionSummary(
   };
 }
 
-const TRUNCATION_MARKER = /(?:\r?\n){1,2}\[truncated\]\s*$/;
-const QUOTED_PATH = String.raw`"(?:[^"\\]|\\.)*"`;
-const GIT_HEADER_PATHS = new RegExp(`^(${QUOTED_PATH}|a/.*?) (${QUOTED_PATH}|b/.*)$`);
-const HEADER_PATH_LINES = [
-  ["--- ", "a/"],
-  ["+++ ", "b/"],
-  ["rename from ", ""],
-  ["rename to ", ""],
-  ["copy from ", ""],
-  ["copy to ", ""],
-] as const;
-
-function pathInFolder(token: string, folder: string, side: "a/" | "b/" | ""): string {
-  const quoted = token.length >= 2 && token.startsWith('"') && token.endsWith('"');
-  const path = quoted ? unquoteGitPatchPath(token) : token;
-  if (path === "/dev/null" || !path.startsWith(side)) return token;
-  return quoteGitPatchPath(`${side}${folder}/${path.slice(side.length)}`);
-}
-
-function gitHeaderPaths(
-  paths: string,
-  lines: readonly string[],
-  index: number,
-): readonly [string, string] | null {
-  // An unchanged name is repeated, which settles where a name holding " b/" ends.
-  const middle = (paths.length - 1) / 2;
-  if (
-    Number.isInteger(middle) &&
-    paths.startsWith("a/") &&
-    paths.startsWith(" b/", middle) &&
-    paths.slice(2, middle) === paths.slice(middle + 3)
-  ) {
-    return [paths.slice(0, middle), paths.slice(middle + 1)];
-  }
-  // A renamed source may itself contain " b/". Its metadata gives the exact boundary.
-  if (paths.startsWith("a/") && paths.includes(" b/")) {
-    for (let i = index + 1; i < lines.length; i++) {
-      const line = lines[i]!;
-      if (line.startsWith("diff --git ") || line.startsWith("@@") || line === "GIT binary patch")
-        break;
-      const from = /^(?:rename|copy) from (.+)$/.exec(line);
-      if (!from) continue;
-      const source = `a/${from[1]}`;
-      if (paths.startsWith(`${source} `)) return [source, paths.slice(source.length + 1)];
-      break;
-    }
-  }
-  const match = GIT_HEADER_PATHS.exec(paths);
-  return match ? [match[1]!, match[2]!] : null;
-}
-
-function patchInFolder(patch: string, folder: string): string {
-  let inHeader = false;
-  let paths: readonly [string, string] | null = null;
-  return patch
-    .split("\n")
-    .map((line, index, lines) => {
-      if (line.startsWith("diff --git ")) {
-        inHeader = true;
-        paths = gitHeaderPaths(line.slice("diff --git ".length), lines, index);
-        return paths === null
-          ? line
-          : `diff --git ${pathInFolder(paths[0], folder, "a/")} ${pathInFolder(paths[1], folder, "b/")}`;
-      }
-      if (!inHeader) return line;
-      if (line.startsWith("@@") || line === "GIT binary patch") {
-        inHeader = false;
-        return line;
-      }
-      for (const [lead, side] of HEADER_PATH_LINES) {
-        if (!line.startsWith(lead)) continue;
-        const tab = line.endsWith("\t") ? "\t" : "";
-        const token = line.slice(lead.length, line.length - tab.length);
-        return `${lead}${pathInFolder(token, folder, side)}${tab}`;
-      }
-      if (!paths || !line.startsWith("Binary files ")) return line;
-      // A filename can contain " and ". Use the paths from this file's diff header.
-      const before =
-        line === `Binary files /dev/null and ${paths[1]} differ` ? "/dev/null" : paths[0];
-      const after =
-        line === `Binary files ${paths[0]} and /dev/null differ` ? "/dev/null" : paths[1];
-      return line === `Binary files ${before} and ${after} differ`
-        ? // oxlint-disable-next-line t3code/no-untranslated-copy -- a line of Git patch text, parsed as a diff
-          `Binary files ${pathInFolder(before, folder, "a/")} and ${pathInFolder(after, folder, "b/")} differ`
-        : line;
-    })
-    .join("\n");
-}
-
 /**
- * A turn diff as the one patch review shows. Each tracked repository's files are renamed from
- * the thread's folder, so the same path in two repositories stays two files and a review comment
- * names a path the agent can open.
+ * A tracked repository the Git sheets act on instead of the thread's own folder. The thread still
+ * owns the work, but its branch and worktree never follow this folder.
  */
-export function reviewTurnDiffText(diff: Parameters<typeof turnDiffSections>[0]): string {
-  const sections = turnDiffSections(diff, "");
-  if (sections.every((section) => section.repositoryPath === null)) return diff.diff;
-  let truncated = false;
-  const patches = sections.map((section) => {
-    const marker = TRUNCATION_MARKER.exec(section.diff);
-    truncated ||= marker !== null;
-    const text = marker === null ? section.diff : section.diff.slice(0, marker.index);
-    const patch =
-      section.relativePath === "" || section.relativePath === "."
-        ? text
-        : patchInFolder(text, section.relativePath);
-    return patch.endsWith("\n") ? patch : `${patch}\n`;
-  });
-  return `${patches.join("")}${truncated ? "\n[truncated]" : ""}`;
+export interface GitRepositoryTarget {
+  /** Tells the folder from the others shown beside it; the repository's path. */
+  readonly key: string;
+  readonly cwd: string;
+  readonly name: string;
+}
+
+// A type alias, not an interface: route params need an implicit index signature.
+export type GitRepositoryRouteParams = {
+  readonly repositoryPath?: string;
+  readonly repositoryCwd?: string;
+  readonly repositoryName?: string;
+};
+
+function folderName(cwd: string): string {
+  return cwd.replaceAll("\\", "/").split("/").findLast(Boolean) ?? cwd;
+}
+
+/** Undefined when the route acts on the thread's own folder. */
+export function gitRepositoryTargetFromRoute(
+  params: GitRepositoryRouteParams,
+): GitRepositoryTarget | undefined {
+  const cwd = params.repositoryCwd?.trim() ?? "";
+  if (cwd.length === 0) return undefined;
+  const name = params.repositoryName?.trim() ?? "";
+  return { key: params.repositoryPath ?? cwd, cwd, name: name.length > 0 ? name : folderName(cwd) };
+}
+
+export function gitRepositoryRouteParams(
+  repository: GitRepositoryTarget | undefined,
+): GitRepositoryRouteParams {
+  return repository === undefined
+    ? {}
+    : {
+        repositoryPath: repository.key,
+        repositoryCwd: repository.cwd,
+        repositoryName: repository.name,
+      };
+}
+
+/** Pins by thread, kept for the session only: a relaunch shows the repositories the thread changed. */
+export type ThreadRepositoryPins = Readonly<Record<string, ReadonlyArray<PinnedThreadRepository>>>;
+
+const NO_PINS: ReadonlyArray<PinnedThreadRepository> = Object.freeze([]);
+
+const threadPinsKey = (ref: ScopedThreadRef) => `${ref.environmentId}\u0000${ref.threadId}`;
+
+export function threadRepositoryPins(
+  pins: ThreadRepositoryPins,
+  ref: ScopedThreadRef | null,
+): ReadonlyArray<PinnedThreadRepository> {
+  return ref === null ? NO_PINS : (pins[threadPinsKey(ref)] ?? NO_PINS);
+}
+
+export function updateThreadRepositoryPins(
+  pins: ThreadRepositoryPins,
+  ref: ScopedThreadRef,
+  change: (pinned: ReadonlyArray<PinnedThreadRepository>) => ReadonlyArray<PinnedThreadRepository>,
+): ThreadRepositoryPins {
+  const pinned = threadRepositoryPins(pins, ref);
+  const next = change(pinned);
+  return next === pinned ? pins : { ...pins, [threadPinsKey(ref)]: next };
 }

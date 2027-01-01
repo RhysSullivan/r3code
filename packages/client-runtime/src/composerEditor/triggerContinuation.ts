@@ -138,7 +138,7 @@ export function settleComposerSearch<
     readonly path?: string;
     /** `searchText` from `rankComposerModelMentions`. */
     readonly modelSearchText?: string;
-    /** From `matchComposerThreadItems`. */
+    /** From `matchComposerProjectAndThreadItems`. */
     readonly matchedByTypo?: boolean;
   },
 >(input: {

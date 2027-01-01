@@ -470,6 +470,7 @@ export const makeFakeAcpRuntime = Effect.fn("AcpTesting.makeFakeAcpRuntime")(fun
   };
 
   const runtime: AcpSessionRuntime["Service"] = {
+    processPid: 0,
     handleRequestPermission: (handler) =>
       Effect.sync(() => {
         permissionHandler = handler;

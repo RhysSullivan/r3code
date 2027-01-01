@@ -56,7 +56,7 @@ export function systemNoticeLabel(message: string, resolve: M = mSource): string
   return message === CHECKPOINT_TOO_LARGE_NOTICE
     ? resolve(
         msg(
-          "Checkpoint skipped: over 256 MB of new data in a project folder. Its changes in this turn can't be shown as a diff, and a rewind may not restore it. To save checkpoints again, add large build or cache folders to .gitignore.",
+          "T3 Code skipped this file snapshot because a project folder had over 256 MB of new data.",
         ),
       )
     : runStopReasonLabel(message, resolve);
@@ -280,4 +280,18 @@ const INSTALL_HINTS = [
 export function sourceControlInstallHintText(hint: string, resolve: M = mSource): string {
   const known = INSTALL_HINTS.find((entry) => mSource(entry) === hint);
   return known === undefined ? hint : resolve(known);
+}
+
+/**
+ * A new thread's mode: the draft's choice unless the managed ceiling refuses it, then the
+ * default, which the server already reads back at or below the ceiling.
+ */
+export function resolveNewThreadRuntimeMode(
+  draftMode: RuntimeMode | undefined,
+  defaultMode: RuntimeMode,
+  policy: ManagedPolicySummary | undefined,
+): RuntimeMode {
+  return draftMode !== undefined && managedRuntimeModeDenial(policy, draftMode) === undefined
+    ? draftMode
+    : defaultMode;
 }

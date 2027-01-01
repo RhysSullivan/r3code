@@ -3,6 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   matchComposerEnvironmentItems,
+  matchComposerProjectAndThreadItems,
   matchComposerProjectItems,
   matchComposerThreadItems,
   type ComposerProjectCandidate,
@@ -10,6 +11,7 @@ import {
 } from "./composerThreadItems.ts";
 import { settleComposerSearch } from "./composerEditor/triggerContinuation.ts";
 import { makeThreadOpenLedger } from "./state/threadSearch.ts";
+import type { TopicProject } from "./topicProjects.ts";
 
 const environmentId = EnvironmentId.make("env-composer");
 
@@ -32,7 +34,7 @@ it("references projects by their host folder, leaving out other machines, archiv
       type: "path",
       path: "/work/Shared code",
       label: "Common library",
-      description: "/work/Shared code",
+      description: "Folder · /work/Shared code",
     },
   ];
   expect(matchComposerProjectItems({ projects, environmentId, query: " COMMON " })).toEqual(
@@ -188,6 +190,171 @@ it("offers a thread found by a typo only when no other result holds the typed te
   expect(offered("astra", [unrelated])).toEqual(["Trial attract demos", "aStreamReader.ts"]);
   // The typo pass also finds text inside a word, which is a real match.
   expect(offered("model", [{ label: "model.ts" }])).toEqual(["Remodel settings", "model.ts"]);
+});
+
+describe("Claude Projects in the @ menu", () => {
+  const vps = EnvironmentId.make("env-vps");
+  const copy = (
+    copyEnvironmentId: EnvironmentId,
+    slug: string,
+    name: string,
+    coordinatorThreadId: string | null,
+    threadIds: ReadonlyArray<string> = [],
+  ): TopicProject["copies"][number] => ({
+    environmentId: copyEnvironmentId,
+    project: {
+      slug,
+      name,
+      summary: "",
+      repos: [],
+      memoryGeneralEnabled: true,
+      coordinatorThreadId: coordinatorThreadId === null ? null : ThreadId.make(coordinatorThreadId),
+      threadIds: threadIds.map((id) => ThreadId.make(id)),
+      suggestedThreadIds: [],
+      effectiveThreadIds: [],
+      kbStats: {
+        knowledgeTokens: 0,
+        searchThreshold: 50_000,
+        maxTokens: 2_000_000,
+        useSearch: false,
+        fileCount: 0,
+        docCount: 0,
+        reportCount: 0,
+      },
+      openAskCount: 0,
+      reportCount: 0,
+      topicCount: 0,
+      updatedAt: "2026-10-01T00:00:00.000Z",
+    },
+  });
+  const merged = (...copies: ReadonlyArray<TopicProject["copies"][number]>): TopicProject => ({
+    slug: copies[0]!.project.slug,
+    name: copies[0]!.project.name,
+    primary: copies[0]!,
+    copies,
+    assignedThreadIds: copies.flatMap(({ project }) => project.threadIds),
+  });
+  const offered = (
+    projects: ReadonlyArray<TopicProject>,
+    shells: ReadonlyArray<ComposerThreadCandidate>,
+    query = "evergreen",
+  ) =>
+    matchComposerProjectAndThreadItems({
+      threadOpens: makeThreadOpenLedger(),
+      shells,
+      projects,
+      environmentId,
+      linkedEnvironments: new Map([[vps, "Hetzner VPS"]]),
+      excludeThreadId: null,
+      query,
+      now: Date.parse("2026-10-23T00:00:00.000Z"),
+    });
+  const rows = (...args: Parameters<typeof offered>) =>
+    offered(...args).map((item) => `${item.label} | ${item.description}`);
+
+  it("puts the project first and lets it stand for its main chat, not its other chats", () => {
+    const shells = [
+      shell("main", "Evergreen", { latestUserMessageAt: "2026-10-22T23:00:00.000Z" }),
+      shell("old", "Evergreen"),
+      shell("worker", "Evergreen Hedges", { latestUserMessageAt: "2026-10-22T23:00:00.000Z" }),
+    ];
+    const evergreen = merged(
+      copy(environmentId, "evergreen", "Evergreen", "main", ["main", "worker"]),
+    );
+    expect(offered([evergreen], shells)[0]).toEqual({
+      icon: null,
+      id: "topic-project:env-composer:evergreen",
+      type: "project",
+      project: { environmentId, slug: "evergreen", name: "Evergreen", mainThreadId: "main" },
+      label: "Evergreen",
+      description: "Project",
+      matchedByTypo: false,
+    });
+    expect(rows([evergreen], shells)).toEqual([
+      "Evergreen | Project",
+      "Evergreen | Thread",
+      "Evergreen Hedges | Thread",
+    ]);
+    // Once the project is deleted, or on a server that takes none, its main chat is a thread again.
+    expect(rows([], shells)).toHaveLength(3);
+    expect(rows([], shells).every((row) => row.includes("| Thread"))).toBe(true);
+  });
+
+  it("puts a better thread match above a weaker project match", () => {
+    const shells = [shell("exact", "Trails"), shell("prefix", "Trailside tables")];
+    const project = merged(copy(environmentId, "trails", "Evergreen Trails", null));
+    expect(rows([project], shells, "trails")).toEqual([
+      "Trails | Thread",
+      "Evergreen Trails | Project",
+      "Trailside tables | Thread",
+    ]);
+  });
+
+  it("finds a renamed project by its new name, under the slug it keeps", () => {
+    const renamed = merged(copy(environmentId, "new-project-1", "Hardware", "main"));
+    const shells = [shell("main", "Hardware")];
+    expect(offered([renamed], shells, "new-project")).toEqual([]);
+    expect(offered([renamed], shells, "hardware")).toMatchObject([
+      { type: "project", project: { slug: "new-project-1", name: "Hardware" } },
+    ]);
+  });
+
+  it("offers a project without a live main chat, and one whose main chat is not loaded", () => {
+    const mainThreadId = (coordinator: string | null, shells: ComposerThreadCandidate[]) =>
+      offered([merged(copy(environmentId, "evergreen", "Evergreen", coordinator))], shells).map(
+        (item) => (item.type === "project" ? item.project.mainThreadId : item.id),
+      );
+    expect(mainThreadId(null, [])).toEqual([null]);
+    expect(mainThreadId("unloaded", [])).toEqual(["unloaded"]);
+    expect(
+      mainThreadId("gone", [
+        shell("gone", "Evergreen", { archivedAt: "2026-10-20T00:00:00.000Z" }),
+      ]),
+    ).toEqual([null]);
+  });
+
+  it("names a linked machine's project and leaves out machines the agent cannot reach", () => {
+    const unlinked = EnvironmentId.make("env-unlinked");
+    const linked = merged(
+      copy(unlinked, "evergreen", "Evergreen", "unlinked-main"),
+      copy(vps, "evergreen", "Evergreen", "vps-main"),
+    );
+    const shells = [
+      shell("vps-main", "Evergreen", { environmentId: vps }),
+      shell("unlinked-main", "Evergreen", { environmentId: unlinked }),
+    ];
+    expect(offered([linked], shells)).toMatchObject([
+      {
+        description: "Project on Hetzner VPS",
+        project: { environmentId: vps, mainThreadId: "vps-main" },
+      },
+    ]);
+    expect(offered([merged(copy(unlinked, "evergreen", "Evergreen", null))], [])).toEqual([]);
+  });
+
+  it("tells threads with one title apart by project, else by when they were used", () => {
+    const other = merged(copy(environmentId, "bloom", "Bloom", "bloom-main", ["in-project"]));
+    expect(
+      rows([other], [shell("in-project", "Evergreen plan"), shell("loose", "Evergreen plan")]),
+    ).toEqual(["Evergreen plan | Thread · Bloom", "Evergreen plan | Thread"]);
+    expect(
+      rows(
+        [],
+        [
+          shell("recent", "Evergreen plan", { latestUserMessageAt: "2026-10-20T00:00:00.000Z" }),
+          shell("older", "Evergreen plan", { latestUserMessageAt: "2026-10-13T00:00:00.000Z" }),
+        ],
+      ),
+    ).toEqual(["Evergreen plan | Thread · 3d ago", "Evergreen plan | Thread · 10d ago"]);
+    const sameDay = rows(
+      [],
+      [
+        shell("morning", "Evergreen plan", { latestUserMessageAt: "2026-10-13T07:00:00.000Z" }),
+        shell("night", "Evergreen plan", { latestUserMessageAt: "2026-10-13T09:30:00.000Z" }),
+      ],
+    );
+    expect(new Set(sameDay).size).toBe(2);
+  });
 });
 
 describe("matchComposerEnvironmentItems", () => {

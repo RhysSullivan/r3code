@@ -22,7 +22,7 @@ import { isReasoningControl } from "./modelTraits.ts";
 import type { ProviderInstanceDescription } from "./providerInstanceSettings.ts";
 
 const FILTER_THRESHOLD = 8;
-const FOLD_ROWS = 20;
+export const FOLD_ROWS = 20;
 // Folding away only a few rows costs a click and saves no space.
 const FOLD_THRESHOLD = 25;
 
@@ -153,18 +153,26 @@ export function listProviderModels(
   };
 }
 
+/**
+ * Our fork: every model picker lists older models after the current ones, so upstream's "Show more"
+ * row never appears.
+ */
+export const SHOWS_OLDER_MODELS: boolean = true;
+
 export type ProviderModelListing = ReturnType<typeof listProviderModels>;
 
 /** The first rows of a long list, plus every favorite, custom model and `kept` one further down. */
 export const foldProviderModels = (
   rows: ReadonlyArray<ListedModel>,
   kept: ReadonlySet<string>,
+  /** Our fork: more rows as the reader scrolls, in place of upstream's "Show all". */
+  count = FOLD_ROWS,
 ): ReadonlyArray<ListedModel> =>
   rows.length <= FOLD_THRESHOLD
     ? rows
     : rows.filter(
         ({ model, group }, index) =>
-          index < FOLD_ROWS || group === "favorite" || model.isCustom || kept.has(model.slug),
+          index < count || group === "favorite" || model.isCustom || kept.has(model.slug),
       );
 
 /** What one press hides or shows: only the models the filter leaves, and only those it changes. */

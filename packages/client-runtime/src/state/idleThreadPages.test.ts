@@ -2,7 +2,7 @@ import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { startIdleThreadPageSaver, threadsThatWentIdle } from "./idleThreadPages.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
@@ -159,5 +159,46 @@ describe("startIdleThreadPageSaver", () => {
     expect(saved).toEqual(["b", "a"]);
     stop();
     registry.dispose();
+  });
+
+  it("saves a thread that keeps finishing at most every five minutes, and its last page", () => {
+    vi.useFakeTimers();
+    const registry = AtomRegistry.make();
+    const show = (state: "working" | "idle", run: string) =>
+      registry.set(threadsAtom, [thread("a", state, { run }) as unknown as EnvironmentThreadShell]);
+    const threadsAtom = Atom.make<ReadonlyArray<EnvironmentThreadShell>>([]);
+    let saved = 0;
+    const stop = startIdleThreadPageSaver({ registry, threadsAtom, save: () => (saved += 1) });
+
+    show("working", "run-0");
+    for (let minute = 0; minute < 4; minute += 1) {
+      show("idle", `run-${minute}`);
+      show("working", `run-${minute + 1}`);
+      vi.advanceTimersByTime(60_000);
+    }
+    expect(saved).toBe(1);
+    show("idle", "run-4");
+    expect(saved).toBe(1);
+    vi.advanceTimersByTime(60_000);
+    expect(saved).toBe(2);
+
+    // At work when the wait ends: its finish saves it.
+    show("idle", "run-5");
+    show("working", "run-6");
+    vi.advanceTimersByTime(5 * 60_000);
+    expect(saved).toBe(2);
+    show("idle", "run-6");
+    expect(saved).toBe(3);
+
+    // Nothing new since: nothing to save.
+    vi.advanceTimersByTime(60 * 60_000);
+    expect(saved).toBe(3);
+    show("idle", "run-7");
+    show("idle", "run-8");
+    stop();
+    vi.advanceTimersByTime(60 * 60_000);
+    expect(saved).toBe(4);
+    registry.dispose();
+    vi.useRealTimers();
   });
 });

@@ -11,6 +11,7 @@ import {
 } from "@t3tools/contracts/server";
 import * as Atom from "effect/reactivity/Atom";
 
+import { personalModels } from "./personalModelNames.ts";
 import { deadlineStore } from "./clock.ts";
 import { maskMarkdownFrontmatter } from "@t3tools/shared/markdownFrontmatter";
 import { getProviderClient } from "./providerClients.ts";
@@ -235,7 +236,8 @@ function resolveProviderModelsForCwd(
   provider: ServerProvider,
   cwd: string | null | undefined,
 ): ServerProvider["models"] {
-  return resolveProviderWorkspaceSnapshot(provider, cwd)?.models ?? provider.models;
+  const models = resolveProviderWorkspaceSnapshot(provider, cwd)?.models;
+  return models ? personalModels(models) : provider.models;
 }
 
 /** Providers keep their identity unless the cwd has its own catalog. */

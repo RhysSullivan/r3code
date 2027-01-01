@@ -3,6 +3,7 @@ import {
   type RunId,
   type ThreadId,
   type EnvironmentId,
+  type RuntimeRequestId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2ShellSnapshot } from "@t3tools/contracts/orchestrationV2";
@@ -52,6 +53,7 @@ import {
   reorderQueuedRun,
   resumeThreadQueue,
   retryWorkspacePreparation,
+  withdrawMessage,
   linkThreadPullRequest,
   linkThreadIssue,
   respondToThreadApproval,
@@ -60,6 +62,8 @@ import {
   revertThreadCheckpoint,
   setThreadInteractionMode,
   setThreadRuntimeMode,
+  assignThreadCaptain,
+  setThreadCaptain,
   setThreadGroup,
   setThreadToolOverrides,
   pinThread,
@@ -82,9 +86,18 @@ import {
   watchThreadPullRequest,
 } from "../operations/commands.ts";
 import { connectionProjectionPhase } from "../connection/model.ts";
+import { scopedThreadKey } from "../environment/scoped.ts";
 import type { EnvironmentNotRegisteredError, EnvironmentRegistry } from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import type { MessageOpening } from "../messageOpenings.ts";
+import {
+  keptOpenings,
+  keptOpeningsKey,
+  packOpenings,
+  unpackOpenings,
+} from "./messageOpeningCache.ts";
 import * as EnvironmentThreads from "./environmentThreads.ts";
+import { answering, answerInTurn } from "./threadAnswers.ts";
 import * as ThreadCommandQueue from "./threadCommandQueue.ts";
 import * as ThreadShellUpdates from "./threadShellUpdates.ts";
 import { bumpMcpGatewayRevision } from "./mcpGatewayRevision.ts";
@@ -240,6 +253,18 @@ export function createThreadEnvironmentAtoms<R, E>(
     });
   });
 
+  const readMessageOpenings = Effect.fn("ThreadCommands.readMessageOpenings")(function* (input: {
+    readonly threadId: ThreadId;
+    readonly messageIds: ReadonlyArray<string>;
+  }) {
+    const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+    const threads = yield* EnvironmentThreads.EnvironmentThreads;
+    return yield* threads.readOpenings(
+      { environmentId: supervisor.target.environmentId, threadId: input.threadId },
+      input.messageIds,
+    );
+  });
+
   // Runs whether or not the server accepted the interrupt, so a stale cached item still
   // settles when Stop had nothing to interrupt; the interrupt's own failure still surfaces.
   // The repair is detached: its lookups must not hold the thread's serial command key, and
@@ -352,6 +377,8 @@ export function createThreadEnvironmentAtoms<R, E>(
     linkIssue: threadCommand("link-issue", linkThreadIssue),
     unlinkIssue: threadCommand("unlink-issue", unlinkThreadIssue),
     setGroup: threadCommand("set-group", setThreadGroup),
+    setCaptain: threadCommand("set-captain", setThreadCaptain),
+    assignCaptain: threadCommand("assign-captain", assignThreadCaptain),
     setRuntimeMode: threadCommand("set-runtime-mode", setThreadRuntimeMode),
     setInteractionMode: threadCommand("set-interaction-mode", setThreadInteractionMode),
     setToolOverrides: threadCommand("set-tool-overrides", setThreadToolOverrides),
@@ -378,12 +405,50 @@ export function createThreadEnvironmentAtoms<R, E>(
     resumeThreadQueue: threadCommand("resume-queue", resumeThreadQueue),
     promoteQueuedRun: threadCommand("promote-queued-run", promoteQueuedRun),
     cancelQueuedRun: threadCommand("cancel-queued-run", cancelQueuedRun),
+    withdrawMessage: threadCommand("withdraw-message", withdrawMessage),
     reorderQueuedRun: threadCommand("reorder-queued-run", reorderQueuedRun),
     retryWorkspacePreparation: threadCommand(
       "retry-workspace-preparation",
       retryWorkspacePreparation,
     ),
     editQueuedRun: threadCommand("edit-queued-run", editQueuedRun),
+    // They are read ahead of time, so one thread at a time is soon enough for a busy server.
+    readMessageOpenings: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:read-message-openings",
+      execute: readMessageOpenings,
+      scheduler,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId }) => `message-openings:${environmentId}`,
+      },
+    }),
+    loadMessageOpenings: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:load-message-openings",
+      execute: Effect.fn("ThreadCommands.loadMessageOpenings")(function* (input: {
+        readonly threadId: ThreadId;
+      }) {
+        const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+        const kept = yield* keptOpenings.load(
+          supervisor.target.environmentId,
+          keptOpeningsKey(input.threadId),
+        );
+        return Option.match(kept, { onNone: () => [], onSome: unpackOpenings });
+      }),
+    }),
+    saveMessageOpenings: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:save-message-openings",
+      execute: Effect.fn("ThreadCommands.saveMessageOpenings")(function* (input: {
+        readonly threadId: ThreadId;
+        readonly openings: ReadonlyArray<readonly [string, MessageOpening]>;
+      }) {
+        const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+        yield* keptOpenings.save(
+          supervisor.target.environmentId,
+          keptOpeningsKey(input.threadId),
+          packOpenings(input.openings),
+        );
+      }),
+    }),
     // One page at a time per environment, so a burst of finished threads cannot crowd the socket.
     saveLatestPage: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:save-latest-page",
@@ -433,8 +498,25 @@ export function createThreadEnvironmentAtoms<R, E>(
         }),
     }),
   };
+  /** Of a card, which is answered with its own buttons. */
+  const answerToRequest = (
+    {
+      environmentId,
+      input,
+    }: Target<{ readonly threadId: ThreadId; readonly requestId: RuntimeRequestId }>,
+    at: string,
+  ) => ({
+    id: input.requestId,
+    chat: scopedThreadKey({ environmentId, threadId: input.threadId }),
+    to: new Set([input.requestId]),
+    at,
+  });
   const commands = {
     ...sent,
+    startTurn: answering(sent.startTurn, answerInTurn),
+    respondToApproval: answering(sent.respondToApproval, answerToRequest),
+    respondToUserInput: answering(sent.respondToUserInput, answerToRequest),
+    dismissUserInput: answering(sent.dismissUserInput, answerToRequest),
     delete: rowAction(sent.delete),
     archive: rowAction(sent.archive),
     unarchive: rowAction(sent.unarchive),

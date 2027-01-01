@@ -11,6 +11,8 @@ import {
 
 import { resolveLinkedThreadOpen } from "../linkedThread.ts";
 import { sideThreadKindOf } from "../sideThread.ts";
+import type { TakenOverThere } from "./captain.ts";
+import type { EnvironmentThreadShell } from "./models.ts";
 import {
   deriveWorkflowGroups,
   isActiveSubagentStatus,
@@ -233,6 +235,49 @@ function remoteSubagentRank(status: OrchestrationV2TurnItemStatus): number {
   return status === "pending" ? 1 : 2;
 }
 
+/**
+ * A thread the captain took over in a linked environment, as rows show a task there. No task here
+ * follows it, so its own summary says how it is doing.
+ */
+function linkedThreadAsSubagent(
+  thread: EnvironmentThreadShell,
+  label: string,
+  parentThreadId: ThreadId,
+): Subagent {
+  const { source } = thread;
+  const status = shellSubagentStatus(source);
+  const active = isOrchestrationV2WorkActive(status);
+  const id = `node:taken-over:${thread.environmentId}:${thread.id}` as NodeId;
+  return {
+    id,
+    threadId: parentThreadId,
+    runId: null,
+    parentNodeId: id,
+    origin: "app_owned",
+    createdBy: "user",
+    driver: "remote" as Subagent["driver"],
+    providerInstanceId: source.providerInstanceId,
+    providerThreadId: null,
+    childThreadId: null,
+    remoteChild: {
+      environmentId: thread.environmentId,
+      threadId: thread.id,
+      label,
+      title: thread.title,
+    },
+    nativeTaskRef: null,
+    prompt: thread.title,
+    title: thread.title,
+    model: source.modelSelection.model,
+    modelSelection: source.modelSelection,
+    status: status as Subagent["status"],
+    result: null,
+    startedAt: active ? (source.activityRunStartedAt ?? null) : (source.latestRunStartedAt ?? null),
+    completedAt: active ? null : (source.latestRunCompletedAt ?? null),
+    updatedAt: source.updatedAt,
+  };
+}
+
 /** Which of two tasks sent to the same linked-environment thread shows that thread's live state. */
 export function isPreferredRemoteSubagent(candidate: Subagent, current: Subagent): boolean {
   const currentRank = remoteSubagentRank(normalizeSubagentStatus(current.status));
@@ -288,6 +333,8 @@ export interface ThreadSubagentOverviewRow {
   readonly subagent: Subagent | null;
   readonly rawSubagent: Subagent | null;
   readonly childShell: OrchestrationV2ThreadShell | null;
+  /** The thread in a linked environment that this captain took over, when the row stands for one. */
+  readonly linkedShell: EnvironmentThreadShell | null;
   readonly workflowGroup: SubagentWorkflowGroup | null;
   readonly stopTarget: OverviewSubagentStopTarget | null;
   readonly status: OrchestrationV2TurnItemStatus;
@@ -410,7 +457,9 @@ export function hasAnyThreadSubagents(input: {
   readonly projection: Pick<Projection, "runs" | "subagents"> | null | undefined;
   readonly shells: ReadonlyArray<OrchestrationV2ThreadShell>;
   readonly excludedChildIds?: ReadonlySet<ThreadId> | null;
+  readonly takenOverThere?: ReadonlyArray<unknown> | undefined;
 }): boolean {
+  if ((input.takenOverThere?.length ?? 0) > 0) return true;
   const projection = input.projection;
   let rolledBackRunIds: Set<RunId> | null = null;
   if (projection != null && projection.subagents.length > 0) {
@@ -488,6 +537,8 @@ export function deriveThreadSubagentsOverview(input: {
   readonly projection: Pick<Projection, "runs" | "subagents"> | null | undefined;
   readonly shells: ReadonlyArray<OrchestrationV2ThreadShell>;
   readonly reopenedRemoteTaskIds?: ReadonlySet<NodeId> | undefined;
+  /** The threads in linked environments this captain took over: `takenOverThereAtom`. */
+  readonly takenOverThere?: ReadonlyArray<TakenOverThere> | undefined;
   readonly isThreadHidden?: ((threadId: ThreadId) => boolean) | undefined;
   readonly excludedChildIds?: ReadonlySet<ThreadId> | null;
   readonly resolve?: M;
@@ -516,17 +567,23 @@ export function deriveThreadSubagentsOverview(input: {
 
   const shellsById = new Map<ThreadId, OrchestrationV2ThreadShell>();
   const childSubagentsByParentId = new Map<ThreadId, OrchestrationV2ThreadShell[]>();
-  for (const shell of input.shells) {
+  // Started for this thread in its own environment: children like any other, with no record of them.
+  const startedHere = (input.takenOverThere ?? []).flatMap(({ thread, here }) =>
+    here === true ? [thread.source] : [],
+  );
+  const startedHereIds = new Set(startedHere.map((shell) => shell.id));
+  for (const shell of [...startedHere, ...input.shells]) {
     if (shellsById.has(shell.id)) continue;
     shellsById.set(shell.id, shell);
+    const isStartedHere = startedHereIds.has(shell.id);
     if (
       isHidden(shell.id) ||
-      shell.lineage.relationshipToParent !== "subagent" ||
+      (!isStartedHere && shell.lineage.relationshipToParent !== "subagent") ||
       shell.lineage.sideChat === true
     ) {
       continue;
     }
-    const parentId = shell.lineage.parentThreadId;
+    const parentId = isStartedHere ? input.currentThreadId : shell.lineage.parentThreadId;
     if (parentId === null || parentId === shell.id) continue;
     const list = childSubagentsByParentId.get(parentId);
     if (list) list.push(shell);
@@ -574,6 +631,14 @@ export function deriveThreadSubagentsOverview(input: {
       continue;
     }
     threadlessNative.push(subagent);
+  }
+
+  const linkedShells = new Map<string, EnvironmentThreadShell>();
+  for (const { thread, label, here } of input.takenOverThere ?? []) {
+    if (here === true) continue;
+    const key = `${thread.environmentId}:${thread.id}`;
+    linkedShells.set(key, thread);
+    latestByRemoteKey.set(key, linkedThreadAsSubagent(thread, label, input.currentThreadId));
   }
 
   const visibleByChildThread = [...latestByChildThread].filter(
@@ -676,6 +741,7 @@ export function deriveThreadSubagentsOverview(input: {
     readonly projected: Subagent | null;
     readonly workflowGroup?: SubagentWorkflowGroup | null;
     readonly launcherId?: NodeId | null;
+    readonly linkedShell?: EnvironmentThreadShell | undefined;
   }): OverviewTreeNode => {
     const { childThreadId, projected } = params;
     if (childThreadId !== null) visited.add(childThreadId);
@@ -747,13 +813,18 @@ export function deriveThreadSubagentsOverview(input: {
         subagent: reconciled,
         rawSubagent: projected,
         childShell,
+        linkedShell: params.linkedShell ?? null,
         workflowGroup,
-        stopTarget: resolveOverviewSubagentStopTarget({
-          subagent: projected,
-          childThreadId,
-          childShell,
-          active,
-        }),
+        // Its Stop is in the thread itself: no task here stands for it.
+        stopTarget:
+          params.linkedShell === undefined
+            ? resolveOverviewSubagentStopTarget({
+                subagent: projected,
+                childThreadId,
+                childShell,
+                active,
+              })
+            : null,
         status,
         active,
         subtreeActive: active || childNodes.some((child) => child.row.subtreeActive),
@@ -950,6 +1021,7 @@ export function deriveThreadSubagentsOverview(input: {
             childThreadId: null,
             projected: candidate.subagent,
             workflowGroup: null,
+            linkedShell: linkedShells.get(candidate.key.slice("remote:".length)),
           });
     if (node !== null) rootNodes.push(node);
   };

@@ -15,6 +15,8 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import {
   ORCHESTRATION_V2_WS_METHODS,
+  OrchestrationV2GetShellSnapshotError,
+  OrchestrationV2GetThreadProjectionError,
   type OrchestrationV2Command,
   type OrchestrationV2GetThreadProjectionInput,
   type OrchestrationV2ThreadLaunchInput,
@@ -73,6 +75,7 @@ import {
   resumeThreadQueue,
   startThreadTurn,
   stopThreadSession,
+  withdrawMessage,
 } from "./commands.ts";
 
 const layerTestRandom = Layer.succeed(
@@ -103,8 +106,17 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
   readonly projectionRequests?: ThreadId[];
   readonly projectionInputs?: OrchestrationV2GetThreadProjectionInput[];
   readonly advertiseThreadStop?: boolean;
+  /** The projection cannot be read; the host's thread rows list these threads, or fail too. */
+  readonly unreadable?: { readonly listed: ReadonlyArray<ThreadId> | "fails" };
 }) {
   const client = {
+    [ORCHESTRATION_V2_WS_METHODS.getThreadFamily]: () =>
+      input.unreadable === undefined || input.unreadable.listed === "fails"
+        ? Effect.fail(new OrchestrationV2GetShellSnapshotError({ message: "database is locked" }))
+        : Effect.succeed({
+            snapshotSequence: 1,
+            threads: input.unreadable.listed.map((id) => ({ id })),
+          }),
     [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
       Effect.sync(() => {
         input.commands.push(command);
@@ -117,7 +129,16 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
         input.projectionRequests?.push(requestInput.threadId);
         input.projectionInputs?.push(requestInput);
         return input.projection ?? v2Projection;
-      }),
+      }).pipe(
+        Effect.filterOrFail(
+          () => input.unreadable === undefined,
+          () =>
+            new OrchestrationV2GetThreadProjectionError({
+              threadId: requestInput.threadId,
+              message: "Failed to load",
+            }),
+        ),
+      ),
     [ORCHESTRATION_V2_WS_METHODS.launchThread]: (launchInput: OrchestrationV2ThreadLaunchInput) =>
       Effect.sync(() => {
         input.launches?.push(launchInput);
@@ -175,6 +196,36 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
 });
 
 describe("V2 environment commands", () => {
+  it.effect(
+    "takes a new thread's message back only once the host says there is no such thread",
+    () =>
+      Effect.gen(function* () {
+        const withdraw = Effect.fnUntraced(function* (
+          listed: ReadonlyArray<ThreadId> | "fails",
+          startsThread = true,
+        ) {
+          const supervisor = yield* makeSupervisor({
+            commands: [],
+            projects: [],
+            unreadable: { listed },
+          });
+          return yield* withdrawMessage({
+            threadId: v2ThreadId,
+            messageId: MessageId.make("message-launch"),
+            startsThread,
+          }).pipe(
+            Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+            Effect.result,
+            Effect.map((result) => (result._tag === "Success" ? result.success : "unknown")),
+          );
+        });
+        expect(yield* withdraw([])).toBe("withdrawn");
+        expect(yield* withdraw([v2ThreadId])).toBe("unknown");
+        expect(yield* withdraw("fails")).toBe("unknown");
+        expect(yield* withdraw([], false)).toBe("unknown");
+      }).pipe(Effect.provide(layerTestRandom)),
+  );
+
   it.effect("distinguishes sending a selected queued message from resuming queue order", () =>
     Effect.gen(function* () {
       const commands: OrchestrationV2Command[] = [];
@@ -607,6 +658,7 @@ describe("V2 environment commands", () => {
               changes: () => updates,
               loadEarlier: () => Effect.die("unused"),
               saveLatestPage: () => Effect.void,
+              readOpenings: () => Effect.succeed({ openings: [], absent: [], answered: true }),
               forget: () => Effect.void,
               reconcilePendingWork: () => Effect.void,
             }),
