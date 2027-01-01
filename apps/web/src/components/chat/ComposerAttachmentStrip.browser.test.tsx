@@ -57,7 +57,7 @@ it("opens a picture tapped in the middle on touch screens instead of removing it
       images={[image]}
       expandedImages={[image]}
       preparingImages={[]}
-      videos={[]}
+      mediaFiles={[]}
       pendingSnapShotAnimations={[]}
       pendingSnapShotIds={[]}
       uncommittedSnapShotIds={[]}

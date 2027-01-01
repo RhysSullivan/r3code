@@ -51,6 +51,8 @@ export function resolveVersionMismatch(
   clientVersion: string = APP_VERSION,
   resolve: MessageResolver = mSource,
 ): VersionMismatch | null {
+  // Servers of such a build are updated for the user, so an older one is nothing to act on.
+  if (import.meta.env.VITE_AUTOMATIC_DEPLOYS) return null;
   const normalizedClientVersion = normalizeVersion(clientVersion);
   const normalizedServerVersion = normalizeVersion(serverVersion);
   if (!normalizedClientVersion || !normalizedServerVersion) {

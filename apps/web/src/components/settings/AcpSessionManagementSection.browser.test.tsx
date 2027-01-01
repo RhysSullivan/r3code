@@ -266,7 +266,7 @@ it("keeps the selected session and clears the removed project's data when sessio
 
   await screen.setProjects([project]);
   await expect.element(screen.getByText(session.title)).not.toBeInTheDocument();
-  await expect.element(screen.getByRole("button", { name: "Load more" })).not.toBeInTheDocument();
+  await expect.element(screen.getByText("Scroll to load more")).not.toBeInTheDocument();
   await expect
     .element(screen.getByRole("textbox", { name: "google base URL" }))
     .not.toBeInTheDocument();

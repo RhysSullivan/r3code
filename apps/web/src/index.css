@@ -271,7 +271,8 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --animate-skeleton: skeleton 2.4s infinite;
   /* Duty-cycled indicator animations: long holds with stepped ramps, so the
      compositor updates discrete frames instead of every vsync. */
-  --animate-status-pulse: status-pulse 2s infinite;
+  /* A thread can work for hours, so its mark moves when it appears and then rests. */
+  --animate-status-pulse: status-pulse 2s 2;
   --animate-status-ping: status-ping 2s infinite;
   /* Stash pulses hold a highlight for 1.2s; the row then eases back over 200ms, the count snaps.
      The row alternates two identical keyframes so each stash restarts it without a remount. */
@@ -800,7 +801,8 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     transparent 100%
   );
   mask-repeat: no-repeat;
-  animation: live-activity-focus 2.2s steps(30) infinite;
+  /* Sweeps when a step appears and then rests outside of the text: a run can take hours. */
+  animation: live-activity-focus 2.2s steps(30) 2;
   animation-play-state: var(--visible-animation-state, paused);
   will-change: var(--visible-animation-will-change, auto);
 
@@ -813,7 +815,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 
 @utility live-activity-focus-counter {
   width: 100%;
-  animation: live-activity-focus-counter 2.2s steps(30) infinite;
+  animation: live-activity-focus-counter 2.2s steps(30) 2;
   animation-play-state: var(--visible-animation-state, paused);
   will-change: var(--visible-animation-will-change, auto);
 
@@ -1186,6 +1188,11 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     height: 1.5rem;
     background: transparent;
     cursor: pointer;
+
+    @media (pointer: coarse) {
+      height: 2.5rem;
+      margin-block: -0.5rem;
+    }
   }
 
   .settings-slider::-webkit-slider-runnable-track {
@@ -2169,6 +2176,28 @@ code {
   margin-bottom: 0;
 }
 
+/* Portrait pictures share a line at any width; wide ones only where each stays readable. */
+.chat-markdown .chat-markdown-media-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0.5rem;
+
+  & > span {
+    display: flex;
+    min-width: 0;
+    flex: 1 1 15rem;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+  & > span:has([data-portrait]) {
+    flex: 0 1 14rem;
+  }
+  &:has([data-portrait]):not(:has(> :nth-child(4))) {
+    flex-wrap: nowrap;
+  }
+}
+
 .chat-markdown p,
 .chat-markdown ul,
 .chat-markdown ol,
@@ -2373,6 +2402,7 @@ code {
 }
 
 .chat-markdown-file-link > [data-slot="context-chip-label"] {
+  white-space: normal;
   display: inline;
 }
 

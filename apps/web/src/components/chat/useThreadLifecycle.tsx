@@ -1,3 +1,4 @@
+import { isAgentGroupThread } from "@t3tools/contracts/agentGroups";
 import { type M, msg, useGT, useMessages } from "gt-react";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import {
@@ -528,6 +529,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       const cameFromThere = [
         activeThread?.delegatedFrom,
         detail?.thread.launchedFrom,
+        activeThread?.startedFor,
         ...(detail?.messages.map((message) => message.linkedSender) ?? []),
       ].some((from) => from?.environmentId === threadEnvironmentId && from.threadId === threadId);
       if (open === "linked" || (open === "unavailable" && !cameFromThere)) {
@@ -594,16 +596,21 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   };
   const onOpenRelatedThreadStable = useStableCallback(onOpenRelatedThread);
   const childThreadInputs = useChildThreadInputs(activeThreadRef);
-  const childInputNow = childInputNowItem(
-    {
-      childThreadInputs,
-      parentAwaitingUser: Boolean(
-        activePendingApproval || activePendingUserInput || activeThreadShell?.hasPendingUserInput,
-      ),
-      onOpenThread: onOpenRelatedThreadStable,
-    },
-    messages,
-  );
+  // A captain's chat shows the requests themselves, above its composer.
+  const childInputNow = activeThreadShell?.captain
+    ? null
+    : childInputNowItem(
+        {
+          childThreadInputs,
+          parentAwaitingUser: Boolean(
+            activePendingApproval ||
+            activePendingUserInput ||
+            activeThreadShell?.hasPendingUserInput,
+          ),
+          onOpenThread: onOpenRelatedThreadStable,
+        },
+        messages,
+      );
 
   const sendStandaloneCommand = async (text: string, failureMessage: string) => {
     if (!activeThread || !clientSettingsHydrated || sendInFlightRef.current) return;
@@ -733,6 +740,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   ) : activeThreadSettled ? (
     <SettledThreadStatusLine
       settledAt={settledAt}
+      isGroupChat={isAgentGroupThread(activeThread?.id)}
       isUnsettling={isUnsettling}
       actionDisabled={!canTriageThread || isUnsettling}
       onAction={() => void handleUnsettleActiveThreadStable()}

@@ -9,7 +9,8 @@ import { useState } from "react";
 import { textDirection } from "~/textDirection";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { type ScheduledTask, reportedScheduledRunStatus } from "@t3tools/contracts/scheduledTask";
+import { shownScheduledRunStatus } from "@t3tools/client-runtime/scheduled-task-script-use";
+import type { ScheduledTask } from "@t3tools/contracts/scheduledTask";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
 import {
   isAtomCommandInterrupted,
@@ -34,7 +35,7 @@ import {
 } from "./threadDetailsPanelStyles";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
-const STATUS_DOT_CLASS: Record<ReturnType<typeof reportedScheduledRunStatus>, string> = {
+const STATUS_DOT_CLASS: Record<ReturnType<typeof shownScheduledRunStatus>, string> = {
   never: "bg-muted-foreground/40",
   running: "bg-sky-500",
   queued: "bg-amber-500",
@@ -190,7 +191,7 @@ export function ThreadAutomationsPanel(props: {
               <span
                 className={cn(
                   "absolute -right-1 -top-1 size-1.5 rounded-full",
-                  STATUS_DOT_CLASS[reportedScheduledRunStatus(task)],
+                  STATUS_DOT_CLASS[shownScheduledRunStatus(task)],
                 )}
                 aria-hidden
               />

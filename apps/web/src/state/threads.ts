@@ -1,3 +1,8 @@
+import { answering, answerInTurn } from "@t3tools/client-runtime/state/thread-answers";
+import { createMessageOpeningKeeper } from "@t3tools/client-runtime/state/message-opening-keeper";
+import { createRunningCaptainAtom } from "@t3tools/client-runtime/state/captain";
+import { createCaptainMessageThreadAtoms } from "@t3tools/client-runtime/state/captain-message-threads";
+import { createResponsibilityThreadsAtom } from "@t3tools/client-runtime/responsibilities";
 import { createChildThreadApprovalsAtom } from "@t3tools/client-runtime/state/thread-requests";
 import { useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
@@ -89,7 +94,7 @@ export const environmentThreadDetails = createEnvironmentThreadDetailAtoms(
 
 // The host can finish a message's run before its dispatch reply arrives. An ended run proves the
 // host took the message, so the send settles instead of holding the composer and the thread's queue.
-export const startComposerTurn: typeof threadEnvironment.startTurn = {
+const startUntilRunEnded: typeof threadEnvironment.startTurn = {
   label: threadEnvironment.startTurn.label,
   run: (registry, target) => {
     const dispatch = threadEnvironment.startTurn.run(registry, target);
@@ -117,6 +122,7 @@ export const startComposerTurn: typeof threadEnvironment.startTurn = {
     return Effect.raceFirst(dispatch, runEnded);
   },
 };
+export const startComposerTurn = answering(startUntilRunEnded, answerInTurn);
 
 export const environmentThreadShells = createEnvironmentThreadShellAtoms({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
@@ -132,6 +138,22 @@ export const childThreadApprovalsAtom = createChildThreadApprovalsAtom({
   childThreadInputsAtom: environmentThreadShells.childThreadInputsAtom,
   pendingRequestsAtom: environmentThreadDetails.pendingRequestsAtom,
 });
+
+export const responsibilityThreadsAtom = createResponsibilityThreadsAtom({
+  threadShellAtom: environmentThreadShells.quietThreadShellAtom,
+});
+const runningCaptainAtom = createRunningCaptainAtom({
+  threadShellAtom: environmentThreadShells.quietThreadShellAtom,
+});
+export const { captainMessageThreadsAtom, captainSentElsewhereAtom } =
+  createCaptainMessageThreadAtoms({
+    turnItemsAtom: environmentThreadDetails.isolatedTimelineVisibleTurnItemsAtom,
+    threadOutlineAtom: environmentThreadDetails.threadOutlineAtom,
+    threadStatusAtom: environmentThreadDetails.statusAtom,
+    threadShellAtom: environmentThreadShells.quietThreadShellAtom,
+    runningCaptainAtom,
+    serverConfigValueAtom: serverEnvironment.configValueAtom,
+  });
 
 const EMPTY_THREAD_STATE_ATOM = Atom.make(AsyncResult.success(EMPTY_ENVIRONMENT_THREAD_STATE)).pipe(
   Atom.withLabel("web-environment-thread:empty"),
@@ -279,3 +301,32 @@ export const installIdleThreadPages = () =>
         { reportFailure: false },
       ),
   });
+
+/** Keeps the messages that listed rows lead to ready to open. */
+export const keepMessagesReady = createMessageOpeningKeeper({
+  read: async ({ environmentId, threadId }, messageIds) => {
+    const result = await runAtomCommand(
+      appAtomRegistry,
+      threadEnvironment.readMessageOpenings,
+      { environmentId, input: { threadId, messageIds } },
+      { reportFailure: false },
+    );
+    return result._tag === "Success" ? result.value : null;
+  },
+  load: async ({ environmentId, threadId }) => {
+    const result = await runAtomCommand(
+      appAtomRegistry,
+      threadEnvironment.loadMessageOpenings,
+      { environmentId, input: { threadId } },
+      { reportFailure: false },
+    );
+    return result._tag === "Success" ? result.value : [];
+  },
+  save: ({ environmentId, threadId }, openings) =>
+    void runAtomCommand(
+      appAtomRegistry,
+      threadEnvironment.saveMessageOpenings,
+      { environmentId, input: { threadId, openings } },
+      { reportFailure: false },
+    ),
+});

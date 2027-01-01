@@ -934,6 +934,14 @@ const layerEnvironmentOwnedDataCleanup = Layer.succeed(
         Effect.andThen(
           Effect.ignore(browserThreadTriageOutboxStore.clearEnvironment(environmentId)),
         ),
+        // The outbox sends over these connections, so it cannot load before them.
+        Effect.andThen(
+          Effect.promise(() =>
+            import("../sendOutbox/browserSendOutbox").then(({ sendOutbox }) =>
+              sendOutbox.clearEnvironment(environmentId),
+            ),
+          ),
+        ),
       );
     }),
   }),

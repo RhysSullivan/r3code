@@ -2,6 +2,7 @@ import type { EnvironmentId, MessageId, RuntimeRequestId } from "@t3tools/contra
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { useState } from "react";
 import { type ComposerSubmissionIntent } from "../../composer-logic";
+import { isAgentGroupThread } from "@t3tools/contracts/agentGroups";
 import { type SessionPhase, type Thread } from "../../types";
 import {
   createLocalDispatchSnapshot,
@@ -48,6 +49,8 @@ export function useLocalDispatchState(input: {
     submissionIntent?: ComposerSubmissionIntent;
     providerInstanceId?: ProviderInstanceId;
   }) => {
+    // Nothing runs in a group, so there is no start to wait for.
+    if (isAgentGroupThread(input.activeThread?.id)) return;
     const preparingWorktree = Boolean(options?.preparingWorktree);
     setLocalDispatch((current) => {
       const active = serverAcknowledgedLocalDispatch ? null : current;

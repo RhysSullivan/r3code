@@ -7,6 +7,7 @@ import {
   ARCHIVE_ENTRY_MAX_BYTES,
   ARCHIVE_MAX_ENTRIES,
   ARCHIVE_MAX_RATIO,
+  ARCHIVE_UNPACKED_MAX_BYTES,
   BINARY_PREVIEW_MAX_BYTES,
   SQLITE_PAGE_SIZE,
   type ArchiveEntry,
@@ -60,7 +61,7 @@ const GZIP_MAX_FALSE_CUTS = 16;
 async function gunzip(bytes: ArrayBuffer) {
   const data = new Uint8Array(bytes);
   const limit = Math.min(
-    Math.max(BINARY_PREVIEW_MAX_BYTES, data.length),
+    Math.max(ARCHIVE_UNPACKED_MAX_BYTES, data.length),
     data.length * ARCHIVE_MAX_RATIO,
   );
   const isHeader = (at: number) => data[at] === 0x1f && data[at + 1] === 0x8b && data[at + 2] === 8;
@@ -366,10 +367,10 @@ async function handle(input: Exclude<BinaryWorkerRequest, { type: "unlock" }>, p
       (input.bytes.byteLength >= 4 &&
         [0x04034b50, 0x06054b50].includes(new DataView(input.bytes).getUint32(0, true)))
     ) {
-      const archive = await boundedZip(input.bytes, BINARY_PREVIEW_MAX_BYTES, {
+      const archive = await boundedZip(input.bytes, ARCHIVE_UNPACKED_MAX_BYTES, {
         password,
         maxFileBytes: Infinity,
-        totalLimit: Math.max(BINARY_PREVIEW_MAX_BYTES, input.bytes.byteLength),
+        totalLimit: Math.max(ARCHIVE_UNPACKED_MAX_BYTES, input.bytes.byteLength),
       });
       entries = [...archive].map(([path, file]) => {
         files.set(path, file.bytes);

@@ -434,6 +434,29 @@ it.each([
   },
 );
 
+it.each([
+  ["Apple Speech on a Mac that has it", true],
+  ["setup everywhere else", false],
+])("replaces a chosen environment without dictation with %s", async (_, appleSpeech) => {
+  setup({ destination: "env-a" });
+  mocks.voiceCapable.delete("env-a");
+  mocks.appleSpeech = appleSpeech;
+  await using screen = await render(<Probe />);
+  expect(mocks.voice.available).toBe(true);
+  expect(mocks.voice.transcriptionEnvironmentId).toBeNull();
+  await act(() => mocks.voice.start());
+  if (appleSpeech) {
+    await act(() => mocks.voice.stop());
+    expect(new Set([...mocks.platforms, ...mocks.transcribeCalls])).toEqual(
+      new Set(["apple-speech"]),
+    );
+    expect(mocks.statusRequests).toEqual([]);
+    return;
+  }
+  expect(screen.router?.state.location.pathname).toBe("/settings/voice");
+  expectNoAudioSent();
+});
+
 it.each([["revoked", null]])(
   "abandons an in-progress recording when consent is %s",
   async (_, next) => {

@@ -1,3 +1,4 @@
+import { desktopReferenceUrl } from "~/lib/desktopReferences";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
   isAtomCommandInterrupted,
@@ -29,6 +30,8 @@ export function useOpenLink(threadRef: ScopedThreadRef | null | undefined): (
   const openPreview = useAtomCommand(previewEnvironment.open, { reportFailure: false });
   const openInSystemBrowser = useOpenInSystemBrowser(threadRef?.environmentId ?? null);
   return async (url, options = {}) => {
+    const external = desktopReferenceUrl(url);
+    if (external) return openInSystemBrowser(external);
     const targetThreadRef = options.threadRef ?? threadRef;
     const target = resolveLinkTarget({
       url,

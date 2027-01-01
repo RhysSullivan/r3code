@@ -125,6 +125,28 @@ function resolveHeadingStatus(
   return best;
 }
 
+/** The most urgent status among threads, for the title of a list that can be out of sight. */
+export function SidebarThreadsStatus({ threads }: { readonly threads: readonly Thread[] }) {
+  const gt = useGT();
+  const heading = resolveHeadingStatus(
+    threads,
+    useUiStateStore((state) => state.threadLastVisitedAtById),
+  );
+  const status = heading && resolveThreadStatusPresentation(gt, { ...heading, woke: false });
+  return status ? (
+    <span
+      data-threads-status={status.icon}
+      className={cn(
+        "ms-1.5 inline-flex align-[-0.125em]",
+        status.icon === "waiting" ? "text-info-foreground" : status.className,
+      )}
+    >
+      <TopStatusIcon icon={status.icon} />
+      <span className="sr-only">{status.label}</span>
+    </span>
+  ) : null;
+}
+
 /** The group of a heading's row id. Undefined for a thread row. */
 export const outlineGroupId = (rowId: string) => /^group:[a-z]+:(.+)$/.exec(rowId)?.[1];
 /** The section a heading's row id lists in. */

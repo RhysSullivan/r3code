@@ -1452,6 +1452,38 @@ it.each([
   },
 );
 
+it("keeps one quote of a paste with several, and one undo takes the paste back", async () => {
+  const cite = (text: string, comment?: string) =>
+    serializeAssistantCitation({
+      version: 1,
+      environmentId: EnvironmentId.make("environment"),
+      threadId: ThreadId.make("thread"),
+      messageId: MessageId.make(text),
+      text,
+      start: 0,
+      end: text.length,
+      prefix: "",
+      suffix: "",
+      ...(comment === undefined ? {} : { comment }),
+    });
+  await using screen = await mountEditor("Yes please");
+  const { editor } = screen;
+  await focusAt(editor, 4);
+  const clipboardData = new DataTransfer();
+  clipboardData.setData("text/plain", ` ${cite("hoses", "Left bed")} and ${cite("barrel")} soon`);
+  await act(async () => {
+    editor.view.dom.dispatchEvent(new ClipboardEvent("paste", { clipboardData, cancelable: true }));
+  });
+  const shown = () => editor.state.doc.textContent;
+  const quotes = () => screen.container.querySelectorAll("[data-composer-citation-chip]");
+  expect(shown()).toBe("Yes Left bed and  soon please");
+  expect(quotes()).toHaveLength(1);
+  expect(editor.state.selection.$head.nodeBefore?.text).toMatch(/ soon$/);
+  await act(async () => editor.commands.undo());
+  expect(shown()).toBe("Yes please");
+  expect(quotes()).toHaveLength(0);
+});
+
 it("focuses the composer while a voice typing edit is still unread", async () => {
   const editorRef = createRef<ComposerPromptEditorHandle>();
   await using screen = await render(

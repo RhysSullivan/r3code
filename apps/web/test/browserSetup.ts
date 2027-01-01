@@ -31,6 +31,10 @@ await Promise.all(
   ),
 );
 
+// The network in these tests is fake, so the machine's own must not decide: without one, Chromium
+// reports offline, and the app then treats every machine but the primary as unreachable.
+Object.defineProperty(navigator, "onLine", { configurable: true, get: () => true });
+
 // Playwright's mouse outlives each test and each file, so whatever the next test mounts
 // under its last position starts hovered. Registered here rather than in render() so tests
 // that mount without it are covered too. Before each test, not after: a timed-out test keeps

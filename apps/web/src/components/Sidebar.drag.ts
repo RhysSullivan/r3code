@@ -1,4 +1,9 @@
-import { closestCenter, type CollisionDetection, type Modifier } from "@dnd-kit/core";
+import {
+  type AutoScrollOptions,
+  closestCenter,
+  type CollisionDetection,
+  type Modifier,
+} from "@dnd-kit/core";
 import type { SortingStrategy } from "@dnd-kit/sortable";
 import {
   resolveSidebarDropTarget,
@@ -8,6 +13,12 @@ import {
   type SidebarListMarker,
   type SidebarSection,
 } from "./Sidebar.logic";
+
+export const SIDEBAR_DRAG_DISTANCE = 6;
+export const SIDEBAR_AUTO_SCROLL: AutoScrollOptions = {
+  threshold: { x: 0, y: 0.05 },
+  acceleration: 3,
+};
 
 const stationary = { x: 0, y: 0, scaleX: 1, scaleY: 1 };
 const hidden = { ...stationary, scaleY: 0 };
@@ -69,6 +80,27 @@ function groupDragOver(
     crossed.push(id);
   }
   return crossed.findLast(valid) ?? heading.key;
+}
+
+/** Where a row rests in the list, without the offset sorting gives it. */
+export function restingBox(row: Element, box: DOMRect) {
+  const shift = new DOMMatrixReadOnly(getComputedStyle(row).transform).m42;
+  return { top: box.top - shift, height: box.height };
+}
+
+/**
+ * Whether a drag at `y` drops into a row rather than beside it. `from` is where the dragged row
+ * rests. The far end of the row keeps its place in the order: past it, the drag sorts again.
+ */
+export function isOverMoveTarget(
+  y: number,
+  { top, height }: { readonly top: number; readonly height: number },
+  from: number | null,
+) {
+  const sorts = from === null ? 0 : height * 0.3;
+  return from !== null && from > top
+    ? y >= top + sorts && y <= top + height
+    : y >= top && y <= top + height - sorts;
 }
 
 export function restrictBelowSidebarLabel(

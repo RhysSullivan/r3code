@@ -1,11 +1,13 @@
 import type { AnyRouter } from "@tanstack/react-router";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { AlertOfferEvent } from "@t3tools/contracts/chatNotification";
 import type {
   DesktopThreadNotification,
   DesktopThreadNotificationEvent,
 } from "@t3tools/contracts/ipc";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { expect, it, vi } from "vite-plus/test";
@@ -24,6 +26,7 @@ const state = vi.hoisted(() => ({
   sound: vi.fn(),
   unlock: vi.fn(),
   badge: vi.fn(),
+  take: vi.fn(),
   settingsListeners: new Set<() => void>(),
 }));
 vi.mock(import("./ui/toast"), async (original) => {
@@ -35,6 +38,16 @@ vi.mock(import("./ui/toast"), async (original) => {
       add: state.toast as never,
       close: state.closeToast as never,
     },
+  };
+});
+vi.mock(import("../lib/alertOffers"), async () => {
+  const { make } = await import("effect/reactivity/Atom");
+  const { initial } = await import("effect/reactivity/AsyncResult");
+  const offers = make(initial());
+  return {
+    offeringEnvironmentIdsAtom: make([]) as never,
+    alertOffersAtom: (() => offers) as never,
+    takeAlert: state.take as never,
   };
 });
 vi.mock(import("../state/shell"), async (original) => {
@@ -109,7 +122,7 @@ vi.mock(import("../threadNotifications"), async (original) => ({
 }));
 
 import { selectActiveRightPanelSurface, useRightPanelStore } from "../rightPanelStore";
-import { useUiStateStore } from "../uiStateStore";
+import { alertOffersAtom, offeringEnvironmentIdsAtom } from "../lib/alertOffers";
 import { startThreadNotifications } from "./ThreadNotificationCoordinator";
 
 let registry: AtomRegistry.AtomRegistry;
@@ -239,10 +252,8 @@ function setup() {
   state.inApp = false;
   state.onlyWhenNeeded = false;
   state.settingsListeners.clear();
-  const unfiltered = { sidebarProjectScopeKeys: [], sidebarExcludedEnvironmentIds: [] };
-  useUiStateStore.setState(unfiltered);
-  stack.defer(() => useUiStateStore.setState(unfiltered));
   registry.set(environmentIdsAtom, ["one", "two"]);
+  state.take.mockResolvedValue(true);
   registry.set(noRequestsAtom, new Map());
   state.shells.set("one", shell());
   state.shells.set("two", shell());
@@ -672,64 +683,6 @@ it("gives each Windows notification for a thread its own tag and closes the prev
   });
 });
 
-it("follows this tab's project filter without replaying suppressed alerts", async () => {
-  await using app = setup();
-  app.start();
-  const completed = (turnId: string, completedAt: string) =>
-    shell({ latestTurn: { turnId, state: "completed", completedAt } });
-  const titles = () => TestNotification.sent.map(({ title }) => title);
-
-  useUiStateStore.setState({ sidebarProjectScopeKeys: ["one:/repo/other"] });
-  state.shells.set("one", completed("turn", "2026-09-13T07:00:01.000Z"));
-  expect(titles()).toEqual([]);
-  expect(state.sound).not.toHaveBeenCalled();
-
-  useUiStateStore.setState({ sidebarProjectScopeKeys: [] });
-  expect(titles()).toEqual([]);
-
-  state.shells.set(
-    "one",
-    shell({ latestTurn: { turnId: "next", state: "running", completedAt: null } }),
-  );
-  state.shells.set("one", completed("next", "2026-09-13T07:00:05.000Z"));
-  await vi.waitFor(() => expect(TestNotification.sent).toHaveLength(1));
-  expect(titles()).toEqual(["Thread completed"]);
-
-  useUiStateStore.setState({ sidebarProjectScopeKeys: ["one:/repo/other"] });
-  expect(TestNotification.sent[0]!.close).toHaveBeenCalled();
-  expect(state.badge).toHaveBeenLastCalledWith(0);
-});
-
-it("stays quiet for environments hidden in the sidebar", async () => {
-  await using app = setup();
-  useUiStateStore.setState({ sidebarExcludedEnvironmentIds: [EnvironmentId.make("two")] });
-  app.start();
-
-  state.shells.set("two", shell({ title: "Hidden", hasPendingApprovals: true }));
-  state.shells.set("one", shell({ title: "Visible", hasPendingApprovals: true }));
-
-  await vi.waitFor(() => expect(TestNotification.sent.length).toBeGreaterThan(0));
-  expect(TestNotification.sent.map(({ options }) => options.body)).toEqual(["Visible"]);
-
-  useUiStateStore.setState({ sidebarExcludedEnvironmentIds: [EnvironmentId.make("one")] });
-  expect(TestNotification.sent[0]!.close).toHaveBeenCalled();
-  expect(state.badge).toHaveBeenLastCalledWith(0);
-});
-
-it("notifies like the sidebar when the filtered project has not loaded", async () => {
-  await using app = setup();
-  useUiStateStore.setState({ sidebarProjectScopeKeys: ["offline:/repo/elsewhere"] });
-  app.start();
-  state.shells.set(
-    "one",
-    shell({
-      latestTurn: { turnId: "turn", state: "completed", completedAt: "2026-09-13T07:00:01.000Z" },
-    }),
-  );
-  await vi.waitFor(() => expect(TestNotification.sent).toHaveLength(1));
-  expect(TestNotification.sent.map(({ title }) => title)).toEqual(["Thread completed"]);
-});
-
 const sideChat = (latestTurn: (typeof thread)["latestTurn"], hasPendingApprovals = false) => ({
   status: "live",
   snapshot: Option.some({
@@ -834,3 +787,83 @@ it.each(["macOS notification", "toast"])(
     else expect(TestNotification.sent[0]!.close).toHaveBeenCalledOnce();
   },
 );
+
+/** A machine that decides which of the user's devices it alerts, and offers this window something. */
+function offering() {
+  const app = setup();
+  const one = EnvironmentId.make("one");
+  registry.set(offeringEnvironmentIdsAtom as Atom.Writable<ReadonlyArray<EnvironmentId>>, [one]);
+  // What they have switched off is what a window notices by itself.
+  state.mode = "off";
+  app.start();
+  const say = (event: AlertOfferEvent) =>
+    registry.set(alertOffersAtom(one) as Atom.Writable<unknown>, AsyncResult.success(event));
+  return {
+    app,
+    say,
+    offer: (title: string, needsUser = false) =>
+      say({
+        type: "offer",
+        key: title,
+        title,
+        body: "Garden",
+        needsUser,
+        threadId: ThreadId.make("thread"),
+      }),
+    shown: () => state.toast.mock.calls.map(([toast]) => toast.title),
+  };
+}
+
+it("shows what it is offered, once it has it for itself, until the user is done with it", async () => {
+  const { app, say, offer, shown } = offering();
+  await using _ = app;
+  // After a sleep the phone has it already.
+  state.take.mockResolvedValueOnce(false);
+  offer("Too late");
+  state.toast.mockReturnValueOnce("question");
+  offer("Which one?", true);
+  await vi.waitFor(() => expect(shown()).toEqual(["Which one?"]));
+  expect(state.take.mock.calls).toEqual([
+    ["one", "Too late"],
+    ["one", "Which one?"],
+  ]);
+  say({ type: "open", keys: [] });
+  expect(state.closeToast).toHaveBeenCalledWith("question");
+});
+
+it("leaves it to the phone when nobody could see it here", async () => {
+  const { app, say, offer, shown } = offering();
+  await using _ = app;
+  visibility = "hidden";
+  offer("Built");
+  // Unless the system may show it.
+  state.mode = "notifications";
+  offer("Built again");
+  await vi.waitFor(() => expect(TestNotification.sent).toHaveLength(1));
+  expect(state.take.mock.calls).toEqual([["one", "Built again"]]);
+  expect(shown()).toEqual([]);
+  // Seen on the phone, it leaves the computer too.
+  say({ type: "open", keys: [] });
+  expect(TestNotification.sent[0]!.close).toHaveBeenCalled();
+});
+
+it("shows nothing about the chat the user is in, and nothing twice", async () => {
+  const { app, offer, shown } = offering();
+  await using _ = app;
+  focused = true;
+  app.openThread("one", "thread");
+  offer("Built");
+  await vi.waitFor(() => expect(state.take).toHaveBeenCalledTimes(1));
+  app.openThread("one", "elsewhere");
+  offer("Built again");
+  await vi.waitFor(() => expect(shown()).toEqual(["Built again"]));
+
+  // The window also notices a question by itself, but leaves that to a machine that offers it.
+  state.inApp = true;
+  state.shells.set("one", shell());
+  state.shells.set("two", shell());
+  app.changeSettings();
+  state.shells.set("one", shell({ hasPendingApprovals: true }));
+  state.shells.set("two", shell({ hasPendingApprovals: true }));
+  await vi.waitFor(() => expect(shown()).toEqual(["Built again", "Approval needed"]));
+});

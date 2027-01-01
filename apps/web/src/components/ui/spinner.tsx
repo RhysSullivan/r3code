@@ -17,14 +17,20 @@ const spinnerVariants = cva("motion-safe:visible-animate-spin", {
       current: "",
       muted: "text-muted-foreground",
     },
+    // `brief` turns at first and then rests, for work that can take hours.
+    motion: {
+      endless: "",
+      brief: "[animation-iteration-count:3]!",
+    },
   },
-  defaultVariants: { tone: "current" },
+  defaultVariants: { tone: "current", motion: "endless" },
 });
 
 function Spinner({
   className,
   size,
   tone,
+  motion,
   ...props
 }: React.ComponentPropsWithoutRef<typeof LoaderCircleIcon> & VariantProps<typeof spinnerVariants>) {
   const gt = useGT();
@@ -32,7 +38,7 @@ function Spinner({
     <LoaderCircleIcon
       aria-label={gt`Loading`}
       ref={observeVisibleAnimation}
-      className={cn(spinnerVariants({ size, tone }), className)}
+      className={cn(spinnerVariants({ size, tone, motion }), className)}
       role="status"
       {...props}
     />

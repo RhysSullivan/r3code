@@ -28,6 +28,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
+import type { TopicProjectDetail } from "@t3tools/contracts/topicProject";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import {
   COMPOSER_CONTEXT_CLIPBOARD_MIME,
@@ -56,19 +57,22 @@ import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { isModelPickerOpen } from "~/modelPickerVisibility";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { environmentThreadDetails } from "~/state/threads";
+import { topicProjectDetailAtom, topicProjectListAtom } from "~/lib/topicProjects";
 import {
   composerFileNeedsReattach,
   DraftId,
   readComposerDraftPrompt,
   useComposerDraftStore,
 } from "~/composerDraftStore";
-import { buildMessageContext } from "~/lib/composerContextRecords";
+import { buildMessageContext, responseContextRecord } from "~/lib/composerContextRecords";
 import {
   forgetVoiceRecording,
   readVoiceRecording,
   saveVoiceRecording,
 } from "~/lib/voiceRecordingStore";
+import { placeReply } from "~/lib/placeReply";
 import { useRightPanelStore } from "~/rightPanelStore";
+import { createBrowserSendOutboxStorage } from "~/sendOutbox/sendOutboxStorage";
 import {
   addPreparingComposerImages,
   removePreparingComposerImages,
@@ -85,9 +89,11 @@ import {
   dispatchedCommands,
   installFakeEnvironment,
   pushThreadEvent,
+  pushThreads,
   rejectPendingCommand,
   threadWithHistory,
   type FakeDriver,
+  type FakeThread,
 } from "../../test/fakeEnvironment";
 import { openApp } from "../../test/openApp";
 import { trackPendingWorkspaceDefault } from "~/lib/draftWorkspaceDefaults";
@@ -705,7 +711,7 @@ it("a message sends in browsers without Promise.withResolvers, such as Safari be
   await expect.element(editor).not.toHaveTextContent("Hi?");
 });
 
-it("a rejected send leaves the timeline when a new draft was typed meanwhile", async () => {
+it("a rejected send moves from the timeline to the queue when a new draft was typed meanwhile", async () => {
   const thread = threadWithHistory("rejected-send", 1);
   using _environment = installFakeEnvironment([thread], {
     acceptCommands: true,
@@ -725,9 +731,104 @@ it("a rejected send leaves the timeline when a new draft was typed meanwhile", a
 
   await rejectPendingCommand("Attachment 'sample.png' cannot be sent.");
 
-  await expect.element(page.getByText("Attachment 'sample.png' cannot be sent.")).toBeVisible();
-  await expect.element(page.getByText("Failed prompt")).not.toBeInTheDocument();
+  // It moves to the queue, with the reason and a way to send it again.
+  await expect
+    .element(page.getByText("Not sent: Attachment 'sample.png' cannot be sent."))
+    .toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Try again" })).toBeVisible();
+  await expect.element(page.getByText("Failed prompt")).toHaveLength(1);
   expect(editor.element().textContent).toContain("Next draft");
+});
+
+it("every notification has a reply of its own, which a refused send gives back", async () => {
+  const thread = threadWithHistory("reply-drafts", 2);
+  const chat = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  using _environment = installFakeEnvironment([thread], {
+    acceptCommands: true,
+    holdCommand: (command) => command.type === "message.dispatch",
+  });
+  await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`);
+  const editor = page.getByTestId("composer-editor");
+  const quoteOf = (id: string, text: string) =>
+    responseContextRecord({
+      citation: {
+        version: 1,
+        ...chat,
+        messageId: MessageId.make(id),
+        text,
+        start: 0,
+        end: text.length,
+        prefix: "",
+        suffix: "",
+      },
+      itemId: TurnItemId.make(id),
+      subagents: [],
+    });
+  const hoses = quoteOf("hoses", "May I order the hoses?");
+  const beds = quoteOf("beds", "Which beds first?");
+  const open = async (quote: typeof hoses) => {
+    await act(() => placeReply(chat, quote));
+    await userEvent.click(editor);
+  };
+  const shows = (text: string) =>
+    vi.waitFor(() => expect(editor.element().textContent?.trim()).toBe(text));
+  const cancelReply = page.getByRole("button", { name: "Cancel reply" });
+  await userEvent.click(editor);
+  await insertText("Water the herbs");
+
+  await open(hoses);
+  await shows("");
+  await expect.element(page.getByText(hoses.citation.text)).toBeVisible();
+  // The next one opens with the last key of the first barely down.
+  await userEvent.keyboard("Yes, green");
+  await open(beds);
+  await userEvent.keyboard("The two");
+  await shows("The two");
+  await open(hoses);
+  await shows("Yes, green");
+  await cancelReply.click();
+  await shows("Water the herbs");
+  await expect.element(cancelReply).not.toBeInTheDocument();
+
+  await open(hoses);
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        text: expect.stringContaining("Yes, green"),
+        context: expect.objectContaining({
+          records: [expect.objectContaining({ contextId: hoses.contextId })],
+        }),
+      }),
+    ),
+  );
+  await shows("Water the herbs");
+  // With a cause the server surely has not kept it. Any other failure leaves it in the queue.
+  const refusal = new Error("refused");
+  await rejectPendingCommand("The message was refused.", refusal);
+  await expect.element(page.getByText("The message was refused.")).toBeVisible();
+  await shows("Yes, green");
+  await expect.element(page.getByText(hoses.citation.text)).toBeVisible();
+
+  // What they write meanwhile is not for the message that comes back.
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Enter}");
+  await shows("Water the herbs");
+  await insertText(" today");
+  // The box clears before the message goes out.
+  await vi.waitFor(() =>
+    expect(
+      dispatchedCommands().filter((command) => command.type === "message.dispatch"),
+    ).toHaveLength(2),
+  );
+  await rejectPendingCommand("Refused again.", refusal);
+  await expect.element(page.getByText("Refused again.")).toBeVisible();
+  await shows("Water the herbs today");
+  await open(hoses);
+  await shows("Yes, green");
+  await open(beds);
+  await shows("The two");
 });
 
 it("a send leaves a queued message alone that was opened for an edit before it ended", async () => {
@@ -1183,6 +1284,7 @@ it("shows and accepts a suggested prompt on touch-only iPad and collapsed phone 
   const thread = threadWithHistory("thread-touch-suggestion", 1);
   const runId = thread.runs[0]!.id;
   using _environment = installFakeEnvironment([thread], {
+    acceptCommands: true,
     settings: { promptSuggestionsEnabled: true },
   });
   using _suggestion = answerRpc(ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion, () =>
@@ -1214,6 +1316,7 @@ it("shows and accepts a suggested prompt on touch-only iPad and collapsed phone 
   await expect
     .element(page.getByRole("button", { name: "Expand composer" }))
     .toHaveTextContent("Check the touch composer tests");
+  await expect.element(page.getByRole("button", { name: "Send message" })).toBeEnabled();
   await page.getByRole("button", { name: "Expand composer" }).click();
   await page.getByRole("button", { name: "Use suggested prompt" }).click();
   const editor = page.getByTestId("composer-editor");
@@ -1227,6 +1330,15 @@ it("shows and accepts a suggested prompt on touch-only iPad and collapsed phone 
   await expect.element(page.getByText(/Check the touch composer tests/)).toBeVisible();
   await page.getByRole("button", { name: "Use suggested prompt" }).click();
   await expect.element(editor).toHaveTextContent("Check the touch composer tests");
+  await userEvent.click(editor);
+  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}{Backspace}");
+  await expect.element(page.getByRole("button", { name: "Use suggested prompt" })).toBeVisible();
+  await page.getByRole("button", { name: "Submit message" }).click();
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({ type: "message.dispatch", text: "Check the touch composer tests" }),
+    ),
+  );
 });
 
 it("pastes oversized local files as path chips in full access and keeps the limit error otherwise", async () => {
@@ -1422,7 +1534,7 @@ it("a delegated thread names its source by the environment's current name in bot
 it.each([
   ["its file finishes uploading", true],
   ["the thread's earlier command is answered", false],
-])("a sent message keeps its prompt in the saved draft until %s", async (_until, hasFile) => {
+])("a sent message and its file survive a reload before %s", async (_until, hasFile) => {
   const thread = threadWithHistory(hasFile ? "thread-56383" : "thread-behind-command", 1);
   const threadRef = scopeThreadRef(ENVIRONMENT_ID, thread.id);
   using _environment = installFakeEnvironment([thread], {
@@ -1451,12 +1563,25 @@ it.each([
   }
   await insertText("Summarise the slowest steps");
   await userEvent.keyboard("{Enter}");
-  // The composer is empty again; a reload must still bring back the unsent prompt.
   await vi.waitFor(() => expect(readComposerDraftPrompt(threadRef)).toBe(""));
-  expect(dispatchedCommands().map((sent) => sent.type)).not.toContain("message.dispatch");
+  // The saved draft keeps the message until the outbox has stored it, so a reload at any moment
+  // finds it in one of them. The draft is read first, since the message only moves onwards.
+  const prompt = "Summarise the slowest steps";
+  const inOutbox = async () =>
+    (await createBrowserSendOutboxStorage().load()).find((entry) => entry.threadId === thread.id);
   window.dispatchEvent(new Event("beforeunload"));
   await useComposerDraftStore.persist.rehydrate();
-  expect(readComposerDraftPrompt(threadRef)).toContain("Summarise the slowest steps");
+  const inDraft = readComposerDraftPrompt(threadRef)?.includes(prompt);
+  expect(inDraft || (await inOutbox())?.text.includes(prompt)).toBe(true);
+  // The outbox sends it after a reload, which takes the file's bytes, not only its name.
+  const stored = await vi.waitFor(async () => {
+    const entry = await inOutbox();
+    expect(entry?.text).toContain(prompt);
+    return entry!;
+  });
+  const files = stored.send?.attachments.map((attachment) => attachment.file?.text()) ?? [];
+  expect(await Promise.all(files)).toEqual(hasFile ? ["step 1 took 9s\n"] : []);
+  expect(dispatchedCommands().map((sent) => sent.type)).not.toContain("message.dispatch");
 });
 
 it("recovers a saved voice recording from IndexedDB when reloaded mid-upload", async () => {
@@ -1839,6 +1964,60 @@ it("keeps Codex while it is still being checked", async () => {
   await expect.element(page.getByRole("button", { name: "GPT-5.4", exact: true })).toBeVisible();
 });
 
+it("previews radial picks without sending, cancels back to the draft and dispatches the confirmed model once", async () => {
+  await using _app = await openBootstrapThread(CODEX_PROVIDER);
+  const editor = page.getByTestId("composer-editor");
+  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+  await userEvent.click(editor);
+  await userEvent.keyboard("hello");
+  const chord = /Mac/.test(navigator.platform)
+    ? "{Meta>}{Enter}{/Meta}"
+    : "{Control>}{Enter}{/Control}";
+  const dialog = page.getByRole("dialog", { name: "Choose model" });
+  await userEvent.keyboard(chord);
+  await expect.element(dialog).toBeVisible();
+  await userEvent.keyboard("{ArrowLeft}{Escape}");
+  await expect.element(dialog).not.toBeInTheDocument();
+  await expect.element(editor).toHaveTextContent("hello");
+  await expect.element(editor).toHaveFocus();
+  await userEvent.keyboard(chord);
+  await expect.element(dialog).toBeVisible();
+  await userEvent.keyboard("{ArrowUp}{ArrowDown}{Escape}");
+  await expect.element(dialog.getByRole("button", { name: "Send with GPT-5.4" })).toBeVisible();
+  await userEvent.keyboard("{ArrowUp}{ArrowDown}");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(dialog.getByRole("button", { name: "Send with GPT-5.5" })).toBeVisible();
+  const sends = () => dispatchedCommands().filter((c) => c.type === "message.dispatch");
+  expect(sends()).toHaveLength(0);
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(sends()).toEqual([
+      expect.objectContaining({ modelSelection: expect.objectContaining({ model: "gpt-5.5" }) }),
+    ]),
+  );
+});
+
+it("uses the chosen provider for the first message from the wheel", async () => {
+  await using _app = await openBootstrapThread(CODEX_PROVIDER);
+  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+  await userEvent.click(page.getByTestId("composer-editor"));
+  await userEvent.keyboard("another prompt");
+  await userEvent.click(page.getByRole("button", { name: "Submit message", exact: true }), {
+    button: "right",
+  });
+  const dialog = page.getByRole("dialog", { name: "Choose model" });
+  await expect.element(dialog).toBeVisible();
+  await userEvent.keyboard("{ArrowLeft}{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        modelSelection: expect.objectContaining({ instanceId: CLAUDE_PROVIDER.instanceId }),
+      }),
+    ),
+  );
+});
+
 it("folds large logs containing thread links in both focused and redirected pastes", async () => {
   const thread = threadWithHistory("paste-thread-link", 1);
   using _environment = installFakeEnvironment([thread]);
@@ -2119,6 +2298,398 @@ it("the Cite shortcut quotes HTML preview text when the last input in the chat w
   await expect.element(page.getByTestId("composer-editor")).toHaveTextContent("Revenue");
   // regression: #67468
   await expect.element(page.getByPlaceholder("Add an optional comment...")).toBeVisible();
+});
+
+const topicProject: TopicProjectDetail = {
+  slug: "kites",
+  name: "Kites",
+  summary: "Flying kites.",
+  icon: "🎲",
+  repos: ["evergreen-shop"],
+  memoryGeneralEnabled: true,
+  coordinatorThreadId: null,
+  threadIds: [],
+  kbStats: {
+    knowledgeTokens: 0,
+    searchThreshold: 50_000,
+    maxTokens: 2_000_000,
+    useSearch: false,
+    fileCount: 0,
+    docCount: 0,
+    reportCount: 0,
+  },
+  openAskCount: 0,
+  reportCount: 0,
+  topicCount: 0,
+  updatedAt: "2026-01-01T00:00:00.000Z",
+  instructions: "",
+  instructionsSha256: "a",
+  memory: "",
+  memorySha256: "b",
+  docs: [],
+  topics: [],
+  reports: [],
+  keywords: [],
+  autonomy: "",
+};
+
+/** Serves one project over HTTP and records changes to its chats, until disposed. */
+function serveTopicProject(initial: TopicProjectDetail | null = topicProject) {
+  let project = initial;
+  let refuses = false;
+  const changes: unknown[] = [];
+  const fallback = globalThis.fetch;
+  const json = (body: unknown) =>
+    new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const { pathname } = new URL(request.url);
+    if (pathname === "/api/topic-projects") {
+      if (request.method === "POST") {
+        changes.push(await request.json());
+        if (refuses) {
+          refuses = false;
+          return new Response("{}", { status: 503 });
+        }
+        return json(project);
+      }
+      return json({
+        projects:
+          project === null ? [] : [{ ...project, suggestedThreadIds: [], effectiveThreadIds: [] }],
+      });
+    }
+    if (pathname === "/api/topic-projects/kites") {
+      if (request.method === "PATCH") changes.push(await request.json());
+      return json(project);
+    }
+    if (pathname === "/api/topic-projects/kites/threads") {
+      changes.push(await request.json());
+      return json(project);
+    }
+    return fallback(input, init);
+  };
+  // An earlier test's answers stay cached, also that its server had no projects.
+  appAtomRegistry.refresh(topicProjectListAtom(ENVIRONMENT_ID));
+  appAtomRegistry.refresh(
+    topicProjectDetailAtom({ environmentId: ENVIRONMENT_ID, input: { slug: "kites" } }),
+  );
+  return {
+    changes,
+    /** Refuses the next project to create. */
+    refuse: () => {
+      refuses = true;
+    },
+    set: (next: TopicProjectDetail) => {
+      project = next;
+    },
+    [Symbol.dispose]: () => {
+      globalThis.fetch = fallback;
+    },
+  };
+}
+
+it("a project page sends its first message like a new thread, and keeps it when that fails", async () => {
+  using _environment = installFakeEnvironment([], {
+    // Otherwise the send waits for the workspace's settings file, which nothing here answers.
+    settings: { defaultThreadEnvMode: "local" },
+  });
+  using served = serveTopicProject();
+  using _uploads = acceptAttachmentUploads();
+  const launches: OrchestrationV2ThreadLaunchInput[] = [];
+  using _launch = answerRpc(
+    ORCHESTRATION_V2_WS_METHODS.launchThread,
+    (input: OrchestrationV2ThreadLaunchInput) => {
+      launches.push(input);
+      return launches.length === 1
+        ? Effect.fail(new LaunchRefused())
+        : Effect.succeed({ threadId: input.threadId, resumed: false, sequence: 1 });
+    },
+  );
+  await using app = await openApp(`/topic-projects/${ENVIRONMENT_ID}/kites`);
+  const { router } = app;
+
+  await expect
+    .element(page.getByRole("heading", { level: 1, name: "Kites", exact: true }))
+    .toBeVisible();
+  await expect.element(page.getByText("Flying kites.")).toBeVisible();
+  await expect.element(page.getByText("evergreen-shop")).not.toBeInTheDocument();
+
+  const composer = page.getByTestId("topic-project-composer");
+  await composer.getByRole("button", { name: "GPT-5.4", exact: true }).click();
+  await page.getByRole("option", { name: /GPT-5\.5/ }).click();
+  await userEvent.keyboard("{Escape}");
+  await composer.getByTestId("composer-editor").click();
+  await insertText("Read this");
+  await userEvent.upload(
+    composer.element().querySelector<HTMLInputElement>('input[type="file"]')!,
+    new File(["rules"], "rules.txt", { type: "text/plain" }),
+  );
+  await expect.element(composer.getByText("rules.txt")).toBeVisible();
+  const send = composer.getByRole("button", { name: "Submit message" });
+  await send.click();
+
+  // Refused: the chat leaves the project again and the message stays to be sent.
+  await vi.waitFor(() => expect(served.changes).toHaveLength(2));
+  await expect
+    .element(composer.getByTestId("composer-editor"))
+    .toHaveTextContent("Read this rules.txt");
+  await expect.element(send).toBeEnabled();
+  await send.click();
+
+  await vi.waitFor(() => expect(router.state.location.pathname).not.toContain("topic-projects"));
+  const [refused, launched] = launches;
+  expect(router.state.location.pathname).toBe(`/${ENVIRONMENT_ID}/${launched?.threadId}`);
+  // It is the project's main chat before the launch: the server reads the project when the turn
+  // starts.
+  expect(served.changes).toEqual([
+    { coordinatorThreadId: refused?.threadId },
+    { threadId: refused?.threadId, action: "unassign" },
+    { coordinatorThreadId: launched?.threadId },
+  ]);
+  expect(launched).toMatchObject({
+    captain: true,
+    captainForProject: true,
+    projectId: PROJECT_ID,
+    modelSelection: { instanceId: "codex", model: "gpt-5.5" },
+    initialMessage: {
+      text: expect.stringContaining("Read this"),
+      attachments: [{ type: "file", id: "upload-1", name: "rules.txt" }],
+    },
+  });
+
+  // The sent message is gone from the project's composer.
+  await router.navigate({ href: `/topic-projects/${ENVIRONMENT_ID}/kites` });
+  await expect.element(composer.getByTestId("composer-editor")).toBeVisible();
+  await expect.element(composer.getByText("rules.txt")).not.toBeInTheDocument();
+});
+
+it("a project opens its captain's chat, which only the project's row lists", async () => {
+  const lead = {
+    ...threadWithHistory("kites-lead", 1),
+    captain: { promotedAt: "2026-01-01T00:00:00.000Z", status: "Fixing the rules page" },
+  };
+  const old = threadWithHistory("kites-old", 1);
+  const unrelated = threadWithHistory("unrelated", 1);
+  using _environment = installFakeEnvironment([lead, old, unrelated], { acceptCommands: true });
+  using _served = serveTopicProject({
+    ...topicProject,
+    coordinatorThreadId: lead.id,
+    threadIds: [lead.id, old.id],
+    memory: "# Kites: memory\n\nRules are settled.",
+  });
+  await page.viewport(1600, 900);
+  await using app = await openApp(`/topic-projects/${ENVIRONMENT_ID}/kites`);
+  const leadPath = `/${ENVIRONMENT_ID}/${lead.id}`;
+  await vi.waitFor(() => expect(app.router.state.location.pathname).toBe(leadPath));
+
+  const projects = page.getByRole("region", { name: "Projects" });
+  const row = projects.getByRole("button", { name: /^Kites/ });
+  await expect.element(row).toHaveAttribute("aria-current", "page");
+  // The captain's line shows while an agent works, not at rest or while only a script waits.
+  await vi.waitFor(() => expect(row.element().textContent).toBe("Kites"));
+  const line = row.getByText("Fixing the rules page", { exact: true });
+  const withWork = (task: NonNullable<FakeThread["pendingBackgroundTasks"]>[number]) =>
+    pushThreads([{ ...lead, pendingBackgroundTasks: [task] }, old, unrelated]);
+  withWork({ taskId: "agent", kind: "subagent" });
+  await expect.element(line).toBeVisible();
+  const height = row.element().getBoundingClientRect().height;
+  withWork({ taskId: "watch", kind: "command", awaited: true });
+  await expect.element(line).not.toBeInTheDocument();
+  pushThreads([lead, old, unrelated]);
+  await vi.waitFor(() => expect(row.element().textContent).toBe("Kites"));
+  expect(row.element().getBoundingClientRect().height).toBe(height);
+  const listed = (id: string) =>
+    document.querySelector(`[data-thread-item="${ENVIRONMENT_ID}:${id}"]`);
+  await vi.waitFor(() => expect(listed(unrelated.id)).not.toBeNull());
+  expect(listed(lead.id)).toBeNull();
+
+  // The captain's threads and the project share one card.
+  const showProject = page.getByRole("button", { name: "Toggle project panel" });
+  await showProject.click();
+  await expect.element(page.getByRole("button", { name: "Open memory" })).toBeVisible();
+  await page.getByRole("button", { name: "Toggle thread details panel" }).click();
+  await expect.element(page.getByTestId("project-responsibilities")).toBeVisible();
+  await showProject.click();
+  await expect.element(page.getByTestId("captain-threads")).not.toBeInTheDocument();
+  await expect
+    .element(page.getByRole("button", { name: "Open memory" }))
+    .toHaveTextContent("Rules are settled.");
+  const chats = page.getByRole("region", { name: "Other chats" }).getByRole("listitem");
+  await expect.element(chats).toHaveLength(1);
+  await chats.getByRole("button").click();
+  await vi.waitFor(() =>
+    expect(app.router.state.location.pathname).toBe(`/${ENVIRONMENT_ID}/${old.id}`),
+  );
+  await row.click();
+  await vi.waitFor(() => expect(app.router.state.location.pathname).toBe(leadPath));
+});
+
+it("a project's row marks the draft in its main chat as a thread's row does, not a quote alone", async () => {
+  const lead = {
+    ...threadWithHistory("kites-lead", 1),
+    captain: { promotedAt: "2026-01-01T00:00:00.000Z" },
+  };
+  const other = threadWithHistory("other", 1);
+  const third = threadWithHistory("third", 1);
+  using _environment = installFakeEnvironment([lead, other, third]);
+  using _served = serveTopicProject({
+    ...topicProject,
+    coordinatorThreadId: lead.id,
+    threadIds: [lead.id],
+  });
+  await page.viewport(1600, 900);
+  await using app = await openApp(`/${ENVIRONMENT_ID}/${lead.id}`);
+  const row = page
+    .getByRole("region", { name: "Projects" })
+    .getByRole("button", { name: /^Kites/ });
+  const mark = row.getByRole("img", { name: "Unsent draft" });
+  await expect.element(row).toHaveAttribute("aria-current", "page");
+  await page.getByTestId("composer-editor").click();
+  await insertText("Half a thought");
+  await expect.element(page.getByTestId("composer-editor")).toHaveTextContent("Half a thought");
+  await expect.element(mark).not.toBeInTheDocument();
+  await app.router.navigate({ href: `/${ENVIRONMENT_ID}/${third.id}` });
+  await expect.element(mark).toBeVisible();
+
+  const drafts = useComposerDraftStore.getState();
+  const leadRef = scopeThreadRef(ENVIRONMENT_ID, lead.id);
+  const otherRef = scopeThreadRef(ENVIRONMENT_ID, other.id);
+  const threadMark = page.getByTestId(`sidebar-draft-indicator-${other.id}`);
+  const expectBoth = async (marked: boolean) => {
+    for (const each of [threadMark, mark]) {
+      if (marked) await expect.element(each).toBeVisible();
+      else await expect.element(each).not.toBeInTheDocument();
+    }
+  };
+  const quote = responseContextRecord({
+    citation: {
+      version: 1,
+      ...leadRef,
+      messageId: MessageId.make("answer"),
+      text: "Which rules?",
+      start: 0,
+      end: 12,
+      prefix: "",
+      suffix: "",
+    },
+    itemId: TurnItemId.make("answer"),
+    subagents: [],
+  });
+  for (const ref of [leadRef, otherRef]) {
+    drafts.setPrompt(ref, "“Pick a colour”: ");
+    drafts.setReplyTo(ref, quote);
+  }
+  await expectBoth(false);
+  for (const ref of [leadRef, otherRef]) drafts.setPrompt(ref, "“Pick a colour”: blue");
+  await expectBoth(true);
+  for (const ref of [leadRef, otherRef]) drafts.setPrompt(ref, "");
+  await expectBoth(false);
+});
+
+it("the new-project form keeps what was typed when it fails, and opens the captain's chat", async () => {
+  const unrelated = threadWithHistory("unrelated", 1);
+  const lead = {
+    ...threadWithHistory("new-lead", 1),
+    title: "Groceries",
+    captain: { promotedAt: "2026-01-01T00:00:00.000Z" },
+  };
+  using _environment = installFakeEnvironment([unrelated]);
+  using served = serveTopicProject(null);
+  await page.viewport(1600, 900);
+  await using app = await openApp(`/${ENVIRONMENT_ID}/${unrelated.id}`);
+  const projects = page.getByRole("region", { name: "Projects" });
+  const dialog = page.getByRole("dialog", { name: "New project" });
+  const name = dialog.getByLabelText("Name");
+  const context = dialog.getByLabelText(/What do you want to work on/);
+  const submit = dialog.getByRole("button", { name: "Create project" });
+
+  await projects.getByRole("button", { name: "New project" }).click();
+  await expect.element(name).toHaveFocus();
+  await expect.element(submit).toBeDisabled();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(dialog).not.toBeInTheDocument();
+  expect(served.changes).toEqual([]);
+
+  await projects.getByRole("button", { name: "New project" }).click();
+  await userEvent.keyboard("Groceries");
+  await context.click();
+  await userEvent.keyboard("Plan the week{Enter}and order it");
+  expect(served.changes).toEqual([]);
+  served.refuse();
+  await userEvent.keyboard("{Control>}{Enter}{/Control}");
+  await expect.element(dialog.getByRole("alert")).toBeVisible();
+  await expect.element(name).toHaveValue("Groceries");
+  await expect.element(context).toHaveValue("Plan the week\nand order it");
+
+  served.set({
+    ...topicProject,
+    name: "Groceries",
+    coordinatorThreadId: lead.id,
+    threadIds: [lead.id],
+  });
+  pushThreads([unrelated, lead]);
+  // Both land before React draws the button as disabled.
+  const button = submit.element() as HTMLButtonElement;
+  button.click();
+  button.click();
+  await vi.waitFor(() =>
+    expect(app.router.state.location.pathname).toBe(`/${ENVIRONMENT_ID}/${lead.id}`),
+  );
+  await expect.element(dialog).not.toBeInTheDocument();
+  await expect.element(projects.getByRole("button", { name: /^Groceries/ })).toBeVisible();
+  // One request that failed and its repeat, which the server can tell apart from a new one.
+  const sent = {
+    name: "Groceries",
+    context: "Plan the week\nand order it",
+    requestId: expect.any(String),
+    creationSource: "web",
+    startCoordinator: true,
+    workspaceProjectId: PROJECT_ID,
+    modelSelection: expect.objectContaining({ instanceId: "codex" }),
+  };
+  expect(served.changes).toEqual([sent, sent]);
+  expect(served.changes[1]).toEqual(served.changes[0]);
+  // This server does not say it takes a first message, so the chat's composer holds it.
+  await vi.waitFor(() =>
+    expect(page.getByTestId("composer-editor").element().textContent).toBe(
+      "Plan the weekand order it",
+    ),
+  );
+
+  // An agent or another window renames the project; the server only pushes its chat's new title.
+  served.set({
+    ...topicProject,
+    name: "Weekly shop",
+    coordinatorThreadId: lead.id,
+    threadIds: [lead.id],
+  });
+  pushThreads([unrelated, { ...lead, title: "Weekly shop" }]);
+  await expect.element(projects.getByRole("button", { name: /^Weekly shop/ })).toBeVisible();
+  await expect
+    .element(page.getByRole("button", { name: "Open project Weekly shop" }))
+    .toBeInTheDocument();
+});
+
+it("a project's chat becomes its captain with Labs off", async () => {
+  const lead = threadWithHistory("kites-plain", 1);
+  using _environment = installFakeEnvironment([lead], { acceptCommands: true });
+  using served = serveTopicProject({ ...topicProject, threadIds: [lead.id] });
+  await page.viewport(1600, 900);
+  await using _app = await openApp(`/${ENVIRONMENT_ID}/${lead.id}`);
+  await page.getByRole("button", { name: "Toggle project panel" }).click();
+  await page.getByRole("button", { name: "Enable coordinator mode" }).click();
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "thread.captain.set",
+        threadId: lead.id,
+        captain: true,
+        captainForProject: true,
+      }),
+    ),
+  );
+  // The only chat becomes the main one first.
+  expect(served.changes).toEqual([{ coordinatorThreadId: lead.id }]);
 });
 
 it("keeps an unused side chat with an unsent draft when closing its tab", async () => {

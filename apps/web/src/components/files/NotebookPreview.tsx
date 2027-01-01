@@ -7,12 +7,12 @@ import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react"
 import ChatMarkdown from "~/components/ChatMarkdown";
 import { AttachedImagesContext } from "~/components/chat/hostImageUrl";
 import type { MarkdownExtensions } from "~/markdown/wordsHast";
-import { Button } from "~/components/ui/button";
 import ReadOnlySourcePreview from "./ReadOnlySourcePreview";
 import DocumentPages from "./DocumentPages";
 import { FileSurfaceNotice, selectRenderedContentOnSelectAll } from "./fileSurfaceChrome";
 import type { OfficeWorkerResult } from "./officePreviewProtocol";
 import { createPositionMemory, PreviewPositionKey } from "./previewPosition";
+import { LoadOnScroll } from "../LoadOnScroll";
 
 const savedPositions = createPositionMemory<{
   readonly visible: number;
@@ -265,24 +265,13 @@ export default function NotebookPreview(props: {
               </p>
             ) : null}
             {visible < props.notebook.cells.length ? (
-              <div className="select-none">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    if (scroll.current) savePosition(scroll.current, visible + 20);
-                    setVisible(visible + 20);
-                  }}
-                >
-                  {gt`${plural(
-                    { count: props.notebook.cells.length - visible },
-                    {
-                      one: part`Show more cells (${{ count: props.notebook.cells.length - visible }} remaining)`,
-                      other: part`Show more cells (${{ count: props.notebook.cells.length - visible }} remaining)`,
-                    },
-                  )}`}
-                </Button>
-              </div>
+              <LoadOnScroll
+                page={visible}
+                onLoad={() => {
+                  if (scroll.current) savePosition(scroll.current, visible + 20);
+                  setVisible(visible + 20);
+                }}
+              />
             ) : null}
           </div>
         </div>

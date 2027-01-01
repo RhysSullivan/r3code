@@ -41,8 +41,40 @@ vi.mock("../../state/environments", async (importOriginal) => {
             },
           },
         },
+        {
+          environmentId: "linux-server",
+          label: "Linux server",
+          connection: { phase: "connected" },
+          serverConfig: {
+            settings: {},
+            environment: {
+              platform: { os: "linux", arch: "x64" },
+              capabilities: { voiceTranscription: false, cloudVoiceTranscription: true },
+            },
+          },
+        },
       ],
     }),
+  };
+});
+
+vi.mock("../../state/presentation", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../state/presentation")>();
+  const { Atom } = await import("effect/reactivity");
+  const linuxServer = Atom.make({
+    entry: { target: { label: "Linux server" } },
+    connection: { phase: "connected" },
+    serverConfig: { environment: { capabilities: { cloudVoiceTranscription: true } } },
+  });
+  return {
+    ...actual,
+    environmentPresentations: {
+      ...actual.environmentPresentations,
+      presentationAtom: (environmentId: EnvironmentId) =>
+        environmentId === "linux-server"
+          ? linuxServer
+          : actual.environmentPresentations.presentationAtom(environmentId),
+    },
   };
 });
 
@@ -89,6 +121,31 @@ async function withVoicePanel(
     },
   );
 }
+
+it("offers only environments that transcribe, and drops a chosen one that cannot", async () => {
+  chooseAudioDestination({
+    kind: "environment",
+    environmentId: EnvironmentId.make("linux-server"),
+  });
+  await withVoicePanel(
+    () => null,
+    async (screen) => {
+      const destination = screen.getByRole("combobox", { name: "Transcribe with" });
+      await expect.element(destination).toHaveTextContent("Not set");
+      await expect
+        .element(screen.getByText("Linux server can’t transcribe audio locally.", { exact: false }))
+        .toBeVisible();
+      await destination.click();
+      await expect.element(page.getByRole("option", { name: "Laptop", exact: true })).toBeVisible();
+      expect(page.getByRole("option", { name: "Linux server", exact: true }).query()).toBeNull();
+      await expect
+        .element(page.getByRole("option", { name: "OpenAI via Linux server" }))
+        .toBeVisible();
+      await page.getByRole("option", { name: "Laptop", exact: true }).click();
+      await expect.element(destination).toHaveTextContent("Laptop");
+    },
+  );
+});
 
 it("cancelling a provider's setup keeps the current destination and writes nothing", async () => {
   chooseAudioDestination({ kind: "environment", environmentId: id });

@@ -3,7 +3,7 @@ import {
   scopeProjectRef,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   DesktopBridge,
   DesktopSnapShotEvent,
@@ -138,6 +138,23 @@ describe("open question delivery", () => {
 });
 
 describe("durable snapshot delivery", () => {
+  it("goes to the reply it was taken for, also when the user opens another one meanwhile", () => {
+    using _env = setup();
+    const chat = scopeThreadRef(environmentId, ThreadId.make("reply-thread"));
+    const replyTo = (id: string) => ({ ...chat, replyMessageId: MessageId.make(id) });
+    const pins = new Map();
+    const open = (id: string) => {
+      useComposerDraftStore.getState().setPrompt(replyTo(id), "Yes");
+      useComposerDraftStore.setState({ openReply: { target: replyTo(id), quote: null! } });
+    };
+    open("hoses");
+    resolveSnapShotAttachmentTarget(pins, "capture", chat);
+    open("beds");
+    expect(resolveSnapShotAttachmentTarget(pins, "capture", chat)).toEqual(replyTo("hoses"));
+    useComposerDraftStore.getState().clearComposerContent(replyTo("hoses"));
+    expect(resolveSnapShotAttachmentTarget(pins, "capture", chat)).toEqual(chat);
+  });
+
   it("retains a capture on quota failure and retries without duplicates", async () => {
     using _env = setup();
     const target = scopeThreadRef(environmentId, ThreadId.make("quota-thread"));

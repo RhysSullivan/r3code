@@ -19,7 +19,7 @@ import { primaryServerKeybindingsAtom } from "~/state/server";
 import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
 import { useOrderWhileOpen } from "~/hooks/useOrderWhileOpen";
 import { moveDraftToProject } from "~/lib/moveDraftToProject";
-import { readNewThreadProject } from "~/lib/newThreadProject";
+import { pickedMachine, readNewThreadProject } from "~/lib/newThreadProject";
 import { useProjectPin } from "~/hooks/useProjectGroupUpdate";
 import { useScratchProject } from "~/hooks/useScratchProject";
 import { textDirection } from "~/textDirection";
@@ -141,7 +141,14 @@ export function DraftHeroHeadline({
   const resolvedProjectTitle = activeProject
     ? resolveProjectDisplayTitle(activeProject, projects, projectGroupingSettings)
     : activeProjectTitle;
-  const scratchTargetEnvironmentId = scratchEnvironmentId(activeProjectRef?.environmentId ?? null);
+  // A machine picked by hand stays when the draft changes to another project.
+  const draftMachine = useComposerDraftStore((store) =>
+    draftId ? pickedMachine(store.getDraftSession(draftId)) : null,
+  );
+  const scratchTargetEnvironmentId = scratchEnvironmentId(
+    activeProjectRef?.environmentId ?? null,
+    draftMachine,
+  );
   const scratchWorkspaceRoot = scratchWorkspaceRootFor(scratchTargetEnvironmentId);
   const isScratchDraft =
     activeProject !== null &&
@@ -197,7 +204,7 @@ export function DraftHeroHeadline({
       environmentMachineById={environmentMachineById}
       keybindings={keybindings}
       scratchWorkspaceRootFor={scratchWorkspaceRootFor}
-      onSelectProject={selectProject}
+      onSelectProject={(project) => void selectProject(readNewThreadProject(project, draftMachine))}
       onOpenAddProject={openAddProject}
     />
   ) : (
@@ -383,7 +390,7 @@ function DraftHeroProjectPicker({
     if (!entry || key === activeProjectKey) {
       return;
     }
-    onSelectProject(readNewThreadProject(entry.targetProject));
+    onSelectProject(entry.targetProject);
   };
 
   const listExtraData = {

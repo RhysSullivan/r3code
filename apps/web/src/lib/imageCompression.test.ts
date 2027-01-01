@@ -12,7 +12,7 @@ import {
 import type { SnapShotSource } from "@t3tools/contracts/chatAttachment";
 import { hydrateImagesFromPersisted } from "../composerDraftStore";
 import { readImageColorSpace } from "./imageCanvas";
-import { resizeSnapShotSource } from "./snapShotSource";
+import { resizeSnapShotSource } from "@t3tools/shared/snapShotSource";
 
 const mocks = vi.hoisted(() => ({
   heicTo: vi.fn(),

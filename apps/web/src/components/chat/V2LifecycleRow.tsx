@@ -745,7 +745,7 @@ function SubagentTimelineLink(props: {
             ) : settled || liveStatus === "idle" ? (
               <CircleStopIcon aria-hidden className="size-3.5" />
             ) : (
-              <Spinner size="sm" tone="muted" aria-label={statusLabel} />
+              <Spinner size="sm" tone="muted" motion="brief" aria-label={statusLabel} />
             )}
           </>
         )}

@@ -22,7 +22,7 @@ import {
 import type {
   OrchestrationMessageContext,
   ThreadContextRecord,
-  EnvironmentContextRecord,
+  DestinationContextRecord,
   ResponseContextRecord,
 } from "@t3tools/contracts/composerContext";
 import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
@@ -42,7 +42,6 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ThreadLinkedPullRequest } from "@t3tools/contracts/threadPullRequest";
 import type { WorktreeSetupSnapshot } from "@t3tools/contracts/worktreeSetup";
 import { findRevertCheckpoint } from "@t3tools/client-runtime/state/thread-checkpoints";
-import { turnChanges } from "@t3tools/client-runtime/state/thread-repositories";
 import { COMPACT_COMMAND_PATTERN } from "@t3tools/client-runtime/state/context-window";
 import * as Option from "effect/Option";
 import type { SetStateAction } from "react";
@@ -81,7 +80,6 @@ import {
   isVideoAttachment,
   type SessionPhase,
   type Thread,
-  type TurnDiffSummary,
 } from "../types";
 import {
   type ComposerFileAttachment,
@@ -269,68 +267,6 @@ export function shouldRetargetThreadPullRequestPanel(
     surface.repository.toLowerCase() === previousRepository &&
     surface.number === previous.number
   );
-}
-
-export function shouldOpenProactiveTurnDiff(input: {
-  previousRunningTurnId: RunId | null | undefined;
-  runningTurnId: RunId | null;
-  settledTurnId: RunId | null;
-  turnCompleted: boolean;
-}): boolean {
-  return (
-    input.runningTurnId === null &&
-    input.turnCompleted &&
-    input.settledTurnId !== null &&
-    (input.previousRunningTurnId === undefined ||
-      input.settledTurnId === input.previousRunningTurnId)
-  );
-}
-
-export function resolveProactiveTurnDiffAction(input: {
-  checkpoint: Pick<TurnDiffSummary, "status" | "files" | "filesTotal" | "repositories"> | undefined;
-  isGitRepo: boolean | undefined;
-}): "defer" | "ignore" | "open" {
-  // A turn that changed tracked repositories has a diff whatever the thread's own folder is.
-  if (input.checkpoint?.repositories === undefined) {
-    if (input.checkpoint === undefined || input.checkpoint.status === "missing") return "defer";
-    if (input.isGitRepo === undefined) return "defer";
-    if (
-      !input.isGitRepo ||
-      input.checkpoint.status !== "ready" ||
-      input.checkpoint.files.length === 0
-    ) {
-      return "ignore";
-    }
-  }
-  const { totals } = turnChanges(input.checkpoint);
-  return totals.count >= 3 || totals.additions + totals.deletions >= 50 ? "open" : "ignore";
-}
-
-interface ProactiveTurnDiffDeferral {
-  readonly turnId: RunId;
-  readonly revision: number;
-}
-
-/**
- * A diff waiting for its checkpoint keeps the revision it was first deferred with, so a panel
- * picked meanwhile still wins after the thread re-reads its revision. `deferral` is what to
- * remember for the thread, set only while the diff waits.
- */
-export function resolveProactiveTurnDiffRevision(input: {
-  readonly deferral: ProactiveTurnDiffDeferral | undefined;
-  readonly completedTurnId: RunId;
-  readonly diffAction: "defer" | "ignore" | "open";
-  readonly userActionRevision: number;
-}): { readonly revision: number; readonly deferral: ProactiveTurnDiffDeferral | undefined } {
-  const revision =
-    input.deferral?.turnId === input.completedTurnId
-      ? input.deferral.revision
-      : input.userActionRevision;
-  return {
-    revision,
-    deferral:
-      input.diffAction === "defer" ? { turnId: input.completedTurnId, revision } : undefined,
-  };
 }
 
 export const LastInvokedScriptByProjectSchema = Schema.Record(ProjectId, Schema.String);
@@ -1036,7 +972,7 @@ export async function waitForRevertedMessage(
   requestId: CommandId,
   revert: () => Promise<void>,
   timeoutMs = 120_000,
-): Promise<ReadonlyArray<string>> {
+): Promise<void> {
   const threadAtom = environmentThreadDetails.stateAtom(threadRef);
   const readProjection = () => Option.getOrNull(appAtomRegistry.get(threadAtom).data);
   const initial = readProjection();
@@ -1062,7 +998,7 @@ export async function waitForRevertedMessage(
       (await getMessages())(msg("The thread has changed. Select a message to rewind again.")),
     );
   }
-  return new Promise<ReadonlyArray<string>>((resolve, reject) => {
+  return new Promise<void>((resolve, reject) => {
     let settled = false;
     let accepted = false;
     let unsubscribe = () => {};
@@ -1073,8 +1009,7 @@ export async function waitForRevertedMessage(
       if (timeout !== undefined) globalThis.clearTimeout(timeout);
       unsubscribe();
       if (error !== undefined) return reject(error);
-      const unrestored = readProjection()?.thread.rollbackUnrestored;
-      resolve(unrestored?.requestId === requestId ? unrestored.repositories : []);
+      resolve();
     };
     const inspect = () => {
       const thread = readProjection();
@@ -1482,7 +1417,7 @@ export interface ComposerSendContents {
   readonly previewAnnotations: ReadonlyArray<PreviewAnnotationPayload>;
   readonly reviewComments: ReadonlyArray<ReviewCommentContext>;
   readonly threadContexts: ReadonlyArray<ThreadContextRecord>;
-  readonly environmentContexts: ReadonlyArray<EnvironmentContextRecord>;
+  readonly environmentContexts: ReadonlyArray<DestinationContextRecord>;
   /** The response the message replies to. `prompt` already leads with its reference. */
   readonly replyTo: ResponseContextRecord | null;
 }
@@ -1808,12 +1743,14 @@ export function deriveAvailableRevertTurnCounts(projection: ThreadOutline | null
     ) {
       available.set(run.id, run.ordinal);
     }
+    // A provider that rewinds its own thread leaves checkpoints without a snapshot as they are.
+    if (run.status === "rolled_back") continue;
     if (run.activeAttemptId === null || !captured.has(run.id)) continue;
     const attempt = attemptsById.get(run.activeAttemptId);
     const providerTurn =
       latestTurnByAttempt.get(run.activeAttemptId) ??
       (attempt?.providerTurnId == null ? undefined : providerTurnsById.get(attempt.providerTurnId));
-    // A ready file checkpoint alone cannot restore the provider conversation.
+    // Only the active provider thread can rewind its conversation.
     if (providerTurn?.providerThreadId === providerThread.id) available.set(run.id, run.ordinal);
   }
   return available;

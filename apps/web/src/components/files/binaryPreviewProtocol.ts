@@ -8,6 +8,8 @@ export {
   ARCHIVE_MAX_RATIO,
 } from "@t3tools/client-runtime/zip/bounded-zip";
 export const BINARY_PREVIEW_MAX_BYTES = ARCHIVE_MAX_BYTES;
+/** What an archive may unpack to: all of it is held in the browser's memory. */
+export const ARCHIVE_UNPACKED_MAX_BYTES = 500 * 1024 * 1024;
 export const SQLITE_PAGE_SIZE = 50;
 
 export function createArchiveModifiedDateFormatter(locales?: Intl.LocalesArgument) {

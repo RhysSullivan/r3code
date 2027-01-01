@@ -1,9 +1,10 @@
+import { isElectron } from "~/env";
 import {
   parseScopedThreadKey,
   scopedThreadKey,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
-import { EnvironmentId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
@@ -172,7 +173,6 @@ export interface ThreadRightPanelState {
   surfaces: RightPanelSurface[];
   dismissedDeviceSurfaceIds?: string[];
   maximized?: true;
-  proactiveDiffTurnId?: RunId;
   proactiveSubagentsKey?: string;
   proactivePullRequestsKey?: string;
 }
@@ -205,8 +205,7 @@ interface RightPanelStoreState {
           key: string;
           /** The active thread tab shows no composer (read-only, or hidden by a pop-out), so it yields like any other tab. */
           activeThreadYields?: boolean;
-        }
-      | { kind: "diff"; turnId: RunId },
+        },
     expectedUserActionRevision: number,
     activateExisting?: boolean,
   ) => boolean;
@@ -540,7 +539,6 @@ const updateThreadStateMap = (
     next.activeSurfaceId === null &&
     next.surfaces.length === 0 &&
     !next.dismissedDeviceSurfaceIds?.length &&
-    next.proactiveDiffTurnId === undefined &&
     next.proactiveSubagentsKey === undefined &&
     next.proactivePullRequestsKey === undefined
   ) {
@@ -821,6 +819,13 @@ function normalizeRevealLine(line: number | undefined): number | null {
   return Math.max(1, Math.trunc(line));
 }
 
+export function isExternalReferenceSurface(surface: RightPanelSurface): boolean {
+  return (
+    isElectron &&
+    (surface.kind === "pull-request" || (surface.kind === "issue" && surface.tracker === "github"))
+  );
+}
+
 export function migratePersistedRightPanelState(persistedState: unknown): {
   byThreadKey: Record<string, ThreadRightPanelState>;
   threadPanelVisibilityByThreadKey: Record<string, ThreadPanelVisibility>;
@@ -844,6 +849,7 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                 ? validThreadState.surfaces.flatMap<RightPanelSurface>((surface) => {
                     if (!surface || typeof surface !== "object") return [];
                     const kind = (surface as { kind?: string }).kind;
+                    if (isExternalReferenceSurface(surface)) return [];
                     if (kind === "thread" || kind === "side-chat") {
                       const decoded = decodeThreadSurface(surface);
                       return decoded === null ? [] : [decoded];
@@ -1011,9 +1017,6 @@ export function migratePersistedRightPanelState(persistedState: unknown): {
                   isOpen,
                   surfaces,
                   activeSurfaceId,
-                  ...(typeof validThreadState?.proactiveDiffTurnId === "string"
-                    ? { proactiveDiffTurnId: RunId.make(validThreadState.proactiveDiffTurnId) }
-                    : {}),
                   ...(typeof validThreadState?.proactiveSubagentsKey === "string"
                     ? { proactiveSubagentsKey: validThreadState.proactiveSubagentsKey }
                     : {}),
@@ -1109,26 +1112,11 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         return revision;
       },
       openProactive: (ref, request, expectedUserActionRevision, activateExisting = false) => {
+        if (isElectron && (request.kind === "pull-request" || request.kind === "pull-requests"))
+          return false;
         let opened = false;
         set((state) => {
           const threadKey = scopedThreadKey(ref);
-          if (request.kind === "diff") {
-            const current = selectThreadRightPanelState(state.byThreadKey, ref);
-            if (current.proactiveDiffTurnId === request.turnId) return state;
-            const activePanel = selectActiveRightPanel(state.byThreadKey, ref);
-            const pullRequestActive =
-              activePanel === "pull-request" || activePanel === "pull-requests";
-            opened =
-              (state.userActionRevisionByThreadKey[threadKey] ?? 0) ===
-                expectedUserActionRevision &&
-              activePanel !== "diff" &&
-              !pullRequestActive;
-            // Record the offer even when refused, so a revisit does not retry this turn.
-            return automaticUpdate(state, threadKey, (thread) => ({
-              ...(opened ? upsertSurface(thread, singletonSurface("diff")) : thread),
-              proactiveDiffTurnId: request.turnId,
-            }));
-          }
           if (request.kind === "subagents") {
             const current = selectThreadRightPanelState(state.byThreadKey, ref);
             if (subagentsKeyAlreadySeen(current.proactiveSubagentsKey, request.key)) {
@@ -1285,7 +1273,8 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             return upsertSurface({ ...current, surfaces: withoutPlaceholder }, surface);
           }),
         ),
-      openPullRequest: (ref, target) =>
+      openPullRequest: (ref, target) => {
+        if (isElectron) return;
         set((state) =>
           userAction(state, scopedThreadKey(ref), (current) => {
             const surface = pullRequestSurface(target);
@@ -1302,8 +1291,10 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
               }),
             };
           }),
-        ),
-      openIssue: (ref, target) =>
+        );
+      },
+      openIssue: (ref, target) => {
+        if (isElectron && target.tracker === "github") return;
         set((state) =>
           userAction(state, scopedThreadKey(ref), (current) => {
             const surface = issueSurface(target);
@@ -1317,7 +1308,8 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
                 }
               : next;
           }),
-        ),
+        );
+      },
       openWorkflowRun: (ref, target) =>
         set((state) =>
           automaticUpdate(state, scopedThreadKey(ref), (current) => {
@@ -1856,6 +1848,14 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
         ),
       }),
       migrate: migratePersistedRightPanelState,
+      // Zustand skips migrations when reopening the same storage version.
+      merge: (persisted, current) => ({
+        ...current,
+        ...(persisted as Partial<RightPanelStoreState>),
+        ...(isElectron && persisted
+          ? { byThreadKey: migratePersistedRightPanelState(persisted).byThreadKey }
+          : {}),
+      }),
       onRehydrateStorage: () => (state) => {
         for (const thread of Object.values(state?.byThreadKey ?? {})) {
           for (const surface of thread.surfaces) {

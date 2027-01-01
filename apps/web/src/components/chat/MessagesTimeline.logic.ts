@@ -73,7 +73,7 @@ import {
   type TimelineEntry,
   type WorkLogEntry,
 } from "../../session-logic";
-import { type ChatMessage, type ProposedPlan, type TurnDiffSummary } from "../../types";
+import { type ChatMessage, type ProposedPlan } from "../../types";
 import {
   type MessageId,
   type RunAttemptId,
@@ -580,6 +580,8 @@ export type TimelineLatestRun = Pick<
 >;
 
 const INLINE_AGENT_LIMIT = 3;
+/** Our fork: every agent shows, so upstream's "Show more" toggle never appears. */
+const FOLDED_AGENT_LIMIT = Infinity;
 
 type TurnAgents = {
   readonly running: number;
@@ -780,6 +782,7 @@ type MessagesTimelineRowContent =
       id: string;
       createdAt: string;
       text: string;
+      htmlRender?: HtmlRenderReference;
     }
   | {
       kind: "home-widget";
@@ -1136,10 +1139,48 @@ function lastResponseBoundaryIndex(timelineEntries: ReadonlyArray<TimelineEntry>
   });
 }
 
+/** The run an entry belongs to, which a user message starts or steers. */
+function responseEntryRunId(entry: TimelineEntry): RunId | null {
+  return entry.kind === "message" ? (entry.message.runId ?? null) : timelineEntryRunId(entry);
+}
+
+/**
+ * Where the row with each of a captain's turns' work stands, running or settled: below the user's
+ * first message of the turn, or above everything the turn shows if the captain wrote first.
+ */
+function captainResponseStarts(
+  timelineEntries: ReadonlyArray<TimelineEntry>,
+): ReadonlyMap<RunId, number> {
+  const starts = new Map<RunId, number>();
+  const placed = new Set<RunId>();
+  for (const [index, entry] of timelineEntries.entries()) {
+    const isPrompt = entry.kind === "message" && entry.message.role === "user";
+    const runId = responseEntryRunId(entry);
+    if (runId === null || placed.has(runId)) continue;
+    if (isPrompt) starts.set(runId, index + 1);
+    else if (!starts.has(runId)) starts.set(runId, index);
+    if (isPrompt || entry.kind === "sent-message") placed.add(runId);
+  }
+  return starts;
+}
+
+/** Where the response being worked on starts. */
+function activeResponseStartIndex(
+  timelineEntries: ReadonlyArray<TimelineEntry>,
+  unsettledRunId: RunId | null,
+  sentMessagesAreReplies: boolean | undefined,
+): number {
+  if (!sentMessagesAreReplies || unsettledRunId === null) {
+    return lastResponseBoundaryIndex(timelineEntries) + 1;
+  }
+  return captainResponseStarts(timelineEntries).get(unsettledRunId) ?? timelineEntries.length;
+}
+
 function deriveActiveVisualResponseRunIds(input: {
   timelineEntries: ReadonlyArray<TimelineEntry>;
   unsettledRunId: RunId | null;
   isWorking: boolean;
+  sentMessagesAreReplies: boolean | undefined;
 }): ReadonlySet<RunId> {
   const runIds = new Set<RunId>();
   if (input.unsettledRunId === null) {
@@ -1151,12 +1192,12 @@ function deriveActiveVisualResponseRunIds(input: {
     return runIds;
   }
 
-  const latestResponseBoundaryIndex = lastResponseBoundaryIndex(input.timelineEntries);
-  for (
-    let index = latestResponseBoundaryIndex + 1;
-    index < input.timelineEntries.length;
-    index += 1
-  ) {
+  const start = activeResponseStartIndex(
+    input.timelineEntries,
+    input.unsettledRunId,
+    input.sentMessagesAreReplies,
+  );
+  for (let index = start; index < input.timelineEntries.length; index += 1) {
     const runId = timelineEntryRunId(input.timelineEntries[index]!);
     if (runId !== null) {
       runIds.add(runId);
@@ -1268,6 +1309,30 @@ interface TurnGroup {
 }
 
 /**
+ * The runs in which a captain told the user nothing, such as one a thread woke, each with the run
+ * of the last message above it. Its work folds there, so no row of its own follows that message.
+ */
+function silentRunTargets(
+  timelineEntries: ReadonlyArray<TimelineEntry>,
+  unfinishedRunIds: ReadonlySet<RunId>,
+): ReadonlyMap<RunId, RunId> {
+  const speaking = new Set(
+    timelineEntries.flatMap((entry) => (entry.kind === "work" ? [] : [responseEntryRunId(entry)])),
+  );
+  const targets = new Map<RunId, RunId>();
+  let target: RunId | null = null;
+  for (const entry of timelineEntries) {
+    const runId = responseEntryRunId(entry);
+    if (runId === null) continue;
+    if (speaking.has(runId)) target = runId;
+    else if (target !== null && !targets.has(runId) && !unfinishedRunIds.has(runId)) {
+      targets.set(runId, target);
+    }
+  }
+  return targets;
+}
+
+/**
  * Groups each turn's output under the run it folds with. `foldRunId` picks the
  * entries that take part. Also returns the last prompt's runless key.
  */
@@ -1280,6 +1345,7 @@ function groupTimelineEntriesByTurn(
   ) => RunId | null = timelineEntryFoldRunId,
   separateWakeRunIds: ReadonlySet<RunId> = new Set(),
   foldBackgroundUpdates = false,
+  sentMessagesAreReplies = false,
   foldTargets?: ReadonlyMap<RunId, RunId>,
 ) {
   const promptIndexByRunId = new Map<RunId, number>();
@@ -1293,7 +1359,9 @@ function groupTimelineEntriesByTurn(
   let runlessKey: RunId | null = null;
   let responseKey: RunId | null = null;
   let pendingBoundary: { createdAt: string; anchorEntryId: string } | null = null;
-  const wakeTargetByRunId = new Map<RunId, RunId>();
+  const wakeTargetByRunId = new Map<RunId, RunId>(
+    sentMessagesAreReplies ? silentRunTargets(timelineEntries, separateWakeRunIds) : [],
+  );
   const wakeEntryIds = new Set<string>();
   const completedWakeIds = new Set<string>();
   const wakes = createSubagentWakeMatcher();
@@ -1503,6 +1571,7 @@ function deriveTurnFolds(input: {
   liveSubagentEntryIds: ReadonlySet<string>;
   replies: ReturnType<typeof deriveFoldReplies>;
   foldBackgroundUpdates: boolean;
+  sentMessagesAreReplies: boolean;
   resolve: MessageResolver;
 }): ReadonlyMap<string, TurnFold> {
   const interruptedRunIds = new Set<RunId>();
@@ -1532,9 +1601,13 @@ function deriveTurnFolds(input: {
       undefined,
       separateSubagentWakeRunIds(input.latestRun, input.unfoldedRunIds),
       input.foldBackgroundUpdates,
+      input.sentMessagesAreReplies,
       input.replies.foldTargets,
     );
 
+  const captainStarts = input.sentMessagesAreReplies
+    ? captainResponseStarts(input.timelineEntries)
+    : null;
   const foldsByAnchorEntryId = new Map<string, TurnFold>();
   for (const [runId, group] of groupsByRunId) {
     if (
@@ -1673,20 +1746,27 @@ function deriveTurnFolds(input: {
 
     // The top row keeps the whole turn's time, steers included. Work after a
     // steer folds under its own row below that steer, keyed apart from the run
-    // so each segment opens on its own.
+    // so each segment opens on its own. A captain's turn ends with its message,
+    // so one row above it holds all.
+    const steerSegments = input.sentMessagesAreReplies ? [] : group.steerSegments;
     const segmentHiddenIds = (entries: ReadonlyArray<TimelineEntry>) =>
       new Set(entries.flatMap((entry) => (hiddenEntryIds.has(entry.id) ? [entry.id] : [])));
-    const firstSegment = group.entries.slice(0, group.steerSegments[0]?.startIndex);
-    foldsByAnchorEntryId.set(group.anchorEntryId, {
+    const firstSegment = group.entries.slice(0, steerSegments[0]?.startIndex);
+    const captainAnchor = input.timelineEntries[captainStarts?.get(runId) ?? -1];
+    const anchorEntryId =
+      captainAnchor !== undefined && responseEntryRunId(captainAnchor) === runId
+        ? captainAnchor.id
+        : group.anchorEntryId;
+    foldsByAnchorEntryId.set(anchorEntryId, {
       runId,
-      anchorEntryId: group.anchorEntryId,
+      anchorEntryId,
       createdAt: group.startBoundary ?? firstEntry.createdAt,
       hiddenEntryIds: segmentHiddenIds(firstSegment),
       entryIds: new Set(firstSegment.map((entry) => entry.id)),
       label,
     });
-    for (const [index, { startIndex, steer }] of group.steerSegments.entries()) {
-      const entries = group.entries.slice(startIndex, group.steerSegments[index + 1]?.startIndex);
+    for (const [index, { startIndex, steer }] of steerSegments.entries()) {
+      const entries = group.entries.slice(startIndex, steerSegments[index + 1]?.startIndex);
       const anchorEntry = entries[0];
       if (anchorEntry === undefined || !hidesNonCompactionWork(entries)) continue;
       const segmentMs = computeElapsedMs(
@@ -1696,7 +1776,7 @@ function deriveTurnFolds(input: {
           .map(timelineEntryEnd)
           .reduce<string | null>(
             maxIsoTimestamp,
-            index === group.steerSegments.length - 1 ? stoppedAt : null,
+            index === steerSegments.length - 1 ? stoppedAt : null,
           ) ?? steer.createdAt,
       );
       foldsByAnchorEntryId.set(anchorEntry.id, {
@@ -1965,6 +2045,7 @@ function timelineRowEntries(
     | "latestRun"
     | "runningRunId"
     | "pendingApprovalRequestIds"
+    | "sentMessagesAreReplies"
   >,
 ) {
   const visibility = input.toolCallVisibility ?? "showAll";
@@ -1975,7 +2056,9 @@ function timelineRowEntries(
     const answeringRunId = answering
       ? deriveUnsettledRunId(input.latestRun ?? null, input.runningRunId ?? null)
       : null;
-    const answeringFrom = answering ? lastResponseBoundaryIndex(entries) + 1 : entries.length;
+    const answeringFrom = answering
+      ? activeResponseStartIndex(entries, answeringRunId, input.sentMessagesAreReplies)
+      : entries.length;
     const terminalIds = deriveTerminalAssistantMessageIds(entries);
     const steerAnswerIds = deriveInFlightSteerAnswerIds(entries);
     const retainedReplyIds = retainedAssistantReplyEntryIds(entries);
@@ -2018,6 +2101,7 @@ function deriveTimelineTurnFolds(
     | "toolCallVisibility"
     | "foldBackgroundUpdates"
     | "revealedMessageId"
+    | "sentMessagesAreReplies"
   >,
   m: M,
 ) {
@@ -2028,6 +2112,7 @@ function deriveTimelineTurnFolds(
     timelineEntries,
     unsettledRunId,
     isWorking: input.isWorking,
+    sentMessagesAreReplies: input.sentMessagesAreReplies,
   });
   return deriveTurnFolds({
     timelineEntries,
@@ -2043,6 +2128,7 @@ function deriveTimelineTurnFolds(
       input.foldBackgroundUpdates,
     ),
     foldBackgroundUpdates: input.foldBackgroundUpdates === true,
+    sentMessagesAreReplies: input.sentMessagesAreReplies === true,
     resolve: m,
   });
 }
@@ -2064,7 +2150,6 @@ export function deriveMessagesTimelineRows(
     /** Native subagent work has no app run; runless entries form the live response. */
     runlessWorkActive?: boolean;
     activeTurnStartedAt?: string | null;
-    turnDiffSummaries: ReadonlyArray<TurnDiffSummary>;
     supportsConversationRollback: boolean;
     threadStartCheckpointAvailable?: boolean;
     historyGaps?: ReadonlyArray<ThreadHistoryGapSeam> | undefined;
@@ -2074,6 +2159,8 @@ export function deriveMessagesTimelineRows(
     /** Labs: a brief background update folds once a newer reply replaces it. */
     foldBackgroundUpdates?: boolean;
     revealedMessageId?: MessageId | null;
+    /** A captain's chat: the messages it sends are its replies, and no live row follows one. */
+    sentMessagesAreReplies?: boolean;
   },
   resolve: MessageResolver = mSource,
 ): MessagesTimelineRow[] {
@@ -2108,16 +2195,16 @@ export function deriveMessagesTimelineRows(
       input.pendingApprovalRequestIds?.has(item.requestId) === true
     );
   };
-  const revertTurnCountByUserMessageId = input.supportsConversationRollback
-    ? deriveRevertTurnCountByUserMessageId({
-        timelineEntries: input.timelineEntries,
-        checkpoints: input.turnDiffSummaries,
-        historyGaps: input.historyGaps,
-        threadStartCheckpointAvailable: input.threadStartCheckpointAvailable === true,
-        unsettledRunId,
-        availableRevertTurnCounts: input.availableRevertTurnCounts,
-      })
-    : new Map<MessageId, number>();
+  const revertTurnCountByUserMessageId =
+    input.supportsConversationRollback && input.availableRevertTurnCounts
+      ? deriveRevertTurnCountByUserMessageId({
+          timelineEntries: input.timelineEntries,
+          historyGaps: input.historyGaps,
+          threadStartCheckpointAvailable: input.threadStartCheckpointAvailable === true,
+          unsettledRunId,
+          availableRevertTurnCounts: input.availableRevertTurnCounts,
+        })
+      : new Map<MessageId, number>();
   const nextRows: MessagesTimelineRow[] = [];
   const pendingSecrets: MessagesTimelineRow[] = [];
   const terminalAssistantMessageIds = deriveTerminalAssistantMessageIds(timelineEntries);
@@ -2137,6 +2224,7 @@ export function deriveMessagesTimelineRows(
     timelineEntries: timelineEntries,
     unsettledRunId,
     isWorking: input.isWorking,
+    sentMessagesAreReplies: input.sentMessagesAreReplies,
   });
   const runlessWorkActive = input.isWorking && input.runlessWorkActive === true;
   const separateWakeRunIds = separateSubagentWakeRunIds(
@@ -2160,6 +2248,7 @@ export function deriveMessagesTimelineRows(
           undefined,
           separateWakeRunIds,
           input.foldBackgroundUpdates,
+          input.sentMessagesAreReplies,
           replies.foldTargets,
         );
   const foldsByAnchorEntryId =
@@ -2176,6 +2265,7 @@ export function deriveMessagesTimelineRows(
           liveSubagentEntryIds,
           replies,
           foldBackgroundUpdates: input.foldBackgroundUpdates === true,
+          sentMessagesAreReplies: input.sentMessagesAreReplies === true,
           resolve,
         });
   const standaloneTrailingWorkEntryIds =
@@ -2227,7 +2317,7 @@ export function deriveMessagesTimelineRows(
     (entry.runId == null ? runlessWorkActive : entry.runId === unsettledRunId);
 
   const activeTurnHeaderIndex = input.isWorking
-    ? lastResponseBoundaryIndex(timelineEntries) + 1
+    ? activeResponseStartIndex(timelineEntries, unsettledRunId, input.sentMessagesAreReplies)
     : timelineEntries.length;
 
   const agentDisclosures = new Map<string, AgentDisclosure>();
@@ -2266,11 +2356,11 @@ export function deriveMessagesTimelineRows(
     const agents = { running: countLiveSubagentTurnItems(items, input.workflowAgents) };
     if (active) workingAgents = { ...agents, groupId, expanded: !collapsed };
     else agentsByRun.set(runId, agents);
-    const count = running.length + settled.length - INLINE_AGENT_LIMIT;
+    const count = running.length + settled.length - FOLDED_AGENT_LIMIT;
     const listId = `agents:${runId}`;
     const expanded = input.expandedWorkGroupIds?.has(listId) ?? false;
     if (collapsed || (count > 0 && !expanded)) {
-      for (const id of [...running, ...settled].slice(collapsed ? 0 : INLINE_AGENT_LIMIT)) {
+      for (const id of [...running, ...settled].slice(collapsed ? 0 : FOLDED_AGENT_LIMIT)) {
         collapsedEntryIds.add(id);
       }
     }
@@ -2474,7 +2564,16 @@ export function deriveMessagesTimelineRows(
     endedRunId !== null &&
     timelineEntries.findLastIndex((entry) => timelineEntryRunId(entry) === endedRunId) >=
       activeTurnHeaderIndex;
+  const lastSpoken = input.sentMessagesAreReplies
+    ? timelineEntries.findLast((entry) => entry.kind === "sent-message" || entry.kind === "message")
+    : undefined;
+  const answered =
+    lastSpoken !== undefined &&
+    (lastSpoken.kind === "sent-message" ||
+      (lastSpoken.kind === "message" && lastSpoken.message.role === "assistant"));
   const workingRowSuppressed =
+    // A turn the captain's threads woke has said nothing yet; the reply above is an earlier turn's.
+    (answered && timelineEntryRunId(lastSpoken) !== unsettledRunId) ||
     compactionOnlyRunFinished ||
     zenAnswerLanded ||
     (runningCompactionRunId !== null && activeCompactionRunId === null);
@@ -2880,6 +2979,7 @@ export function deriveMessagesTimelineRows(
         historyEndOrdinal: timelineEntry.historyOrdinal,
         createdAt: timelineEntry.createdAt,
         text: timelineEntry.text,
+        ...(timelineEntry.htmlRender === undefined ? {} : { htmlRender: timelineEntry.htmlRender }),
       });
       continue;
     }
@@ -3068,6 +3168,7 @@ export function deriveMessagesTimelineRows(
     input.latestRun?.turnEnded !== true &&
     workingAgents?.expanded !== false &&
     !replyIsStreaming &&
+    !answered &&
     !setupOwnsWorkingSlot &&
     !hasActiveCompaction &&
     !compactionOnlyRunFinished &&
@@ -3238,6 +3339,7 @@ export function timelineTurnFoldRunIdsByEntryId(
     | "toolCallVisibility"
     | "foldBackgroundUpdates"
     | "revealedMessageId"
+    | "sentMessagesAreReplies"
   >,
   m: M,
 ): ReadonlyMap<string, RunId> {
@@ -3248,18 +3350,6 @@ export function timelineTurnFoldRunIdsByEntryId(
   return byEntryId;
 }
 
-function sameCheckpointSummaries(
-  previous: MessagesTimelineRowsInput["turnDiffSummaries"],
-  next: MessagesTimelineRowsInput["turnDiffSummaries"],
-): boolean {
-  if (previous === next) return true;
-  if (previous.length !== next.length) return false;
-  for (const [index, summary] of previous.entries()) {
-    if (!shallow(summary, next[index])) return false;
-  }
-  return true;
-}
-
 function updateTimelineRows(
   input: MessagesTimelineRowsInput,
   previous: MessagesTimelineRowsProjection,
@@ -3268,7 +3358,6 @@ function updateTimelineRows(
   const {
     timelineEntries: previousEntries,
     latestRun: previousRun,
-    turnDiffSummaries: previousCheckpoints,
     expandedRunIds: previousExpandedRuns,
     expandedAttemptIds: previousExpandedAttempts,
     expandedWorkGroupIds: previousExpandedGroups,
@@ -3280,7 +3369,6 @@ function updateTimelineRows(
   const {
     timelineEntries,
     latestRun,
-    turnDiffSummaries,
     expandedRunIds,
     expandedAttemptIds,
     expandedWorkGroupIds,
@@ -3289,7 +3377,6 @@ function updateTimelineRows(
     workflowAgents,
     ...context
   } = input;
-  // Shell/checkpoint selectors rebuild summaries per event; compare contents.
   if (
     !shallow(previousContext, context) ||
     !shallow(previousRun, latestRun) ||
@@ -3297,8 +3384,7 @@ function updateTimelineRows(
     !shallow(previousExpandedAttempts, expandedAttemptIds) ||
     !shallow(previousExpandedGroups, expandedWorkGroupIds) ||
     !shallow(previousPendingApprovalRequestIds, pendingApprovalRequestIds) ||
-    !shallow(previousAvailableRevertTurnCounts, availableRevertTurnCounts) ||
-    !sameCheckpointSummaries(previousCheckpoints, turnDiffSummaries)
+    !shallow(previousAvailableRevertTurnCounts, availableRevertTurnCounts)
   ) {
     return null;
   }
@@ -3629,7 +3715,13 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
 
     case "sent-message": {
       const bs = b as typeof a;
-      return a.createdAt === bs.createdAt && a.text === bs.text;
+      return (
+        a.createdAt === bs.createdAt &&
+        a.text === bs.text &&
+        (a.htmlRender === undefined || bs.htmlRender === undefined
+          ? a.htmlRender === bs.htmlRender
+          : htmlRenderReferencesEqual(a.htmlRender, bs.htmlRender))
+      );
     }
 
     case "home-widget": {

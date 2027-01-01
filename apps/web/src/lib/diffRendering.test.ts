@@ -8,7 +8,6 @@ import {
   buildFileDiffIdentityKey,
   getDiffLineStat,
   getRenderablePatch,
-  getRenderablePatchSections,
   resolveFileDiffPath,
   resolveFileDiffPreviousPath,
 } from "./diffRendering";
@@ -367,38 +366,5 @@ describe("a file whose name a patch header cannot carry plainly", () => {
 
   it("reads the octal a host with core.quotePath on writes for a name outside ASCII", () => {
     expect(pathOf(quotedPatch("caf\\303\\251/r\\303\\251sum\\303\\251.ts"))).toBe("café/résumé.ts");
-  });
-});
-
-describe("getRenderablePatchSections", () => {
-  const patch = (path: string) =>
-    [
-      `diff --git a/${path} b/${path}`,
-      `--- a/${path}`,
-      `+++ b/${path}`,
-      "@@ -1 +1 @@",
-      "-old",
-      "+new",
-      "",
-    ].join("\n");
-
-  it("names each repository's files from the shared folder and keeps equal paths apart", () => {
-    const parsed = getRenderablePatchSections(
-      [
-        { key: ".", relativePath: "", diff: patch("README.md") },
-        { key: "/work/api", relativePath: "api", diff: patch("README.md") },
-        { key: "/shared", relativePath: "../shared", diff: patch("src/a.ts") },
-      ],
-      "turn",
-    );
-    expect(parsed?.kind).toBe("files");
-    if (parsed?.kind !== "files") return;
-    expect(parsed.files.map(resolveFileDiffPath)).toEqual([
-      "README.md",
-      "api/README.md",
-      "../shared/src/a.ts",
-    ]);
-    expect(new Set(parsed.files.map((file) => file.cacheKey)).size).toBe(3);
-    expect(new Set(parsed.files.map(buildFileDiffIdentityKey)).size).toBe(3);
   });
 });

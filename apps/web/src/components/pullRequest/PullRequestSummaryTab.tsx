@@ -1,3 +1,4 @@
+import { LoadOnScroll } from "../LoadOnScroll";
 import { pullRequestCommentPreview } from "./pullRequestMarkdown.logic";
 import { parsePullRequestAnchor } from "@t3tools/shared/pullRequestAnchor";
 import { holdLinkedNodeInView, holdScrollTop } from "./holdLinkedNodeInView";
@@ -25,7 +26,7 @@ import {
   UsersIcon,
 } from "lucide-react";
 import * as Schema from "effect/Schema";
-import { msg, T, useGT, useMessages, Var, plural, part, select, type Msg } from "gt-react";
+import { msg, T, useGT, useMessages, plural, part, select, type Msg } from "gt-react";
 import {
   memo,
   useEffect,
@@ -81,7 +82,6 @@ import {
   filterPullRequestConversationItems,
   latestPullRequestReviewOutcomes,
   orderPullRequestComments,
-  pagePullRequestConversationItems,
   PULL_REQUEST_COMMENT_ORDER_STORAGE_KEY,
   PullRequestCommentOrderSchema,
   pullRequestConversationItemComments,
@@ -639,33 +639,15 @@ export const PullRequestSummaryTab = memo(function PullRequestSummaryTab({
       (count, item) => count + pullRequestConversationItemComments(item).length,
       0,
     );
-  const { shown: recentItems, hidden: hiddenConversationCount } = pagePullRequestConversationItems(
-    filteredItems,
-    shownConversations,
-  );
   const [commentOrder, setCommentOrder] = useLocalStorage(
     PULL_REQUEST_COMMENT_ORDER_STORAGE_KEY,
     "newest",
     PullRequestCommentOrderSchema,
   );
-  const visibleItems = orderPullRequestComments(recentItems, commentOrder);
-  const showOldestCommentsButton =
-    hiddenConversationCount > 0 ? (
-      <Button
-        size="sm"
-        variant="outline"
-        className="w-full"
-        onClick={() => setShown({ url: detail.url, count: shownConversations + COMMENT_PAGE })}
-      >
-        {gt`${plural(
-          { count: hiddenConversationCount },
-          {
-            one: part`Show ${{ shown: Math.min(hiddenConversationCount, COMMENT_PAGE) }} older conversation (${{ count: hiddenConversationCount }} hidden)`,
-            other: part`Show ${{ shown: Math.min(hiddenConversationCount, COMMENT_PAGE) }} older conversations (${{ count: hiddenConversationCount }} hidden)`,
-          },
-        )}`}
-      </Button>
-    ) : null;
+  const visibleItems = orderPullRequestComments(filteredItems, commentOrder).slice(
+    0,
+    shownConversations,
+  );
   // Verdicts outside the visible comment window still count.
   const reviewOutcomes = latestPullRequestReviewOutcomes(detail);
   // Host login casing varies; normalize to preserve verdicts and deduplicate reviewers.
@@ -1375,20 +1357,14 @@ export const PullRequestSummaryTab = memo(function PullRequestSummaryTab({
               </p>
             ) : (
               <div className="space-y-3">
-                {commentOrder === "oldest" ? showOldestCommentsButton : null}
                 {visibleItems.map(renderItem)}
-                {commentOrder === "newest" ? showOldestCommentsButton : null}
-                {shownConversations > COMMENT_PAGE ? (
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="w-full"
-                    onClick={() => setShown({ url: detail.url, count: COMMENT_PAGE })}
-                  >
-                    <T>
-                      Show only <Var>{COMMENT_PAGE}</Var> recent conversations
-                    </T>
-                  </Button>
+                {filteredItems.length > shownConversations ? (
+                  <LoadOnScroll
+                    page={shownConversations}
+                    onLoad={() =>
+                      setShown({ url: detail.url, count: shownConversations + COMMENT_PAGE })
+                    }
+                  />
                 ) : null}
               </div>
             )}

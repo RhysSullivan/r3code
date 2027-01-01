@@ -10,6 +10,7 @@ import { observedPullRequestTitle, pullRequestEnvironment } from "~/state/pullRe
 import {
   hasDesktopNotifications,
   hasNotificationSound,
+  NOTIFICATION_ICON,
   playNotificationSound,
 } from "~/threadNotifications";
 
@@ -150,7 +151,12 @@ function watchGuideRun(
     )
       return;
     try {
-      const notification = new Notification(title, { body, tag: `guide:${runKey}`, silent: true });
+      const notification = new Notification(title, {
+        body,
+        tag: `guide:${runKey}`,
+        silent: true,
+        ...NOTIFICATION_ICON,
+      });
       notification.addEventListener("click", () => {
         notification.close();
         window.focus();

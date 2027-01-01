@@ -34,7 +34,8 @@ import {
 } from "./threadDetailsPanelStyles";
 import { preloadPullRequestDetailPanel } from "./rightPanelSurfacePreload";
 
-const WATCH_PREVIEW_LIMIT = 3;
+/** Our fork: every watched pull request shows, so upstream's "Show less" never appears. */
+const WATCH_PREVIEW_LIMIT = Infinity;
 
 const watchSummaries = Atom.family((key: string) => {
   const [environmentId, references] = JSON.parse(key) as [

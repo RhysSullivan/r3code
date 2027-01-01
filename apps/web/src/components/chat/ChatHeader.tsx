@@ -1,3 +1,6 @@
+import { isAgentGroupThread } from "@t3tools/contracts/agentGroups";
+import { LockIcon, MessagesSquareIcon } from "lucide-react";
+import { useAgentGroup } from "../../lib/agentGroups";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
@@ -15,7 +18,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { scratchProjectDefaultLabel } from "@t3tools/client-runtime/state/scratch-project-title";
-import { ChevronDownIcon } from "lucide-react";
+import { ChevronDownIcon, FolderIcon } from "lucide-react";
 import {
   memo,
   useEffect,
@@ -23,6 +26,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  type ReactNode,
 } from "react";
 import { flushSync } from "react-dom";
 import { isTrailingDoubleClick } from "../Sidebar.logic";
@@ -31,13 +35,14 @@ import { MiddleTruncate } from "../ui/middle-truncate";
 import { toastManager } from "../ui/toast";
 import { useThreadActionMenu } from "~/hooks/useThreadActionMenu";
 import { readLocalApi } from "~/localApi";
+import { useAtomValue } from "@effect/atom-react";
 import { useProjects } from "../../state/entities";
 import { useProjectIconFallbacks } from "../../state/projects";
 import { threadEnvironment } from "../../state/threads";
 import { canShareWithGuestAtom } from "./guestShareAvailability";
 import { shortcutLabelForCommand } from "../../keybindings";
 import { primaryServerKeybindingsAtom } from "../../state/server";
-import { useAtomValue } from "@effect/atom-react";
+import { useNavigate } from "@tanstack/react-router";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
 import { ProjectFavicon } from "../ProjectFavicon";
@@ -52,6 +57,7 @@ import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { useClientSettings } from "../../hooks/useSettings";
 import { GuestShareIndicator } from "./GuestShareControls";
+import { TopicProjectIconOf } from "../topicProjects/TopicProjectIcon";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 interface ChatHeaderProps {
@@ -61,6 +67,15 @@ interface ChatHeaderProps {
   activeThreadLinkOrigin?: string | null | undefined;
   isServerThread: boolean;
   activeProject: EnvironmentProject | null;
+  /** The project the chat belongs to. Null for a chat without one. */
+  topicProjectName?: string | null | undefined;
+  topicProjectSlug?: string | undefined;
+  isProjectCoordinator?: boolean | undefined;
+  onOpenTopicProject?: (() => void) | undefined;
+  /** The project a project's main chat shows under. */
+  parentProjectName?: string | null | undefined;
+  parentProjectSlug?: string | undefined;
+  onOpenParentProject?: (() => void) | undefined;
   /** Where the thread came from: its parent, the thread it was forked from or that launched it. */
   originTitle: string | null;
   /** How it came from there, for the link's tooltip and accessible name. */
@@ -93,6 +108,13 @@ export const ChatHeader = memo(function ChatHeader({
   activeThreadLinkOrigin,
   isServerThread,
   activeProject,
+  topicProjectName = null,
+  topicProjectSlug,
+  isProjectCoordinator = false,
+  onOpenTopicProject,
+  parentProjectName = null,
+  parentProjectSlug,
+  onOpenParentProject,
   originTitle,
   originDescription,
   onOpenOrigin,
@@ -105,6 +127,7 @@ export const ChatHeader = memo(function ChatHeader({
 }: ChatHeaderProps) {
   const gt = useGT();
   const m = useMessages();
+  const navigate = useNavigate();
   const projects = useProjects();
   const projectGroupingSettings = useClientSettings(selectProjectGroupingSettings);
   const iconFallbacks = useProjectIconFallbacks(activeProject, projectGroupingSettings);
@@ -117,6 +140,8 @@ export const ChatHeader = memo(function ChatHeader({
   const breadcrumbContainerRef = useRef<HTMLDivElement>(null);
   const [collapseParentTitle, setCollapseParentTitle] = useState(false);
   const activeThreadRef = scopeThreadRef(activeThreadEnvironmentId, activeThreadId);
+  const inGroup = isAgentGroupThread(activeThreadId);
+  const group = useAgentGroup(activeThreadRef);
   const canOperateThread = useEnvironmentScope(
     activeThreadEnvironmentId,
     AuthOrchestrationOperateScope,
@@ -189,6 +214,8 @@ export const ChatHeader = memo(function ChatHeader({
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- title, font and rename changes resize the breadcrumb text without resizing the list, so it re-measures
     activeProjectName,
     activeThreadTitle,
+    topicProjectName,
+    parentProjectName,
     originTitle,
     interfaceFont,
     isRenamingTitle,
@@ -244,6 +271,7 @@ export const ChatHeader = memo(function ChatHeader({
     onStartRename: startRename,
     onFind: onFindInThread,
     canShareWithGuest,
+    isProjectCoordinator,
     shortcutLabel: (command) => shortcutLabelForCommand(keybindings, command),
   });
   const { openMenu: openOriginMenu } = useThreadActionMenu({
@@ -322,7 +350,17 @@ export const ChatHeader = memo(function ChatHeader({
       ref={breadcrumbContainerRef}
       className={cn(
         "flex min-w-0 flex-1 items-center gap-2 sm:gap-3",
-        rightPanelOpen ? "pr-10" : "pr-24",
+        // Room for the panel controls, which float over the header.
+        // Nothing floats over a group chat.
+        inGroup
+          ? undefined
+          : topicProjectName === null
+            ? rightPanelOpen
+              ? "pr-10"
+              : "pr-24"
+            : rightPanelOpen
+              ? "pr-18"
+              : "pr-32",
       )}
       onContextMenu={handleHeaderContextMenu}
     >
@@ -330,7 +368,21 @@ export const ChatHeader = memo(function ChatHeader({
         ariaLabel={gt`Thread breadcrumb`}
         className="flex-1 overflow-clip [overflow-clip-margin:2px]"
       >
-        {activeProject ? (
+        {inGroup ? (
+          <ProjectCrumb
+            name={gt`Group chats`}
+            label={group?.private ? gt`Group chats. This one is private.` : gt`Group chats`}
+            icon={
+              group?.private ? (
+                <LockIcon aria-hidden className="size-3.5 shrink-0" />
+              ) : (
+                <MessagesSquareIcon aria-hidden className="size-3.5 shrink-0" />
+              )
+            }
+            onOpen={() => void navigate({ to: "/group-chats" })}
+          />
+        ) : null}
+        {activeProject && !inGroup ? (
           <>
             <WorkspaceBreadcrumbItem className="shrink">
               {onNewThreadInProject === undefined ? (
@@ -369,6 +421,22 @@ export const ChatHeader = memo(function ChatHeader({
               <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
             </WorkspaceBreadcrumbSeparator>
           </>
+        ) : null}
+        {parentProjectName !== null ? (
+          <ProjectCrumb
+            name={parentProjectName}
+            slug={parentProjectSlug}
+            onOpen={onOpenParentProject}
+          />
+        ) : null}
+        {topicProjectName !== null &&
+        // A main chat has its project's name, and the way up needs the room.
+        (parentProjectName === null || topicProjectName !== activeThreadTitle) ? (
+          <ProjectCrumb
+            name={topicProjectName}
+            slug={topicProjectSlug}
+            onOpen={onOpenTopicProject}
+          />
         ) : null}
         {originTitle !== null ? (
           <>
@@ -489,3 +557,50 @@ export const ChatHeader = memo(function ChatHeader({
     </div>
   );
 });
+
+function ProjectCrumb({
+  name,
+  slug,
+  label,
+  icon,
+  onOpen,
+}: {
+  readonly name: string;
+  /** The Claude Project it opens, whose icon it shows. */
+  readonly slug?: string | undefined;
+  /** What it opens, when that is not a project. */
+  readonly label?: string;
+  readonly icon?: ReactNode;
+  readonly onOpen: (() => void) | undefined;
+}) {
+  const gt = useGT();
+  return (
+    <>
+      <WorkspaceBreadcrumbItem className="shrink">
+        <SharedTooltipTrigger
+          render={
+            <button
+              type="button"
+              aria-label={label ?? gt`Open project ${{ project: name }}`}
+              onClick={onOpen}
+              className="inline-flex min-w-0 max-w-full cursor-pointer items-center gap-1.5 rounded-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              data-abandons-rename
+            />
+          }
+          label={label ?? gt`Open project ${{ project: name }}`}
+        >
+          {icon ??
+            (slug === undefined ? (
+              <FolderIcon aria-hidden className="size-3.5 shrink-0" />
+            ) : (
+              <TopicProjectIconOf slug={slug} className="size-3.5" />
+            ))}
+          <WorkspaceBreadcrumbText dir={textDirection(name)}>{name}</WorkspaceBreadcrumbText>
+        </SharedTooltipTrigger>
+      </WorkspaceBreadcrumbItem>
+      <WorkspaceBreadcrumbSeparator>
+        <WorkspaceBreadcrumbText>/</WorkspaceBreadcrumbText>
+      </WorkspaceBreadcrumbSeparator>
+    </>
+  );
+}

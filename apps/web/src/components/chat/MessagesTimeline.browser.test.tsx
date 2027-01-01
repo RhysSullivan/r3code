@@ -2,9 +2,6 @@ import { AudioPreview } from "../files/AudioPreview";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 import { RegistryContext } from "@effect/atom-react";
 import {
-  CheckpointId,
-  CheckpointRef,
-  CheckpointScopeId,
   EnvironmentId,
   MessageId,
   NodeId,
@@ -42,6 +39,14 @@ import { observeResize } from "~/lib/observeResize";
 import { findAssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
 import { RevertConfirmHost, openRevertConfirm } from "./ChatOverlayHosts";
 import { MessagesTimeline } from "./MessagesTimeline";
+import { openingFromRow, setMessageOpenings } from "@t3tools/client-runtime/message-openings";
+import {
+  pendingJumpOf,
+  finishThreadMessageJump,
+  MESSAGE_JUMP_REST,
+} from "@t3tools/client-runtime/thread-message-jump";
+import { ThreadTimeline } from "./ThreadTimeline";
+import { useOpenedRows } from "./useOpenedRows";
 import { SecretRequestCard, fillPendingSecretRequest } from "./SecretRequestCard";
 import { TimelineMinimap } from "./TimelineMinimap";
 import { OwnerWindowContext } from "../../lib/ownerWindow";
@@ -168,7 +173,6 @@ function baseProps(): Omit<TimelineProps, "timelineEntries"> {
     isWorking: false,
     listRef: createRef<LegendListRef | null>(),
     latestRun: null,
-    turnDiffSummaries: [],
     runs: [],
     routeThreadKey: `environment-local:thread-${Math.random().toString(36).slice(2)}`,
     onOpenThread: () => {},
@@ -294,32 +298,11 @@ function setup({ scheduledTasks = [] as ReadonlyArray<{ id: string; title: strin
 const TASK_ID = ScheduledTaskId.make("task-1");
 const AUTOMATION_PROMPT = "Triage the inbox\n\nLabel every new issue and close duplicates.";
 
-it("opens Edit on the first destination prompt and only offers a conversation rewind", async () => {
+it("rewinds the conversation from the first destination prompt", async () => {
   const props = baseProps();
   const runs = ["failed", "destination", "later"].map((id) => RunId.make(id));
   const entries = runs.map((runId) => message(runId, { runId, inputIntent: "turn_start" }, runId));
   const onConfirm = vi.fn();
-  const capturedAt = DateTime.makeUnsafe(CREATED_AT);
-  const projection = {
-    checkpointScopes: [],
-    checkpoints: [
-      {
-        id: CheckpointId.make("before-destination"),
-        scopeId: CheckpointScopeId.make("root"),
-        threadId: ThreadId.make("thread"),
-        runId: null,
-        nodeId: NodeId.make("destination"),
-        parentCheckpointId: null,
-        ordinalWithinScope: 1,
-        appRunOrdinal: null,
-        ref: CheckpointRef.make("refs/t3/baseline"),
-        status: "ready" as const,
-        files: [],
-        capturedAt,
-        conversationOnly: true as const,
-      },
-    ],
-  };
   await using screen = await renderElement(
     <RegistryContext value={appAtomRegistry}>
       <MessagesTimeline
@@ -331,22 +314,14 @@ it("opens Edit on the first destination prompt and only offers a conversation re
           openRevertConfirm(props.routeThreadKey, { turnCount, messageId })
         }
       />
-      <RevertConfirmHost
-        threadKey={props.routeThreadKey}
-        environmentId={ENVIRONMENT_ID}
-        projection={projection}
-        worktreePath="/worktree"
-        taskFolderPath={null}
-        onConfirm={onConfirm}
-      />
+      <RevertConfirmHost threadKey={props.routeThreadKey} onConfirm={onConfirm} />
     </RegistryContext>,
   );
   const edits = screen.getByRole("button", { name: "Edit from here" });
   await expect.element(edits.nth(1)).toBeEnabled();
   await edits.first().click();
-  await expect.element(page.getByRole("button", { name: "Revert files too" })).toBeDisabled();
-  await page.getByRole("button", { name: "Revert and keep changes" }).click();
-  expect(onConfirm).toHaveBeenCalledWith(1, MessageId.make("destination"), false);
+  await page.getByRole("button", { name: "Rewind chat" }).click();
+  expect(onConfirm).toHaveBeenCalledWith(1, MessageId.make("destination"));
 });
 
 describe("MessagesTimeline work rows", () => {
@@ -783,11 +758,7 @@ describe("MessagesTimeline work rows", () => {
     );
     await using screen = await renderElement(timeline(parent));
     const work = screen.getByRole("button", { name: /Working/ });
-    await vi.waitFor(() => expect(screen.buttons("Open Subagent")).toHaveLength(3));
-    await screen.getByRole("button", { name: "Show 1 more" }).click();
     await vi.waitFor(() => expect(screen.buttons("Open Subagent")).toHaveLength(4));
-    await screen.getByRole("button", { name: "Show less" }).click();
-    await vi.waitFor(() => expect(screen.buttons("Open Subagent")).toHaveLength(3));
     await work.click();
     await expect.element(work).toHaveAttribute("aria-expanded", "false");
     await vi.waitFor(() => {
@@ -1661,10 +1632,14 @@ describe("MessagesTimeline citations", () => {
     entries,
     routeThreadKey,
     citationRequest,
+    citationHistory = { _tag: "found" },
+    composerInset = 0,
   }: {
     entries: Entry[];
     routeThreadKey: string;
     citationRequest: NonNullable<TimelineProps["citationRequest"]> | null;
+    citationHistory?: TimelineProps["citationHistory"];
+    composerInset?: number;
   }) {
     const [staticProps] = useState(baseProps);
     const listRef = useRef<LegendListRef | null>(null);
@@ -1697,21 +1672,421 @@ describe("MessagesTimeline citations", () => {
           displayThreadKey={routeThreadKey}
           timelineEntries={entries}
           citationRequest={citationRequest}
-          citationHistory={{ _tag: "found" }}
+          citationHistory={citationHistory}
           liveFollowEnabled={follow.timelineLiveFollowEnabled}
           onIsAtEndChange={follow.onIsAtEndChangeStable}
           onViewportAttach={follow.attachTimelineViewport}
+          contentInsetEndAdjustment={composerInset}
         />
         {follow.showScrollToBottom ? (
           <ScrollToEndButton
             summary={null}
-            bottom={4}
+            bottom={composerInset + 4}
             onScrollToEnd={() => follow.scrollToEnd(true)}
           />
         ) : null}
       </div>
     );
   }
+
+  const longChat = Array.from({ length: 60 }, (_, index) =>
+    message(
+      `Message ${index}\n\n${"A line of detail.\n\n".repeat(2 + ((index * 7) % 9))}`,
+      { role: index % 5 === 0 ? "user" : "assistant" },
+      `long-${index}`,
+    ),
+  );
+  const jumpTo = (index: number, key = `jump-${index}`) => ({
+    key,
+    citation: {
+      environmentId: ENVIRONMENT_ID,
+      threadId: ThreadId.make("thread-cited"),
+      messageId: MessageId.make(`long-${index}`),
+    },
+  });
+  /** Where a message is in the chat on every frame that shows the chat, null while it is not in it. */
+  function watchMessage(container: HTMLElement, index: number) {
+    const frames: (number | null)[] = [];
+    let running = true;
+    const read = () => {
+      const viewport = container.querySelector<HTMLElement>(".messages-timeline-scroll");
+      const row = container.querySelector(`[data-timeline-row-id="entry-long-${index}"]`);
+      if (!viewport || getComputedStyle(viewport).opacity === "0") return undefined;
+      const top = viewport.getBoundingClientRect().top;
+      const place = row?.getBoundingClientRect();
+      return place && place.bottom > top && place.top < top + viewport.clientHeight
+        ? Math.round(place.top - top)
+        : null;
+    };
+    const frame = () => {
+      const place = read();
+      if (place !== undefined) frames.push(place);
+      // oxlint-disable-next-line t3code/no-frame-waits-in-browser-tests -- see below
+      if (running) requestAnimationFrame(frame);
+    };
+    // oxlint-disable-next-line t3code/no-frame-waits-in-browser-tests -- what each painted frame shows is what these tests are about
+    requestAnimationFrame(frame);
+    /** Until this many more frames showed the chat. */
+    const next = (count: number) => {
+      const from = frames.length;
+      return vi.waitFor(() => expect(frames.length).toBeGreaterThan(from + count));
+    };
+    return { frames, next, place: read, [Symbol.dispose]: () => void (running = false) };
+  }
+
+  it("shows a message that is not loaded yet at once, never another part of the chat", async () => {
+    const routeThreadKey = "environment-local:thread-jump-unloaded";
+    const chat = (entries: Entry[], history: TimelineProps["citationHistory"]) => (
+      <CitationFollowTimeline
+        entries={entries}
+        routeThreadKey={routeThreadKey}
+        citationRequest={jumpTo(12)}
+        citationHistory={history}
+      />
+    );
+    await using screen = await renderElement(chat(longChat.slice(40), { _tag: "loading" }));
+    using watch = watchMessage(screen.container, 12);
+    await vi.waitFor(() =>
+      expect(
+        screen.container.querySelector('[data-timeline-row-id="entry-long-59"]'),
+      ).not.toBeNull(),
+    );
+    await screen.rerender(chat(longChat, { _tag: "found" }));
+    await watch.next(20);
+    expect(new Set(watch.frames).size).toBe(1);
+    expect(watch.frames[0]).toBeGreaterThanOrEqual(0);
+    expect(watch.frames[0]).toBeLessThan(130);
+  });
+
+  it("goes straight to a message of the chat that is open, from wherever it was", async () => {
+    const routeThreadKey = "environment-local:thread-jump-open";
+    const chat = (request: NonNullable<TimelineProps["citationRequest"]> | null) => (
+      <CitationFollowTimeline
+        entries={longChat}
+        routeThreadKey={routeThreadKey}
+        citationRequest={request}
+      />
+    );
+    await using screen = await renderElement(chat(null));
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-timeline-row-id="entry-long-59"]')).not.toBeNull(),
+    );
+    for (const [index, key] of [
+      [8, "a"],
+      [41, "b"],
+      [8, "c"],
+      [8, "d"],
+    ] as const) {
+      using watch = watchMessage(screen.container, index);
+      await screen.rerender(chat(jumpTo(index, key)));
+      await vi.waitFor(() => {
+        const { frames } = watch;
+        expect(frames.length).toBeGreaterThan(20);
+        expect(new Set(frames.slice(-15)).size).toBe(1);
+        expect(frames.at(-1)).not.toBeNull();
+      });
+      // Before it lands the chat is where it was; no frame is on the way.
+      const landed = watch.frames.at(-1)!;
+      expect(landed).toBeLessThan(130);
+      const others = new Set(watch.frames.filter((place) => place !== landed));
+      expect(others.size).toBeLessThanOrEqual(1);
+      expect(watch.frames.indexOf(landed)).toBeLessThan(8);
+    }
+  });
+
+  it("keeps the message in place while pictures load around it and new messages arrive", async () => {
+    const routeThreadKey = "environment-local:thread-jump-holds";
+    const chat = (entries: Entry[], index: number) => (
+      <CitationFollowTimeline
+        entries={entries}
+        routeThreadKey={routeThreadKey}
+        citationRequest={jumpTo(index)}
+      />
+    );
+    for (const index of [30, 59]) {
+      await using screen = await renderElement(chat(longChat, index));
+      using watch = watchMessage(screen.container, index);
+      await vi.waitFor(() => {
+        expect(watch.frames.length).toBeGreaterThan(20);
+        expect(watch.place()).not.toBeNull();
+      });
+      const grow = (row: number, height: number) => {
+        const element = screen.container.querySelector<HTMLElement>(
+          `[data-timeline-row-id="entry-long-${row}"]`,
+        );
+        const late = document.createElement("div");
+        late.style.height = `${height}px`;
+        element?.append(late);
+      };
+      grow(index - 1, 240);
+      await watch.next(10);
+      grow(index, 300);
+      grow(index - 1, 90);
+      await watch.next(10);
+      const news = Array.from({ length: 4 }, (_, more) =>
+        message("News.\n\n".repeat(20), { role: "assistant" }, `news-${more}`),
+      );
+      await screen.rerender(chat([...longChat, ...news], index));
+      await watch.next(25);
+      expect(watch.place()).toBeGreaterThanOrEqual(0);
+      expect(watch.place()).toBeLessThan(130);
+    }
+  });
+
+  it.each([466, 669, 951])(
+    "stops at the real bottom on a phone %i wide and holds the message when more arrives",
+    async (width) => {
+      await page.viewport(width, 678);
+      const entries = [
+        ...longChat,
+        message("The narrow planter fits.", { role: "assistant" }, "long-60"),
+      ];
+      const chat = (items: Entry[]) => (
+        <CitationFollowTimeline
+          entries={items}
+          routeThreadKey={`environment-local:phone-jump-${width}`}
+          citationRequest={jumpTo(60)}
+          composerInset={80}
+        />
+      );
+      await using screen = await renderElement(chat(entries));
+      const list = screen.container.querySelector<HTMLElement>(".messages-timeline-scroll")!;
+      using watch = watchMessage(screen.container, 60);
+      await vi.waitFor(() =>
+        expect(list.querySelector("[data-citation-highlighted]")).not.toBeNull(),
+      );
+      await watch.next(5);
+      expect(list.scrollHeight - list.scrollTop - list.clientHeight).toBeLessThanOrEqual(1);
+      const before = watch.place();
+      expect(before).not.toBeNull();
+      expect(before).toBeGreaterThan(MESSAGE_JUMP_REST);
+      await screen.rerender(chat([...entries, message("New messages.\n\n".repeat(14), {}, "new")]));
+      await watch.next(10);
+      expect(watch.place()).toBe(before);
+    },
+  );
+
+  it("rests where the message starts on desktop, whatever comes below it", async () => {
+    await page.viewport(1280, 896);
+    const short = message("Yes.", { role: "assistant" }, "long-60");
+    const chat = (index: number, composerInset = 80, news: Entry[] = []) => (
+      <CitationFollowTimeline
+        entries={[...longChat, short, ...news]}
+        routeThreadKey="environment-local:thread-jump-rests"
+        citationRequest={jumpTo(index)}
+        composerInset={composerInset}
+      />
+    );
+    await using screen = await renderElement(chat(9));
+    const box = (selector: string) =>
+      screen.container.querySelector(selector)!.getBoundingClientRect();
+    const startsAt = (index: number) =>
+      box(`[data-assistant-citation-source="long-${index}"]`).top -
+      box(".messages-timeline-scroll").top;
+    const rest = MESSAGE_JUMP_REST;
+    // One that fits, one that is longer than the chat, and the newest one, which is a single word.
+    for (const index of [9, 14, 60]) {
+      using watch = watchMessage(screen.container, index);
+      await screen.rerender(chat(index));
+      await watch.next(10);
+      expect(Math.abs(startsAt(index) - rest)).toBeLessThanOrEqual(3);
+    }
+
+    // "Replying to" and a taller draft push the composer up, and it comes down again.
+    using watch = watchMessage(screen.container, 60);
+    for (const inset of [116, 80]) {
+      await screen.rerender(chat(60, inset));
+      await watch.next(10);
+      expect(Math.abs(startsAt(60) - rest)).toBeLessThanOrEqual(3);
+    }
+
+    // The reader touches the chat, then more arrives than fits below the message.
+    const viewport = screen.container.querySelector<HTMLElement>(".messages-timeline-scroll")!;
+    viewport.dispatchEvent(new WheelEvent("wheel", { deltaY: 4, bubbles: true }));
+    viewport.scrollTop -= 2;
+    await watch.next(5);
+    const before = watch.place();
+    expect(before).not.toBeNull();
+    for (const count of [1, 5]) {
+      const news = Array.from({ length: count }, (_, more) =>
+        message("News.\n\n".repeat(6), { role: "user" }, `news-${more}`),
+      );
+      await screen.rerender(chat(60, 80, news));
+      await watch.next(15);
+      expect(watch.place()).toBe(before);
+    }
+
+    // Nothing is above the first one, so it stays where the chat begins.
+    using first = watchMessage(screen.container, 0);
+    await screen.rerender(chat(0));
+    await first.next(10);
+    expect(viewport.scrollTop).toBe(0);
+  });
+
+  it("shows a message that was opened at once, before the chat or the server has answered", async () => {
+    await page.viewport(1280, 896);
+    const text = "Can I print the lamp? It takes four hours.";
+    const request = {
+      ...jumpTo(12, "opened"),
+      known: { messageId: MessageId.make("long-12"), text, at: "2026-12-29T20:43:30.000Z" },
+    };
+    const chat = (
+      <div className="relative flex h-80 w-[640px] flex-col">
+        <ThreadTimeline
+          {...baseProps()}
+          routeThreadKey="environment-local:thread-opened"
+          displayThreadKey="environment-local:thread-opened"
+          threadDetailRef={null}
+          entriesInput={{ optimisticMessages: [], anchoredMessages: [] }}
+          draftEntries={null}
+          activeThreadKey="environment-local:thread-opened"
+          syncing
+          detailLoading
+          captain={null}
+          onShowCaptainActivity={() => {}}
+          citationRequest={request}
+          citationHistory={{ _tag: "loading" }}
+        />
+      </div>
+    );
+    await using screen = await renderElement(chat);
+    await vi.waitFor(() => {
+      const shown = screen.container.querySelector('[data-assistant-citation-source="long-12"]');
+      const list = screen.container.querySelector<HTMLElement>(".messages-timeline-scroll");
+      expect(shown?.textContent).toContain(text);
+      expect(list && getComputedStyle(list).opacity).toBe("1");
+      // Where it is read, as if the chat was already above it.
+      const startsAt = shown!.getBoundingClientRect().top - list!.getBoundingClientRect().top;
+      expect(Math.abs(startsAt - MESSAGE_JUMP_REST)).toBeLessThanOrEqual(3);
+    });
+  });
+
+  it("scrolls as the reader does while the chat takes over from what was kept of it", async () => {
+    const threadId = ThreadId.make("thread-taken-over");
+    const said = (index: number) =>
+      openingFromRow(threadId, {
+        messageId: MessageId.make(`turn-item:said-${index}`),
+        text: `Message ${index}\n\n${"A line of detail.\n\n".repeat(2 + ((index * 7) % 9))}`,
+        at: new Date(Date.UTC(2026, 11, 29, 20, index)).toISOString(),
+      }).rows[0]!;
+    const chat = Array.from({ length: 50 }, (_, index) => said(index));
+    const messageId = MessageId.make("turn-item:said-30");
+    const ref = { environmentId: ENVIRONMENT_ID, threadId };
+    setMessageOpenings(ref, [[messageId, { rows: chat.slice(24, 40) }]]);
+    const request = { key: "taken-over", citation: { ...ref, messageId } };
+    function Opened({ loaded }: { loaded: typeof chat }) {
+      const listRef = useRef<LegendListRef | null>(null);
+      const [staticProps] = useState(baseProps);
+      const { rows, place } = useOpenedRows(request, loaded, loaded, async () => {}, listRef);
+      const entries = deriveTimelineEntriesFromVisibleTurnItems({
+        visibleTurnItems: rows ?? loaded,
+        optimisticMessages: [],
+        anchoredMessages: [],
+      });
+      return (
+        <div className="relative flex h-[420px] w-[640px] flex-col">
+          <MessagesTimeline
+            {...staticProps}
+            listRef={listRef}
+            routeThreadKey="environment-local:thread-taken-over"
+            displayThreadKey="environment-local:thread-taken-over"
+            timelineEntries={entries}
+            sentMessagesAreReplies
+            citationRequest={{ ...request, isAlone: rows !== null }}
+            citationHistory={{ _tag: "found" }}
+            leadsFromAbove={rows !== null}
+            keptPlace={place}
+          />
+        </div>
+      );
+    }
+    for (const { step, ticks, loaded } of [
+      { step: 9, ticks: 24, loaded: chat },
+      { step: -9, ticks: 24, loaded: chat },
+      // The first page of the chat can start later than what was kept of it.
+      { step: 9, ticks: 10, loaded: chat.slice(30) },
+    ]) {
+      await using screen = await renderElement(<Opened loaded={[]} />);
+      const list = await vi.waitFor(() => {
+        const node = screen.container.querySelector<HTMLElement>(".messages-timeline-scroll");
+        expect(node && getComputedStyle(node).opacity).toBe("1");
+        expect(node!.querySelector("[data-citation-highlighted]")).not.toBeNull();
+        return node!;
+      });
+      const box = list.getBoundingClientRect();
+      const places = () =>
+        new Map(
+          [...list.querySelectorAll<HTMLElement>("[data-timeline-row-id]")].flatMap((row) => {
+            const { top, bottom } = row.getBoundingClientRect();
+            return bottom > box.top && top < box.bottom ? [[row.dataset.timelineRowId!, top]] : [];
+          }) as [string, number][],
+        );
+      const moves: number[] = [];
+      let last = places();
+      let running = true;
+      const frame = () => {
+        const now = places();
+        const shared = [...now].flatMap(([id, top]) => (last.has(id) ? [last.get(id)! - top] : []));
+        // A frame without any of the rows before it is a jump too.
+        moves.push(shared[0] ?? Number.NaN);
+        last = now;
+        // oxlint-disable-next-line t3code/no-frame-waits-in-browser-tests -- see below
+        if (running) requestAnimationFrame(frame);
+      };
+      // oxlint-disable-next-line t3code/no-frame-waits-in-browser-tests -- what each painted frame shows is what this is about
+      requestAnimationFrame(frame);
+      for (let tick = 0; tick < ticks; tick += 1) {
+        await cdp().send("Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: box.x + box.width / 2,
+          y: box.y + 200,
+          deltaX: 0,
+          deltaY: step,
+        });
+        if (tick === 8) await screen.rerender(<Opened loaded={loaded} />);
+      }
+      const moved = () => moves.reduce((sum, move) => sum + move, 0);
+      await vi.waitFor(() => {
+        expect(list.querySelector('[data-timeline-row-id*="said-20"]') ?? last.size).toBeTruthy();
+        expect(Math.abs(moved() - ticks * step)).toBeLessThan(3);
+      });
+      const frames = moves.length;
+      await vi.waitFor(() => expect(moves.length).toBeGreaterThan(frames + 40), 10_000);
+      running = false;
+      expect(Math.abs(moved() - ticks * step)).toBeLessThan(3);
+      expect(moves.filter((move) => !(move * Math.sign(step) > -1.5))).toEqual([]);
+    }
+  });
+
+  it("keeps no room above the first row for a chat that is come back to", async () => {
+    function Shown({ thread, leads }: { thread: string; leads: boolean }) {
+      const [staticProps] = useState(baseProps);
+      const key = `environment-local:${thread}`;
+      return (
+        <div className="relative flex h-[420px] w-[640px] flex-col">
+          <MessagesTimeline
+            {...staticProps}
+            routeThreadKey={key}
+            displayThreadKey={key}
+            timelineEntries={[message("Where does this stand?", {}, `${thread}-message`)]}
+            leadsFromAbove={leads}
+          />
+        </div>
+      );
+    }
+    await using screen = await renderElement(<Shown thread="opened" leads />);
+    const above = () => {
+      const row = screen.container.querySelector("[data-timeline-row-id]")!;
+      const list = row.closest<HTMLElement>(".messages-timeline-scroll")!;
+      return row.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop;
+    };
+    await vi.waitFor(() => expect(above()).toBeGreaterThan(300));
+    await screen.rerender(<Shown thread="other" leads={false} />);
+    await vi.waitFor(() => expect(above()).toBeLessThan(100));
+    await screen.rerender(<Shown thread="opened" leads={false} />);
+    await expect.element(screen.getByText("Where does this stand?")).toBeInTheDocument();
+    await vi.waitFor(() => expect(above()).toBeLessThan(100));
+  });
 
   it("releases follow when a diagonal wheel over the minimap scrolls the timeline up", async () => {
     setup();
@@ -2029,6 +2404,31 @@ describe("MessagesTimeline agent messages", () => {
       expect(match.bottom).toBeLessThanOrEqual(box.bottom);
     },
   );
+
+  it("marks the find match in a message sent with send_to_user", async () => {
+    setup();
+    const runId = RunId.make("run-sent");
+    await using screen = await renderTimeline(
+      [
+        {
+          id: "sent-1",
+          kind: "sent-message",
+          createdAt: CREATED_AT,
+          runId,
+          text: "The **release** is ready.",
+        },
+      ],
+      {
+        findExpanded: true,
+        findQuery: "release",
+        activeFindMatch: { entryId: "sent-1", runId, occurrence: 0 },
+      },
+    );
+    await vi.waitFor(() =>
+      expect([...CSS.highlights.get("t3-thread-find-active")!].map(String)).toEqual(["release"]),
+    );
+    expect(screen.text()).toContain("The release is ready.");
+  });
 });
 
 describe("MessagesTimeline attachments", () => {
@@ -3870,4 +4270,65 @@ it("fills a secret request field that holds only whitespace from a composer past
   );
   expect(filled).toBe(true);
   expect(input.value).toBe("sk-test-dummy-value");
+});
+
+it("inline reply trail shows the earlier message above each reply", async () => {
+  setup();
+  const original = "**Climbing beans** need a trellis. The cedar one fits along the back wall.";
+  const quote =
+    "[Assistant quote](t3-citation://v1/environment-local/gardening/trellis?text=" +
+    encodeURIComponent(original) +
+    "&start=0&end=" +
+    original.length +
+    "&prefix=&suffix=)";
+  const runId = RunId.make("garden");
+
+  await using screen = await renderTimeline(
+    [
+      message("What do we need for the balcony?", {}, "balcony"),
+      message(original, { role: "assistant" }, "trellis"),
+      message("And for the herbs?", {}, "herbs"),
+      message(
+        "Two window boxes will do. Keep the mint in its own pot.",
+        { role: "assistant" },
+        "pots",
+      ),
+      message(quote + " How tall should it be?", { runId }, "height"),
+      message(
+        "Six feet. That leaves room for the vines to climb above the railing.",
+        { role: "assistant", runId },
+        "answer",
+      ),
+    ],
+    { routeThreadKey: "environment-local:gardening", resolvedTheme: "dark" },
+  );
+  const [toAgent, toUser] = screen.buttons(/Go to original/);
+  expect(toAgent?.textContent).toContain("Climbing beans need a trellis");
+  expect(toUser?.textContent).toContain("How tall should it be?");
+  expect(screen.text()).not.toContain("**Climbing beans**");
+  const key = "environment-local:gardening";
+  onTestFinished(() => finishThreadMessageJump(key));
+  toAgent!.focus();
+  await userEvent.keyboard("{Enter}");
+  expect(pendingJumpOf(key)?.messageId).toBe("trellis");
+  await click(toUser!);
+  expect(pendingJumpOf(key)?.messageId).toBe("height");
+});
+
+it("inline reply trail opens the original thread, and a missing source is plain text", async () => {
+  setup();
+  const onOpenThread = vi.fn();
+  const foreign =
+    "[Assistant quote](t3-citation://v1/other/plants/beans?text=Beans&start=0&end=5&prefix=&suffix=)";
+  await using screen = await renderTimeline(
+    [message(foreign + " [Old](t3-context://v1/response/missing) Where?")],
+    { onOpenThread },
+  );
+  const key = "other:plants";
+  onTestFinished(() => finishThreadMessageJump(key));
+  expect(screen.text()).toContain("Original message unavailable");
+  expect(screen.buttons(/Go to original/)).toHaveLength(1);
+  await click(screen.button(/Go to original/));
+  expect(onOpenThread).toHaveBeenCalledWith("plants", "other");
+  expect(pendingJumpOf(key)?.messageId).toBe("beans");
 });

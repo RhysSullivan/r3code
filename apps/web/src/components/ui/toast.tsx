@@ -690,7 +690,7 @@ function Toasts({ position }: { position: ToastPosition }) {
   return (
     <ToastWindowPortal data-slot="toast-portal" container={workingPopout?.popups}>
       <Toast.Viewport
-        aria-label={gt({ context: "screen reader name of the toast area" })`Notifications`}
+        aria-label={gt({ context: "screen reader name of the toast area" })`Pop-up messages`}
         className={cn(
           "fixed z-100 mx-auto flex w-[calc(100%-var(--toast-inset)*2)] max-w-90 [--toast-header-offset:var(--workspace-topbar-height)] [--toast-inset:--spacing(4)] sm:[--toast-inset:--spacing(8)]",
           "data-[position*=top]:top-[calc(var(--toast-inset)+var(--toast-header-offset))]",

@@ -1,3 +1,4 @@
+import { desktopReferenceUrl } from "~/lib/desktopReferences";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import * as Schema from "effect/Schema";
@@ -40,6 +41,7 @@ export async function openTerminalLinkInPreview<E>(
   const openPanel = startPanelOpen();
   const supportsPreview =
     !input.forceBrowser &&
+    !desktopReferenceUrl(input.url) &&
     isWebUrl(input.url) &&
     isPreviewAvailableFor(input.threadRef.environmentId) &&
     input.threadRef.threadId.length > 0 &&

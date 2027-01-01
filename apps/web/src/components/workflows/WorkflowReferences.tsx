@@ -1,3 +1,5 @@
+import { githubReferenceUrl, githubWebUrl } from "@t3tools/client-runtime/change-request-links";
+import { readLocalApi } from "~/localApi";
 import {
   workflowReferenceIssue,
   workflowReferenceLabel,
@@ -103,12 +105,25 @@ const shortcutContext = () => ({
   isDesktop: isElectron,
 });
 
+export function desktopWorkflowUrl(reference: WorkflowRunSubject) {
+  if (!isElectron) return null;
+  const pr = workflowReferencePullRequest(reference);
+  if (pr) return reference.url ?? githubReferenceUrl(pr.host, pr.repository, "pull", pr.number);
+  const issue = workflowReferenceIssue(reference);
+  if (issue?.tracker === "github")
+    return reference.url ?? githubReferenceUrl(issue.host, issue.scope, "issues", issue.key);
+  return reference.kind === "url" && reference.url ? githubWebUrl(reference.url) : null;
+}
+
 /** Opens the reference on its own page, where it has the whole window. Null for a kind with none. */
 export function useOpenReferencePage(
   environmentId: EnvironmentId,
 ): (reference: WorkflowRunReference) => (() => void) | null {
   const navigate = useNavigate();
   return (reference) => {
+    const external = desktopWorkflowUrl(reference);
+    if (external)
+      return () => void readLocalApi()?.shell.openExternal(external).catch(console.error);
     const issue = workflowReferenceIssue(reference);
     if (issue !== null) {
       return () => {
@@ -175,7 +190,7 @@ export function WorkflowReferencePanel({
     );
   }
   const pullRequest = workflowReferencePullRequest(reference);
-  if (pullRequest !== null) {
+  if (pullRequest !== null && !isElectron) {
     return (
       <PullRequestDetailPanel
         environmentId={environmentId}

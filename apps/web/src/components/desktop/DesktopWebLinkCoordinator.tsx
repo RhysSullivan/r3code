@@ -1,3 +1,4 @@
+import { desktopReferenceUrl } from "~/lib/desktopReferences";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -252,6 +253,16 @@ export function DesktopWebLinkCoordinator() {
   });
 
   const receiveLink = useEffectEvent((url: string) => {
+    const external = desktopReferenceUrl(url);
+    if (external && window.desktopBridge) {
+      void window.desktopBridge.openExternal(external).then(
+        (opened) => {
+          if (!opened) reportFailure(url);
+        },
+        () => reportFailure(url),
+      );
+      return;
+    }
     // A connected server publishes its config before its project snapshot, so a source control
     // link delivered at launch would miss its project and fall through to the browser. Hold
     // those links until discovery settles; an ordinary link never waits for it.

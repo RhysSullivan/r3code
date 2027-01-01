@@ -224,25 +224,7 @@ describe("resolveActiveReferenceCopyTarget", () => {
     });
   });
 
-  it("copies turn file paths and commit SHAs in diff surfaces, falling back for branch diffs", () => {
-    expect(
-      resolveActiveReferenceCopyTarget({
-        activeSurface: { id: "diff", kind: "diff" },
-        diffSelection: {
-          kind: "turn",
-          turnId: "run-1" as never,
-          filePath: "src/index.ts",
-          revealRequestId: 1,
-        },
-        workspaceRoot: "/repo",
-        thread,
-      }),
-    ).toMatchObject({
-      kind: "file",
-      value: "src/index.ts",
-      successTitle: "File path copied",
-    });
-
+  it("copies commit SHAs in diff surfaces, falling back for branch diffs", () => {
     expect(
       resolveActiveReferenceCopyTarget({
         activeSurface: { id: "diff", kind: "diff" },

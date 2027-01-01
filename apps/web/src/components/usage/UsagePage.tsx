@@ -716,8 +716,12 @@ function UsageOverview({
               )}
             >
               {metric === "cost"
-                ? formatUsd(merged.costUsd, locale)
-                : formatTokens(merged.totalTokens, locale)}
+                ? merged.costQuality.unpricedShare === 1 || merged.unavailable
+                  ? gt`Unavailable`
+                  : formatUsd(merged.costUsd, locale)
+                : merged.unavailable
+                  ? gt`Unavailable`
+                  : formatTokens(merged.totalTokens, locale)}
             </p>
             <p className="inline-flex items-center gap-1 text-xs text-muted-foreground">
               <span>

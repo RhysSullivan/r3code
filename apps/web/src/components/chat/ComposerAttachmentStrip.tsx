@@ -9,7 +9,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { addedOrderIndex, formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
-import { T, useGT, useMessages, plural, part } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import {
   CircleAlertIcon,
   FileIcon,
@@ -43,7 +43,6 @@ import {
   shouldAnimateSnapShotArrival,
 } from "../../lib/snapShotAnimation";
 import { cn } from "~/lib/utils";
-import { getRestingComposerImagePreviewCounts } from "../composerFooterLayout";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { AttachmentFilePreview } from "../files/AttachmentFilePreview";
 import { passFindToCode } from "../files/FilePreviewDialog";
@@ -72,6 +71,7 @@ import {
 import { prepareVideoFirstFrame } from "../../lib/videoFirstFrame";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { useAssetUrlState } from "../../assets/assetUrls";
+import { isVideoAttachment } from "../../types";
 import { COMPOSER_FILE_PREVIEW_DIALOG_ID } from "../../lib/previewFocus";
 import { primaryServerKeybindingsAtom } from "~/state/server";
 
@@ -128,6 +128,28 @@ function ComposerUploadedVideoThumbnail({
   });
   const assetUrl = useAssetUrlState(environmentId, resource);
   return <ComposerVideoFrame src={assetUrl._tag === "Success" ? assetUrl.url : undefined} />;
+}
+
+/** For a picture this page has no bytes of, or that is too large to decode here. */
+function ComposerUploadedImageThumbnail({
+  environmentId,
+  attachmentId,
+  name,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly attachmentId: string;
+  readonly name: string;
+}) {
+  const assetUrl = useAssetUrlState(environmentId, {
+    _tag: "attachment",
+    attachmentId,
+    scaled: true,
+  });
+  return assetUrl._tag === "Success" ? (
+    <img src={assetUrl.url} alt={name} className="h-full w-full object-cover" />
+  ) : (
+    <ComposerImageFallback />
+  );
 }
 
 function ComposerVideoFrame({
@@ -197,7 +219,7 @@ export function ComposerAttachmentMediaRow({
   images,
   expandedImages,
   preparingImages,
-  videos,
+  mediaFiles,
   pendingSnapShotAnimations,
   pendingSnapShotIds,
   uncommittedSnapShotIds,
@@ -218,7 +240,7 @@ export function ComposerAttachmentMediaRow({
   readonly images: ReadonlyArray<ComposerImageAttachment>;
   readonly expandedImages: ReadonlyArray<ComposerImageAttachment>;
   readonly preparingImages: ReadonlyArray<PreparingComposerImage>;
-  readonly videos: ReadonlyArray<ComposerFileAttachment>;
+  readonly mediaFiles: ReadonlyArray<ComposerFileAttachment>;
   readonly pendingSnapShotAnimations: ReadonlyArray<PendingSnapShotAnimation>;
   readonly pendingSnapShotIds: ReadonlyArray<string>;
   readonly uncommittedSnapShotIds: ReadonlyArray<string>;
@@ -428,12 +450,34 @@ export function ComposerAttachmentMediaRow({
             />
           )),
         )}
-      {videos.map((file) => {
+      {mediaFiles.map((file) => {
+        const isVideo = isVideoAttachment(file);
         const fileCanUpload =
           supportsAttachmentUploads &&
           fileFitsUploadLimit(file, maxFileAttachmentBytes, environmentId);
         const upload = fileCanUpload ? uploadsByImageId[file.id] : undefined;
-        const thumbnail = file.file ? (
+        const uploadedImage =
+          !isVideo && file.uploadedAttachmentId && file.uploadEnvironmentId ? (
+            <ComposerUploadedImageThumbnail
+              environmentId={file.uploadEnvironmentId}
+              attachmentId={file.uploadedAttachmentId}
+              name={file.name}
+            />
+          ) : (
+            <ComposerImageFallback />
+          );
+        const thumbnail = !isVideo ? (
+          file.file ? (
+            <ComposerImageThumbnail
+              file={file.file}
+              alt={file.name}
+              className="h-full w-full object-cover"
+              fallback={uploadedImage}
+            />
+          ) : (
+            uploadedImage
+          )
+        ) : file.file ? (
           <ComposerVideoThumbnail file={file.file} />
         ) : file.uploadedAttachmentId && file.uploadEnvironmentId ? (
           <ComposerUploadedVideoThumbnail
@@ -446,12 +490,20 @@ export function ComposerAttachmentMediaRow({
         return (
           <div
             key={file.id}
-            className="relative h-16 w-16 shrink-0 snap-start overflow-hidden rounded-lg border border-border/80 bg-black"
+            className={cn(
+              "relative h-16 w-16 shrink-0 snap-start overflow-hidden rounded-lg border border-border/80",
+              isVideo ? "bg-black" : "bg-background",
+            )}
           >
             <button
               type="button"
-              className="flex h-full w-full cursor-zoom-in flex-col items-center justify-center gap-1 px-1 text-white"
-              aria-label={gt`Play ${{ name: file.name }}`}
+              className={cn(
+                "h-full w-full cursor-zoom-in",
+                isVideo && "flex flex-col items-center justify-center gap-1 px-1 text-white",
+              )}
+              aria-label={
+                isVideo ? gt`Play ${{ name: file.name }}` : gt`Preview ${{ name: file.name }}`
+              }
               onClick={() => {
                 if (file.file !== null) {
                   const preview = buildExpandedImagePreview([file], file.id);
@@ -462,13 +514,19 @@ export function ComposerAttachmentMediaRow({
                 onFileOpen({ ...file, id: file.uploadedAttachmentId });
               }}
             >
-              {thumbnail && (
+              {isVideo ? (
                 <>
-                  {thumbnail}
-                  <span className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-black/10" />
+                  {thumbnail && (
+                    <>
+                      {thumbnail}
+                      <span className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-black/10 to-black/10" />
+                    </>
+                  )}
+                  <PlayIcon className="relative z-10 size-4 fill-current drop-shadow-md" />
                 </>
+              ) : (
+                thumbnail
               )}
-              <PlayIcon className="relative z-10 size-4 fill-current drop-shadow-md" />
             </button>
             {upload?.status === "uploading" && (
               <span className="pointer-events-none absolute inset-x-0 bottom-0 bg-background/85 px-1 text-center text-3xs text-foreground">
@@ -681,7 +739,6 @@ export function ComposerRestingImagePreviews({
   onExpandImage,
   onCopySnapshot,
   onSaveImageEdit,
-  onShowMore,
 }: {
   readonly images: ReadonlyArray<ComposerImageAttachment>;
   readonly allImages: ReadonlyArray<ComposerImageAttachment>;
@@ -689,14 +746,15 @@ export function ComposerRestingImagePreviews({
   readonly onCopySnapshot: (imageId: string) => Promise<void>;
   readonly onSaveImageEdit: (imageId: string, file: File) => Promise<EditedImage | null>;
   readonly onExpandImage: (preview: ExpandedImagePreview) => void;
-  readonly onShowMore: () => void;
 }) {
   const gt = useGT();
-  const counts = getRestingComposerImagePreviewCounts(images.length);
-  const visibleImages = images.slice(0, counts.visibleCount);
   return (
-    <div data-chat-composer-resting-images="true" className="flex shrink-0 items-center gap-1 ps-1">
-      {visibleImages.map((image) => (
+    <div
+      data-chat-composer-resting-images="true"
+      // Three and a bit fit, so a fourth shows that the strip scrolls sideways.
+      className="flex max-w-28 shrink-0 items-center gap-1 overflow-x-auto overscroll-x-contain ps-1 [scrollbar-width:none]"
+    >
+      {images.map((image) => (
         <button
           key={image.id}
           type="button"
@@ -747,23 +805,6 @@ export function ComposerRestingImagePreviews({
           )}
         </button>
       ))}
-      {counts.overflowCount > 0 ? (
-        <button
-          type="button"
-          className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border/70 bg-muted/60 font-medium text-secondary-label text-xs tabular-nums outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background"
-          aria-label={gt`${plural(
-            { count: counts.overflowCount },
-            {
-              one: part`Show ${{ count: counts.overflowCount }} more image attachment`,
-              other: part`Show ${{ count: counts.overflowCount }} more image attachments`,
-            },
-          )}`}
-          onPointerDown={(event) => event.preventDefault()}
-          onClick={onShowMore}
-        >
-          +{counts.overflowCount}
-        </button>
-      ) : null}
     </div>
   );
 }

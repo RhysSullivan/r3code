@@ -80,6 +80,14 @@ vi.mock("../state/attachments", async () => {
   };
 });
 
+vi.mock("../state/server", async () => {
+  const { Atom } = await import("effect/reactivity");
+  const config = Atom.make({
+    environment: { capabilities: { fileAttachments: { maxUploadBytes: 1e15, resumable: true } } },
+  });
+  return { serverEnvironment: { configValueAtom: () => config } };
+});
+
 vi.mock("../state/session", () => ({
   readEnvironmentScope: mocks.readEnvironmentScope,
   readPreparedConnection: mocks.readPreparedConnection,
@@ -142,7 +150,12 @@ class TestXmlHttpRequest {
     this.listeners.set(event, listener);
   }
 
-  send(): void {}
+  body: Blob | null = null;
+  responseText = "";
+
+  send(body: Blob): void {
+    this.body = body;
+  }
 
   abort(): void {
     this.listeners.get("abort")?.();
@@ -152,8 +165,9 @@ class TestXmlHttpRequest {
     this.progressListener?.({ lengthComputable: true, loaded, total });
   }
 
-  complete(status = 204): void {
+  complete(status = 204, responseText = ""): void {
     this.status = status;
+    this.responseText = responseText;
     this.listeners.get("load")?.();
   }
 
@@ -543,6 +557,50 @@ describe("attachmentUploadQueue", () => {
     } finally {
       useComposerDraftStore.getState().clearComposerContent(draftId);
     }
+  });
+
+  it("keeps the pieces of a large file through a retry and deletes them on removal", async () => {
+    const PIECE = 32 * 1024 * 1024;
+    const file = new File([new Uint8Array(PIECE + 5)], "trip.mp4", { type: "video/mp4" });
+    const video = { ...makeFile("video"), name: file.name, sizeBytes: file.size, file };
+    let receivedBytes = 0;
+    const deleted: string[] = [];
+    mocks.runAtomCommand.mockImplementation(async (_registry, command, target) => {
+      if (command === mocks.removeUpload) deleted.push(target.input.attachmentId);
+      if (command !== mocks.createUploadUrl) return { _tag: "Success", value: undefined };
+      expect(target.input).toMatchObject({ type: "file", resumeKey: "video" });
+      return {
+        _tag: "Success",
+        value: {
+          attachmentId: "pending-video",
+          relativeUrl: "/api/attachments/upload/video",
+          expiresAt: 1,
+          receivedBytes,
+        },
+      };
+    });
+    const requests = TestXmlHttpRequest.requests;
+    startAttachmentUpload({ environmentId: firstEnvironment, image: video });
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0]?.url).toBe("https://environment.test/api/attachments/upload/video?offset=0");
+    expect(requests[0]?.body?.size).toBe(PIECE);
+    receivedBytes = 10;
+    requests[0]?.fail();
+    // The rest of the first piece and the last five bytes, from where the server stopped.
+    await vi.waitFor(() => expect(requests).toHaveLength(2), { timeout: 5_000 });
+    expect(requests[1]?.url).toContain("?offset=10");
+
+    // A failure the user retries by hand goes on from there too.
+    vi.spyOn(Blob.prototype, "arrayBuffer").mockRejectedValueOnce(new Error("NotReadableError"));
+    requests[1]?.fail();
+    await vi.waitFor(() => expect(readAttachmentUpload("video")?.status).toBe("failed"));
+    retryAttachmentUpload({ environmentId: firstEnvironment, image: video });
+    await vi.waitFor(() => expect(requests).toHaveLength(3));
+    expect(requests[2]?.url).toContain("?offset=10");
+    expect(deleted).toEqual([]);
+
+    releaseAttachmentUpload("video");
+    await vi.waitFor(() => expect(deleted).toEqual(["pending-video"]));
   });
 
   it("does not let stalled uploads block another environment", async () => {

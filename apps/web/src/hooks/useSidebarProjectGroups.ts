@@ -53,10 +53,9 @@ function sameProjectSortRanks(previous: ProjectSortRanks, next: ProjectSortRanks
 // Project lists only depend on relative timestamp order, so ranking prevents non-reordering thread updates from re-rendering consumers.
 const projectSortRanksAtomFamily = Atom.family(
   (key: `${Exclude<SidebarProjectSortOrder, "manual">}:${"visible" | "all"}`) => {
-    const [sortOrder, scope] = key.split(":") as [
-      Exclude<SidebarProjectSortOrder, "manual">,
-      "visible" | "all",
-    ];
+    const colon = key.indexOf(":");
+    const sortOrder = key.slice(0, colon) as Exclude<SidebarProjectSortOrder, "manual">;
+    const scope = key.slice(colon + 1) as "visible" | "all";
     return Atom.make((get): ProjectSortRanks => {
       const projects = get(environmentProjects.projectsAtom);
       const fallbackTimestampByKey = new Map<string, number>();
@@ -166,7 +165,7 @@ export function sortLogicalProjectsByRanks<
     .map(({ project }) => project);
 }
 
-export function useSidebarProjectGroups(excludedEnvironmentIds?: ReadonlySet<EnvironmentId>) {
+export function useSidebarProjectGroups() {
   const projects = useProjects();
   const projectOrder = useUiStateStore((store) => store.projectOrder);
   const sortOrder = useClientSettings((s) => s.sidebarProjectSortOrder);
@@ -190,7 +189,6 @@ export function useSidebarProjectGroups(excludedEnvironmentIds?: ReadonlySet<Env
   const unsortedGroups = buildSidebarProjectSnapshots(
     {
       projects: sortOrder === "manual" ? orderedProjects : projects,
-      excludedEnvironmentIds,
       groupScratchProjects: true,
       settings: groupingSettings,
       primaryEnvironmentId,

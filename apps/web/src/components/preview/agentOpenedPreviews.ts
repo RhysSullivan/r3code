@@ -57,6 +57,13 @@ export function revealServerTabs(
   if (!readEnvironmentSupportsServerBrowser(threadRef.environmentId)) return;
   const hostRef = rightPanelHostRef(threadRef);
   for (const session of sessions) {
+    if (session.userHold !== undefined) {
+      // The user has to act in it, so it opens where they can, not floating over the chat.
+      usePreviewMiniPlayerStore.getState().close(threadRef);
+      useRightPanelStore.getState().openBrowser(threadRef, session.tabId);
+      setActivePreviewTab(threadRef, session.tabId);
+      continue;
+    }
     const force = session.revealRequest?.force === true;
     if (!options.autoShowFloatingPreview && !force) continue;
     if (hostRef !== threadRef) {
@@ -168,9 +175,11 @@ function freshlyRevealedServerTabs(
   previous: ThreadPreviewState,
   next: ThreadPreviewState,
 ): ReadonlyArray<PreviewSessionSnapshot> {
-  if (!previous.listLoaded || previous.sessions === next.sessions) return [];
+  if (previous.sessions === next.sessions) return [];
   return Object.values(next.sessions).filter((session) => {
     if (session.runtime !== "server" || session.reveal !== true) return false;
+    // A tab that waits for the user shows as soon as they come to its thread.
+    if (!previous.listLoaded) return session.userHold !== undefined;
     if (previous.suppressedTabIds.has(session.tabId)) return false;
     const before = previous.sessions[session.tabId];
     const requested = session.revealRequest;
@@ -366,6 +375,8 @@ function floatBrowserSurface(
   state: ThreadPreviewState,
 ): void {
   const snapshot = state.sessions[tabId] ?? null;
+  // Its site, Done and Cancel are only in the panel.
+  if (snapshot?.userHold !== undefined) return;
   if (previewNavStatus(snapshot, state.desktopByTabId[tabId] ?? null)._tag === "Idle") return;
   usePreviewMiniPlayerStore.getState().open(threadRef, browserMiniPlayerSource(tabId));
 }

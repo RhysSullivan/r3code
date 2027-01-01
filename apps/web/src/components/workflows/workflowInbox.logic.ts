@@ -28,12 +28,12 @@ export interface WorkflowInboxAsk {
 }
 
 /**
- * A row of the list, in either scope: an open question with its run under Needs you, a whole run
+ * A row of the list, in either scope: an open question with its run under Questions, a whole run
  * under All runs. Either way the same row, decided where it stands when it has an ask.
  */
 export interface WorkflowInboxRow {
   readonly key: string;
-  /** The run the row is: the one that asks under Needs you, the whole piece of work under All. */
+  /** The run the row is: the one that asks under Questions, the whole piece of work under All. */
   readonly runId: string;
   readonly run: WorkflowRun | null;
   readonly ask: WorkflowInboxAsk | null;

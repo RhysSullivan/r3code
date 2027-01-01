@@ -53,7 +53,6 @@ import {
   MessagesSquareIcon,
   MoreHorizontalIcon,
   PanelRightIcon,
-  PlusIcon,
   SquareIcon,
   UnplugIcon,
 } from "lucide-react";
@@ -120,9 +119,9 @@ import {
   THREAD_DETAILS_PANEL_ICON_CLASS,
   THREAD_DETAILS_PANEL_LABEL_CLASS,
   THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS,
-  THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS,
   THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS,
 } from "./threadDetailsPanelStyles";
+import { LoadOnScroll } from "../LoadOnScroll";
 
 const THREAD_LINEAGE_INITIAL_COUNT = 6;
 const THREAD_LINEAGE_PAGE_COUNT = 12;
@@ -141,38 +140,21 @@ function ThreadLineageRowList(props: {
   readonly children: ReactNode;
 }) {
   const gt = useGT();
-  const listRef = useRef<HTMLUListElement>(null);
-  const showMore = () => {
-    const exhausting = props.hiddenCount <= THREAD_LINEAGE_PAGE_COUNT;
-    props.onShowMore();
-    // The button unmounts on the final page; focus the list so focus isn't dropped.
-    if (exhausting) listRef.current?.focus({ preventScroll: true });
-  };
   return (
-    <>
-      {/* ScrollArea's max-height viewport measures badly inside this scrolling panel. */}
-      <ul
-        ref={listRef}
-        tabIndex={-1}
-        aria-label={gt`Related threads`}
-        aria-keyshortcuts="Space Shift+Space"
-        className="m-0 max-h-[13.5rem] list-none overflow-y-auto p-0 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70 has-data-workflow-expanded:max-h-[min(28rem,55dvh)]"
-      >
-        {props.children}
-      </ul>
+    // ScrollArea's max-height viewport measures badly inside this scrolling panel.
+    <ul
+      tabIndex={-1}
+      aria-label={gt`Related threads`}
+      aria-keyshortcuts="Space Shift+Space"
+      className="m-0 max-h-[13.5rem] list-none overflow-y-auto p-0 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70 has-data-workflow-expanded:max-h-[min(28rem,55dvh)]"
+    >
+      {props.children}
       {props.hiddenCount > 0 ? (
-        <button
-          type="button"
-          onClick={showMore}
-          className={`flex h-8 w-full cursor-pointer items-center rounded-lg ${THREAD_DETAILS_PANEL_ROW_CONTENT_CLASS} text-sm font-medium text-muted-foreground/70 hover:bg-black/[0.055] hover:text-foreground/80 dark:hover:bg-white/[0.075]`}
-        >
-          <PlusIcon aria-hidden className="size-4 shrink-0" />
-          <T>
-            Show <Var>{Math.min(props.hiddenCount, THREAD_LINEAGE_PAGE_COUNT)}</Var> more
-          </T>
-        </button>
+        <li>
+          <LoadOnScroll page={props.hiddenCount} onLoad={props.onShowMore} />
+        </li>
       ) : null}
-    </>
+    </ul>
   );
 }
 

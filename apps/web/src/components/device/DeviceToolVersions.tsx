@@ -34,7 +34,7 @@ export function DeviceToolVersions({
               ? gt`${{ tool: m(label) }}: not installed. Show details`
               : gt`${{ tool: m(label) }}: version unknown. Show details`
         }
-        render={<InlineButton tone="muted" />}
+        render={<InlineButton tone="muted" touchTarget="overlay" />}
       >
         {version ? `v${version}` : selected ? gt`Not installed` : gt`Version unknown`}
       </PopoverTrigger>

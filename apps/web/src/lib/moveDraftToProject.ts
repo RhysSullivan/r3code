@@ -7,7 +7,7 @@ import {
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 
 import { carryFanoutSelections } from "../components/chat/useDraftEnvironmentRouting";
-import { type DraftId, useComposerDraftStore } from "../composerDraftStore";
+import { type DraftId, type DraftSessionState, useComposerDraftStore } from "../composerDraftStore";
 import { draftHasUnsentWork } from "./draftHasUnsentWork";
 import { getClientSettings } from "../hooks/useSettings";
 import { trackPendingWorkspaceDefault } from "./draftWorkspaceDefaults";
@@ -32,6 +32,17 @@ export function moveDraftToProject(draftId: DraftId, project: EnvironmentProject
   ) {
     return false;
   }
+  retargetDraft(draftId, session, project);
+  return true;
+}
+
+/** Points `session`, whatever it holds, at `project`, with the workspace and model it starts with there. */
+export function retargetDraft(
+  draftId: DraftId,
+  session: DraftSessionState,
+  project: EnvironmentProject,
+): void {
+  const store = useComposerDraftStore.getState();
   const projectRef = scopeProjectRef(project.environmentId, project.id);
   carryFanoutSelections(session, project.environmentId);
   store.setLogicalProjectDraftThreadId(
@@ -56,5 +67,4 @@ export function moveDraftToProject(draftId: DraftId, project: EnvironmentProject
     );
   }
   seedDraftModelSelection(draftId, projectRef);
-  return true;
 }

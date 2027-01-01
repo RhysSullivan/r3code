@@ -1,6 +1,5 @@
 import {
   ThreadId,
-  CheckpointRef,
   NodeId,
   ProviderTurnId,
   RunAttemptId,
@@ -28,7 +27,6 @@ import {
   makeStreamingWorkTimelineFixture,
   withStreamedText,
 } from "../../test-fixtures";
-import type { TurnDiffSummary } from "../../types";
 import { describe, expect, it } from "vite-plus/test";
 import {
   computeStableMessagesTimelineRows,
@@ -96,7 +94,6 @@ describe("deriveMessagesTimelineRows", () => {
         isWorking: status === "waiting",
         runningRunId: fixture.runId,
         activeTurnStartedAt: fixture.time(0),
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
       });
       const workRows = rows.filter((row) => row.kind === "work-toggle" || row.kind === "work-live");
@@ -107,7 +104,6 @@ describe("deriveMessagesTimelineRows", () => {
         isWorking: status === "waiting",
         runningRunId: fixture.runId,
         activeTurnStartedAt: fixture.time(0),
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
         expandedWorkGroupIds: new Set([workRows[0]!.groupId]),
       });
@@ -124,7 +120,6 @@ describe("deriveMessagesTimelineRows", () => {
         isWorking: status === "waiting",
         runningRunId: fixture.runId,
         activeTurnStartedAt: fixture.time(0),
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
       });
       expect(pendingRows.filter((row) => row.kind === "work")).toContainEqual(
@@ -145,7 +140,6 @@ describe("deriveMessagesTimelineRows", () => {
         isWorking: status === "waiting",
         runningRunId: fixture.runId,
         activeTurnStartedAt: fixture.time(0),
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
       });
       expect(approvalOnlyRows.some((row) => row.kind === "thinking")).toBe(false);
@@ -242,7 +236,6 @@ describe("deriveMessagesTimelineRows", () => {
           startedAt: notice.createdAt,
           completedAt: state === "running" ? null : notice.createdAt,
         },
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
       });
       const row = rows.find(
@@ -272,7 +265,6 @@ describe("deriveMessagesTimelineRows", () => {
         isWorking: true,
         runningRunId: fixture.runId,
         activeTurnStartedAt: fixture.time(5),
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
       };
       const runningEntries = deriveTimelineEntriesFromVisibleTurnItems({
@@ -355,7 +347,6 @@ describe("deriveMessagesTimelineRows", () => {
       }),
       isWorking: false,
       activeTurnStartedAt: null,
-      turnDiffSummaries: [],
       supportsConversationRollback: false,
     });
     expect(rows.find((row) => row.kind === "context-compaction")).toMatchObject({
@@ -388,7 +379,6 @@ describe("deriveMessagesTimelineRows", () => {
         isWorking: true,
         runningRunId: fixture.runId,
         activeTurnStartedAt: fixture.time(5),
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
         ...(zen ? { toolCallVisibility: "zen" as const } : {}),
         timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
@@ -412,16 +402,6 @@ describe("deriveMessagesTimelineRows", () => {
   });
 
   it("rewinds the first visible run to thread start after a rewind", () => {
-    const checkpoint = {
-      runId: "turn-1" as never,
-      completedAt: "2026-01-01T00:00:30Z",
-      assistantMessageId: "assistant-1" as never,
-      checkpointTurnCount: 2,
-      checkpointRef: "checkpoint-1" as never,
-      status: "ready" as const,
-      files: [{ path: "src/index.ts", kind: "modified", additions: 3, deletions: 1 }],
-    };
-
     const rows = deriveMessagesTimelineRows({
       timelineEntries: [
         {
@@ -456,7 +436,10 @@ describe("deriveMessagesTimelineRows", () => {
       ],
       isWorking: false,
       activeTurnStartedAt: null,
-      turnDiffSummaries: [checkpoint],
+      availableRevertTurnCounts: new Map([
+        [null, 0],
+        [RunId.make("turn-1"), 2],
+      ]),
       supportsConversationRollback: true,
       threadStartCheckpointAvailable: true,
     });
@@ -522,7 +505,6 @@ describe("deriveMessagesTimelineRows", () => {
       },
       isWorking: false,
       activeTurnStartedAt: null,
-      turnDiffSummaries: [],
       supportsConversationRollback: false,
     };
     const rows = deriveMessagesTimelineRows({ ...input, timelineEntries });
@@ -635,7 +617,6 @@ describe("deriveMessagesTimelineRows", () => {
         },
         isWorking: false,
         expandedRunIds,
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
       });
 
@@ -715,7 +696,6 @@ describe("deriveMessagesTimelineRows", () => {
       },
       isWorking: true,
       activeTurnStartedAt: "2026-01-01T00:01:00Z",
-      turnDiffSummaries: [],
       supportsConversationRollback: false,
     });
 
@@ -757,7 +737,6 @@ describe("deriveMessagesTimelineRows", () => {
       },
       isWorking: true,
       activeTurnStartedAt: "2026-01-01T00:00:00Z",
-      turnDiffSummaries: [],
       supportsConversationRollback: false,
     };
 
@@ -849,7 +828,6 @@ describe("deriveMessagesTimelineRows", () => {
       },
       isWorking: true,
       activeTurnStartedAt: "2026-01-01T00:00:00Z",
-      turnDiffSummaries: [],
       supportsConversationRollback: false,
     });
 
@@ -901,7 +879,6 @@ describe("deriveMessagesTimelineRows", () => {
       },
       isWorking: true,
       activeTurnStartedAt: "2026-01-01T00:00:00Z",
-      turnDiffSummaries: [],
       supportsConversationRollback: false,
     });
 
@@ -1007,7 +984,6 @@ describe("deriveMessagesTimelineRows", () => {
         runlessWorkActive: input.working,
         ...(input.expandedRunIds === undefined ? {} : { expandedRunIds: input.expandedRunIds }),
         activeTurnStartedAt: input.working ? DateTime.formatIso(at(72)) : null,
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
       });
     const shape = (timeline: ReadonlyArray<MessagesTimelineRow>) =>
@@ -1151,7 +1127,6 @@ describe("deriveMessagesTimelineRows", () => {
         isWorking: !settled,
         activeTurnStartedAt: settled ? null : DateTime.formatIso(at(0)),
         ...(expandedRunIds === undefined ? {} : { expandedRunIds }),
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
       });
     const shape = (timeline: ReadonlyArray<MessagesTimelineRow>) =>
@@ -1275,7 +1250,6 @@ describe("deriveMessagesTimelineRows", () => {
         isWorking: !settled,
         activeTurnStartedAt: settled ? null : DateTime.formatIso(at(0)),
         ...(expandedRunIds === undefined ? {} : { expandedRunIds }),
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
       });
       return rows.flatMap((row, index) =>
@@ -1328,7 +1302,6 @@ describe("deriveMessagesTimelineRows", () => {
         },
         isWorking: true,
         activeTurnStartedAt: "2026-01-01T00:00:00Z",
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
       });
 
@@ -1455,7 +1428,6 @@ describe("v2 run and attempt history", () => {
     const collapsedRows = deriveMessagesTimelineRows({
       timelineEntries,
       isWorking: false,
-      turnDiffSummaries: [],
       supportsConversationRollback: false,
     });
 
@@ -1477,7 +1449,6 @@ describe("v2 run and attempt history", () => {
       timelineEntries,
       expandedRunIds: new Set(["turn-1" as never]),
       isWorking: false,
-      turnDiffSummaries: [],
       supportsConversationRollback: false,
     });
 
@@ -1497,7 +1468,6 @@ describe("v2 run and attempt history", () => {
       expandedRunIds: new Set(["turn-1" as never]),
       expandedWorkGroupIds: new Set(["work-group:work-entry-1"]),
       isWorking: false,
-      turnDiffSummaries: [],
       supportsConversationRollback: false,
     });
     const expandedWork = openedActivity.find((row) => row.kind === "work");
@@ -1553,7 +1523,6 @@ describe("v2 run and attempt history", () => {
       deriveMessagesTimelineRows({
         timelineEntries,
         isWorking: false,
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
         ...(toolCallVisibility === undefined ? {} : { toolCallVisibility }),
       }).map((row) => row.id);
@@ -1638,7 +1607,6 @@ describe("v2 run and attempt history", () => {
         expandedRunIds: new Set([runId]),
         isWorking: latestRun !== undefined,
         ...(latestRun ? { latestRun } : {}),
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
         toolCallVisibility,
       }).map((row) => row.id);
@@ -1834,7 +1802,6 @@ describe("v2 run and attempt history", () => {
         completedAt: null,
       },
       isWorking: false,
-      turnDiffSummaries: [],
       supportsConversationRollback: false,
     };
 
@@ -2026,7 +1993,6 @@ describe("v2 run and attempt history", () => {
           completedAt: runStatus === "completed" ? at(14) : null,
         },
         isWorking: false,
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
       });
 
@@ -2158,7 +2124,6 @@ describe("v2 run and attempt history", () => {
           completedAt: time(14),
         },
         isWorking: false,
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
       });
 
@@ -2265,17 +2230,7 @@ describe("streaming v2 row projection", () => {
       runningRunId: source.runId,
       isWorking: true,
       activeTurnStartedAt: source.time(5),
-      turnDiffSummaries: [
-        {
-          runId: source.historyRunId,
-          checkpointTurnCount: 1,
-          checkpointRef: CheckpointRef.make("refs/t3/checkpoints/history"),
-          status: "ready",
-          files: [],
-          assistantMessageId: MessageId.make("history-assistant"),
-          completedAt: source.time(4),
-        },
-      ] satisfies ReadonlyArray<TurnDiffSummary>,
+      availableRevertTurnCounts: new Map<RunId | null, number>([[source.historyRunId, 1]]),
       supportsConversationRollback: true,
     } satisfies Parameters<typeof deriveMessagesTimelineRows>[0];
     return { ...source, timelineInput, timeline, input };
@@ -2317,7 +2272,6 @@ describe("streaming v2 row projection", () => {
       ...initial.input,
       timelineEntries: timeline.entries,
       latestRun: { ...initial.input.latestRun },
-      turnDiffSummaries: initial.input.turnDiffSummaries.map((summary) => ({ ...summary })),
       availableRevertTurnCounts: new Map([[null, 0]]),
       pendingApprovalRequestIds: new Set<RuntimeRequestId>(),
     };
@@ -2546,12 +2500,7 @@ describe("streaming v2 row projection", () => {
     };
     check();
     check({ supportsConversationRollback: false });
-    check({
-      turnDiffSummaries: initial.input.turnDiffSummaries.map((summary) => ({
-        ...summary,
-        status: "stale" as const,
-      })),
-    });
+    check({ availableRevertTurnCounts: new Map() });
   });
 
   it.each(["reasoning"] as const)(
@@ -2569,7 +2518,6 @@ describe("streaming v2 row projection", () => {
         runningRunId: source.runId,
         isWorking: true,
         activeTurnStartedAt: source.time(5),
-        turnDiffSummaries: [],
         supportsConversationRollback: true,
       });
       let timelineInput = {
@@ -2628,7 +2576,6 @@ describe("streaming v2 row projection", () => {
         runningRunId: source.runId,
         isWorking: true,
         activeTurnStartedAt: source.time(5),
-        turnDiffSummaries: [],
         supportsConversationRollback: true,
       });
       let visibleTurnItems = source.visibleTurnItems;
@@ -2697,7 +2644,6 @@ describe("streaming v2 row projection", () => {
       runningRunId: running ? source.runId : null,
       isWorking: running,
       activeTurnStartedAt: source.time(5),
-      turnDiffSummaries: [],
       supportsConversationRollback: true,
       ...(expandedWorkGroupIds ? { expandedWorkGroupIds } : {}),
       ...(running ? {} : { expandedRunIds: new Set([source.runId]) }),
@@ -2777,7 +2723,7 @@ describe("linked timeline resources", () => {
     createdAt: "2026-09-08T10:00:02Z",
     projectedItem: { item: { id, type, runId: eventRunId } } as OrchestrationV2ProjectedTurnItem,
   });
-  const common = { isWorking: false, turnDiffSummaries: [], supportsConversationRollback: false };
+  const common = { isWorking: false, supportsConversationRollback: false };
 
   it.each([
     { status: "completed", envelope: "direct", role: "general" },
@@ -3088,7 +3034,6 @@ it.each([true])(
       },
       isWorking,
       activeTurnStartedAt: time(40),
-      turnDiffSummaries: [],
       supportsConversationRollback: false,
     });
     const ids = rows.map((row) => row.id);
@@ -3182,7 +3127,6 @@ it.each([false, true])(
         },
         isWorking,
         activeTurnStartedAt: time(40),
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
       });
     const rows = present();
@@ -3302,7 +3246,6 @@ it.each([
     },
     isWorking: false,
     activeTurnStartedAt: null,
-    turnDiffSummaries: [],
     supportsConversationRollback: false,
   } as const;
   const ids = deriveMessagesTimelineRows(input).map((row) => row.id);
@@ -3388,7 +3331,6 @@ it("leaves the idle gap before a delegated task wakes the thread out of the work
     },
     isWorking: false,
     activeTurnStartedAt: null,
-    turnDiffSummaries: [],
     supportsConversationRollback: false,
   });
   const fold = rows.find((row) => row.id === "turn-fold:launch");
@@ -3443,7 +3385,6 @@ it("keeps the working header in place across worktree setup handoff", () => {
     timelineEntries: [],
     isWorking: true,
     activeTurnStartedAt: "2026-01-01T00:00:00Z",
-    turnDiffSummaries: [],
     supportsConversationRollback: false,
     worktreeSetup: snapshot,
   });
@@ -3462,7 +3403,6 @@ it("keeps the working header in place across worktree setup handoff", () => {
     timelineEntries: [userEntry, assistantEntry],
     isWorking: true,
     activeTurnStartedAt: "2026-01-01T00:00:00Z",
-    turnDiffSummaries: [],
     supportsConversationRollback: false,
     worktreeSetup: { ...snapshot, phase: "failed" },
   });
@@ -3498,7 +3438,6 @@ it("keeps the working header in place across worktree setup handoff", () => {
     latestRun: liveTurn,
     isWorking: true,
     activeTurnStartedAt: "2026-01-01T00:00:00Z",
-    turnDiffSummaries: [],
     supportsConversationRollback: false,
     worktreeSetup: asyncSnapshot,
   });
@@ -3509,7 +3448,6 @@ it("keeps the working header in place across worktree setup handoff", () => {
     latestRun: { ...liveTurn, status: "completed", completedAt: "2026-01-01T00:00:20Z" },
     isWorking: false,
     activeTurnStartedAt: null,
-    turnDiffSummaries: [],
     supportsConversationRollback: false,
     worktreeSetup: asyncSnapshot,
   });
@@ -3524,7 +3462,6 @@ it("keeps the working header in place across worktree setup handoff", () => {
     latestRun: { ...liveTurn, turnEnded: true },
     isWorking: true,
     activeTurnStartedAt: "2026-01-01T00:00:00Z",
-    turnDiffSummaries: [],
     supportsConversationRollback: false,
     toolCallVisibility: "zen",
     worktreeSetup: asyncSnapshot,
@@ -3535,7 +3472,6 @@ it("keeps the working header in place across worktree setup handoff", () => {
     timelineEntries: [userEntry],
     isWorking: true,
     activeTurnStartedAt: "2026-01-01T00:00:00Z",
-    turnDiffSummaries: [],
     supportsConversationRollback: false,
     worktreeSetup: asyncSnapshot,
   });
@@ -3546,7 +3482,6 @@ it("keeps the working header in place across worktree setup handoff", () => {
     timelineEntries: [userEntry],
     isWorking: true,
     activeTurnStartedAt: "2026-01-01T00:00:00Z",
-    turnDiffSummaries: [],
     supportsConversationRollback: false,
     worktreeSetup: {
       ...snapshot,
@@ -3561,7 +3496,6 @@ it("keeps the working header in place across worktree setup handoff", () => {
     latestRun: liveTurn,
     isWorking: true,
     activeTurnStartedAt: "2026-01-01T00:00:00Z",
-    turnDiffSummaries: [],
     supportsConversationRollback: false,
     worktreeSetup: {
       ...asyncSnapshot,
@@ -3598,7 +3532,6 @@ it("keeps the working header in place across worktree setup handoff", () => {
         completedAt: "2026-01-01T00:01:30Z",
       },
       isWorking: false,
-      turnDiffSummaries: [],
       supportsConversationRollback: false,
       worktreeSetup: {
         ...snapshot,
@@ -3742,7 +3675,6 @@ describe("failed turn transcript", () => {
         timelineEntries,
         latestRun,
         isWorking: false,
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
       });
       expect(rows.find((row) => row.kind === "turn-fold")).toMatchObject({
@@ -3761,7 +3693,6 @@ describe("failed turn transcript", () => {
           latestRun,
           expandedRunIds: new Set([runId]),
           isWorking: false,
-          turnDiffSummaries: [],
           supportsConversationRollback: false,
         });
         expect(expandedRows.find((row) => row.kind === "turn-fold")).toMatchObject({
@@ -3781,7 +3712,6 @@ describe("failed turn transcript", () => {
           expandedRunIds: new Set([runId]),
           expandedWorkGroupIds: new Set(workToggle ? [workToggle.groupId] : []),
           isWorking: false,
-          turnDiffSummaries: [],
           supportsConversationRollback: false,
         });
         expect(
@@ -3798,7 +3728,6 @@ describe("failed turn transcript", () => {
           }),
           latestRun,
           isWorking: false,
-          turnDiffSummaries: [],
           supportsConversationRollback: false,
         });
         expect(noticeRows.find((row) => row.kind === "turn-fold")).toMatchObject({
@@ -3812,7 +3741,6 @@ describe("failed turn transcript", () => {
         latestRun,
         expandedRunIds: new Set([runId]),
         isWorking: false,
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
       });
       expect(
@@ -3841,7 +3769,6 @@ describe("failed turn transcript", () => {
       const compactRows = deriveMessagesTimelineRows({
         timelineEntries: entriesWithoutTools,
         isWorking: false,
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
       });
       expect(compactRows.map((row) => row.kind)).toEqual([
@@ -3998,7 +3925,6 @@ describe("failed turn transcript", () => {
           timelineEntries,
           latestRun,
           isWorking: false,
-          turnDiffSummaries: [],
           supportsConversationRollback: false,
         });
         expect(collapsed.some((row) => row.kind === "turn-fold")).toBe(true);
@@ -4013,7 +3939,6 @@ describe("failed turn transcript", () => {
           latestRun,
           expandedRunIds: new Set([runId]),
           isWorking: false,
-          turnDiffSummaries: [],
           supportsConversationRollback: false,
         });
         const workToggle = expanded.find((row) => row.kind === "work-toggle");
@@ -4037,7 +3962,6 @@ describe("failed turn transcript", () => {
           expandedRunIds: new Set([runId]),
           expandedWorkGroupIds: new Set(workToggle ? [workToggle.groupId] : []),
           isWorking: false,
-          turnDiffSummaries: [],
           supportsConversationRollback: false,
         });
         expect(
@@ -4147,7 +4071,6 @@ describe("live subagents after their parent turn settles", () => {
         completedAt: DateTime.formatIso(at(8)),
       },
       isWorking: false,
-      turnDiffSummaries: [],
       supportsConversationRollback: false,
     });
 
@@ -4316,7 +4239,6 @@ describe("deferredTurn anchors under toolCallVisibility", () => {
           completedAt: DateTime.formatIso(at(10)),
         },
         isWorking: false,
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
         toolCallVisibility,
       });
@@ -4342,7 +4264,6 @@ describe("deferredTurn anchors under toolCallVisibility", () => {
         },
         expandedRunIds: new Set([run1]),
         isWorking: false,
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
         toolCallVisibility,
       });
@@ -4364,11 +4285,291 @@ describe("deferredTurn anchors under toolCallVisibility", () => {
           completedAt: DateTime.formatIso(at(10)),
         },
         isWorking: false,
-        turnDiffSummaries: [],
         supportsConversationRollback: false,
         toolCallVisibility,
       });
       expect(legacyCollapsed.some((row) => row.kind === "turn-fold")).toBe(false);
     },
   );
+});
+
+describe("a captain's chat", () => {
+  const run = (id: string) => id as never;
+  const user = (id: string) => ({
+    id,
+    kind: "message" as const,
+    createdAt: "2026-01-01T00:00:00Z",
+    message: {
+      id: id as never,
+      role: "user" as const,
+      text: id,
+      runId: null,
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+      streaming: false,
+    },
+  });
+  const sent = (id: string, runId = "turn-1") => ({
+    id,
+    kind: "sent-message" as const,
+    createdAt: "2026-01-01T00:00:05Z",
+    runId: run(runId),
+    text: id,
+  });
+  const kinds = (
+    timelineEntries: Parameters<typeof deriveMessagesTimelineRows>[0]["timelineEntries"],
+    runId: string,
+    sentMessagesAreReplies = true,
+  ) =>
+    deriveMessagesTimelineRows({
+      timelineEntries,
+      latestRun: {
+        runId: run(runId),
+        status: "running",
+        startedAt: "2026-01-01T00:00:00Z",
+        completedAt: null,
+      },
+      isWorking: true,
+      activeTurnStartedAt: "2026-01-01T00:00:00Z",
+      supportsConversationRollback: false,
+      sentMessagesAreReplies,
+    }).map((row) => row.kind);
+
+  it("keeps live rows off a finished reply", () => {
+    expect(kinds([user("ask")], "turn-1")).toEqual(["message", "working", "thinking"]);
+    expect(kinds([user("ask"), sent("reply")], "turn-1")).toEqual([
+      "message",
+      "working",
+      "sent-message",
+    ]);
+    expect(kinds([user("ask"), sent("one"), sent("two")], "turn-1")).toEqual([
+      "message",
+      "working",
+      "sent-message",
+      "sent-message",
+    ]);
+  });
+
+  it("keeps a finished turn's work in one row above its message", () => {
+    const work = (id: string, second: number) => ({
+      id,
+      kind: "work" as const,
+      createdAt: `2026-01-01T00:00:0${second}Z`,
+      entry: {
+        id,
+        createdAt: `2026-01-01T00:00:0${second}Z`,
+        runId: run("turn-1"),
+        label: "Ran tests",
+        command: "vp test run",
+        tone: "tool" as const,
+        toolLifecycleStatus: "completed" as const,
+      },
+    });
+    const asked = user("ask");
+    const steered = user("steer");
+    const rows = (expanded: boolean) =>
+      deriveMessagesTimelineRows({
+        timelineEntries: [
+          { ...asked, message: { ...asked.message, runId: run("turn-1") } },
+          work("early", 1),
+          sent("reply"),
+          {
+            ...steered,
+            message: { ...steered.message, runId: run("turn-1"), inputIntent: "steer" as const },
+          },
+          sent("second-reply"),
+          work("late", 8),
+        ],
+        latestRun: {
+          runId: run("turn-1"),
+          status: "completed",
+          startedAt: "2026-01-01T00:00:00Z",
+          completedAt: "2026-01-01T00:00:09Z",
+        },
+        expandedRunIds: new Set(expanded ? [run("turn-1")] : []),
+        isWorking: false,
+        supportsConversationRollback: false,
+        sentMessagesAreReplies: true,
+      });
+    expect(rows(false).map((row) => row.kind)).toEqual([
+      "message",
+      "turn-fold",
+      "sent-message",
+      "message",
+      "sent-message",
+    ]);
+    expect(rows(false)[1]).toMatchObject({ label: "Worked for 9s" });
+    expect(rows(true).filter((row) => row.kind === "work")).toHaveLength(2);
+  });
+
+  it("keeps the row with a turn's work in place when the turn ends", () => {
+    const work = (id: string) => ({
+      id,
+      kind: "work" as const,
+      createdAt: "2026-01-01T00:00:07Z",
+      entry: {
+        id,
+        createdAt: "2026-01-01T00:00:07Z",
+        runId: run("turn-1"),
+        label: "Ran tests",
+        command: "vp test run",
+        tone: "tool" as const,
+        toolLifecycleStatus: "completed" as const,
+      },
+    });
+    const prompt = (id: string, inputIntent: "turn_start" | "steer") => ({
+      ...user(id),
+      message: { ...user(id).message, runId: run("turn-1"), inputIntent },
+    });
+    const ask = prompt("ask", "turn_start");
+    const steer = prompt("steer", "steer");
+    const rows = (timelineEntries: Parameters<typeof kinds>[0], running: boolean) =>
+      deriveMessagesTimelineRows({
+        // What a captain does shows once its turn is over.
+        timelineEntries: running
+          ? timelineEntries.filter((entry) => entry.kind !== "work")
+          : timelineEntries,
+        latestRun: {
+          runId: run("turn-1"),
+          status: running ? "running" : "completed",
+          startedAt: "2026-01-01T00:00:00Z",
+          completedAt: running ? null : "2026-01-01T00:00:09Z",
+        },
+        isWorking: running,
+        activeTurnStartedAt: running ? "2026-01-01T00:00:00Z" : null,
+        supportsConversationRollback: false,
+        sentMessagesAreReplies: true,
+      }).map((row) =>
+        row.kind === "working" || row.kind === "turn-fold"
+          ? "[work]"
+          : row.kind === "message"
+            ? row.message.text
+            : row.id,
+      );
+    for (const [entries, expected] of [
+      // A thread woke the captain, which wrote before it did anything else.
+      [
+        [sent("report"), work("late")],
+        ["[work]", "report"],
+      ],
+      [
+        [work("early"), steer, sent("reply"), work("late")],
+        ["steer", "[work]", "reply"],
+      ],
+      [
+        [ask, sent("reply"), work("late")],
+        ["ask", "[work]", "reply"],
+      ],
+      [
+        [ask, work("early"), steer, sent("reply")],
+        ["ask", "[work]", "steer", "reply"],
+      ],
+    ] as const) {
+      expect(rows(entries, true)).toEqual(expected);
+      expect(rows(entries, false)).toEqual(expected);
+    }
+  });
+
+  it("folds a turn that told the user nothing into the row above the last message", () => {
+    const work = (id: string, runId: string, at: string) => ({
+      id,
+      kind: "work" as const,
+      createdAt: at,
+      entry: {
+        id,
+        createdAt: at,
+        runId: run(runId),
+        label: "Ran tests",
+        command: "vp test run",
+        tone: "tool" as const,
+        toolLifecycleStatus: "completed" as const,
+      },
+    });
+    const ask = user("ask");
+    const rows = (expanded: boolean) =>
+      deriveMessagesTimelineRows({
+        timelineEntries: [
+          { ...ask, message: { ...ask.message, runId: run("turn-1") } },
+          work("early", "turn-1", "2026-01-01T00:00:02Z"),
+          sent("reply"),
+          work("woken", "turn-2", "2026-01-01T01:00:00Z"),
+        ],
+        latestRun: {
+          runId: run("turn-2"),
+          status: "completed",
+          startedAt: "2026-01-01T01:00:00Z",
+          completedAt: "2026-01-01T01:00:03Z",
+        },
+        expandedRunIds: new Set(expanded ? [run("turn-1")] : []),
+        isWorking: false,
+        supportsConversationRollback: false,
+        sentMessagesAreReplies: true,
+      });
+    expect(rows(false).map((row) => row.kind)).toEqual(["message", "turn-fold", "sent-message"]);
+    // The hour between the two turns is no work.
+    expect(rows(false)[1]).toMatchObject({ runId: "turn-1", label: "Worked for 5s" });
+    expect(rows(true).filter((row) => row.kind === "work")).toHaveLength(2);
+  });
+
+  it("starts a turn a thread woke below the replies before it", () => {
+    const answered = [user("ask"), sent("reply")];
+    expect(kinds(answered, "turn-2")).toEqual(["message", "sent-message"]);
+    expect(kinds([...answered, sent("report", "turn-2")], "turn-2")).toEqual([
+      "message",
+      "sent-message",
+      "working",
+      "sent-message",
+    ]);
+    expect(kinds([...answered, user("follow-up")], "turn-2")).toEqual([
+      "message",
+      "sent-message",
+      "message",
+      "working",
+      "thinking",
+    ]);
+  });
+
+  it("keeps work from before the promotion folded while a thread wakes the captain", () => {
+    const promoted: Parameters<typeof kinds>[0] = [
+      user("ask"),
+      {
+        id: "work",
+        kind: "work",
+        createdAt: "2026-01-01T00:00:01Z",
+        entry: {
+          id: "work",
+          createdAt: "2026-01-01T00:00:01Z",
+          runId: run("turn-1"),
+          label: "Ran tests",
+          command: "vp test run",
+          tone: "tool",
+          toolLifecycleStatus: "completed",
+        },
+      },
+      {
+        id: "answer",
+        kind: "message",
+        createdAt: "2026-01-01T00:00:03Z",
+        message: {
+          id: "answer" as never,
+          role: "assistant",
+          text: "Done",
+          runId: run("turn-1"),
+          createdAt: "2026-01-01T00:00:03Z",
+          updatedAt: "2026-01-01T00:00:03Z",
+          streaming: false,
+        },
+      },
+    ];
+    expect(kinds(promoted, "turn-2")).toEqual(["message", "turn-fold", "message"]);
+  });
+
+  it("leaves a regular chat's live row below text sent mid-turn", () => {
+    expect(kinds([user("ask"), sent("draft")], "turn-1", false)).toEqual([
+      "message",
+      "working",
+      "sent-message",
+      "thinking",
+    ]);
+  });
 });

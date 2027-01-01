@@ -1,6 +1,15 @@
 import { RegistryContext } from "@effect/atom-react";
+import { formatInlineContextReference } from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import type { EnvironmentThreadState } from "@t3tools/client-runtime/state/threads";
-import { CommandId, RunId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EnvironmentId,
+  MessageId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import { serializeAssistantCitation } from "@t3tools/shared/assistantCitations";
 import {
   SKILL_REQUIRES_NEW_TURN_CODE,
   OrchestrationV2DispatchCommandError,
@@ -109,6 +118,7 @@ import { EMPTY_ENVIRONMENT_THREAD_STATE } from "@t3tools/client-runtime/state/th
 
 import { act, render as renderUi } from "../../../test/render";
 import { makeStreamingTimelineFixture, makeThreadProjectionFixture } from "../../test-fixtures";
+import { responseContextRecord, responseContextReference } from "../../lib/composerContextRecords";
 import { QueuedRunsControl, type QueuedRunsControlHandle } from "./QueuedRunsControl";
 
 function setup() {
@@ -120,6 +130,9 @@ const baseProps = {
   canOperateThread: true,
   environmentId: "environment:test" as never,
   optimisticMessages: [],
+  waitingMessages: [],
+  removingMessageIds: [],
+  connected: true,
   threadId: "thread:test" as never,
   editingRunId: null,
   editBlockedReason: null,
@@ -340,4 +353,44 @@ it("shows model mentions in a queued message as chips", async () => {
   await expect
     .element(page.getByText("model:codex/gpt-6.1", { exact: false }))
     .not.toBeInTheDocument();
+});
+
+it("shows what a queued message replies to apart from the user's words", async () => {
+  setup();
+  const citation = {
+    version: 1 as const,
+    environmentId: EnvironmentId.make("environment:test"),
+    threadId: ThreadId.make("thread:test"),
+    messageId: MessageId.make("message:asked"),
+    text: "The drip hoses arrive on Friday between eight and noon, and the timer comes with them.",
+    start: 0,
+    end: 86,
+    prefix: "",
+    suffix: "",
+  };
+  const record = responseContextRecord({
+    citation,
+    itemId: TurnItemId.make("message:asked"),
+    subagents: [],
+  });
+  const words = "Can they come on Thursday?";
+  state.workflow = {
+    activeRun: { id: "run:active" },
+    canPromoteToSteer: false,
+    // The web refers to the message, a phone quotes it.
+    queuedRuns: [
+      `${formatInlineContextReference(responseContextReference(record))} ${words}`,
+      `${serializeAssistantCitation(citation)} ${words}`,
+    ].map((text, index) => ({
+      run: { id: RunId.make(`run:reply-${index}`), userMessageId: `message:reply-${index}` },
+      text,
+      attachments: [],
+      context: { version: 1, records: index === 0 ? [record] : [] },
+      stopBlocksPromotion: false,
+    })),
+  };
+  await using _screen = await renderQueue();
+
+  await expect.element(page.getByText(words, { exact: true })).toHaveLength(2);
+  await expect.element(page.getByRole("link", { name: /^Replying to The drip/ })).toHaveLength(2);
 });

@@ -21,13 +21,8 @@ import { InlineButton } from "../ui/button";
 import { ComposerPendingApprovalActions } from "./ComposerPendingApprovalActions";
 import { PushHooksApprovalDetails } from "./PushHooksApprovalDetails";
 
-function ChildApproval({
-  entry,
-  onOpenThread,
-}: {
-  entry: ChildThreadApproval;
-  onOpenThread: (threadId: ThreadId, environmentId?: EnvironmentId) => void;
-}) {
+/** What a child asks to do and the answers to it, without saying which child. */
+function ChildApprovalBody({ entry }: { entry: Pick<ChildThreadApproval, "thread" | "approval"> }) {
   const canRespond = useEnvironmentScope(entry.thread.environmentId, AuthOrchestrationOperateScope);
   const respond = useAtomCommand(threadEnvironment.respondToApproval, { reportFailure: false });
   const gt = useGT();
@@ -35,21 +30,8 @@ function ChildApproval({
   const [responding, setResponding] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { approval } = entry;
-  const childLink = (
-    <InlineButton onClick={() => onOpenThread(entry.thread.threadId, entry.thread.environmentId)}>
-      {entry.title}
-    </InlineButton>
-  );
   return (
-    <section
-      aria-label={gt`Approval from ${{ title: entry.title }}`}
-      className="rounded-lg border border-border bg-background p-3 text-xs"
-    >
-      <p className="mb-2 font-medium">
-        <T>
-          Approval needed from <Var>{childLink}</Var>
-        </T>
-      </p>
+    <>
       {approval.pushHooks ? (
         <>
           <p className="mb-1">{messages(PUSH_HOOKS_APPROVAL_QUESTION)}</p>
@@ -104,6 +86,34 @@ function ChildApproval({
           {error}
         </p>
       ) : null}
+    </>
+  );
+}
+
+function ChildApproval({
+  entry,
+  onOpenThread,
+}: {
+  entry: ChildThreadApproval;
+  onOpenThread: (threadId: ThreadId, environmentId?: EnvironmentId) => void;
+}) {
+  const gt = useGT();
+  const childLink = (
+    <InlineButton onClick={() => onOpenThread(entry.thread.threadId, entry.thread.environmentId)}>
+      {entry.title}
+    </InlineButton>
+  );
+  return (
+    <section
+      aria-label={gt`Approval from ${{ title: entry.title }}`}
+      className="rounded-lg border border-border bg-background p-3 text-xs"
+    >
+      <p className="mb-2 font-medium">
+        <T>
+          Approval needed from <Var>{childLink}</Var>
+        </T>
+      </p>
+      <ChildApprovalBody entry={entry} />
     </section>
   );
 }

@@ -165,6 +165,7 @@ function Harness(props: {
   readonly hookRef: RefObject<HookResult | null>;
   readonly messages: ReadonlyArray<unknown>;
   readonly composer?: ComposerRefs | undefined;
+  readonly isAnswering?: boolean;
 }) {
   const threadKey = scopedThreadKey(props.threadRef);
   const currentRouteThreadKeyRef = useRef<string | null>(threadKey);
@@ -179,6 +180,7 @@ function Harness(props: {
     routeThreadRef: props.threadRef,
     currentRouteThreadKeyRef,
     threadDraftTarget: props.threadRef,
+    isAnswering: props.isAnswering ?? false,
     activeThreadId: props.threadRef.threadId,
     serverProjection: projection(
       [
@@ -229,6 +231,7 @@ function view(
   hook: { current: HookResult | null },
   messages: ReadonlyArray<unknown> = [],
   composer?: ComposerRefs,
+  isAnswering = false,
 ) {
   return (
     <AppAtomRegistryProvider>
@@ -238,6 +241,7 @@ function view(
         hookRef={hook}
         messages={messages}
         composer={composer}
+        isAnswering={isAnswering}
       />
     </AppAtomRegistryProvider>
   );
@@ -296,7 +300,11 @@ describe("useQueuedRunEdit", () => {
     const composer: ComposerRefs = {
       promptRef: { current: "changed" },
       composerRef: {
-        current: { focusAtEnd: vi.fn(), resetCursorState } as unknown as ChatComposerHandle,
+        current: {
+          focusAtEnd: vi.fn(),
+          resetCursorState,
+          getAttachmentTargetKey: () => queuedRunEditDraftId(THREAD_A, RUN),
+        } as unknown as ChatComposerHandle,
       },
     };
     await using _screen = await render(view(THREAD_A, "queued", hook, [], composer));
@@ -748,6 +756,28 @@ describe("useQueuedRunEdit", () => {
     expect(
       useComposerDraftStore.getState().getComposerDraft(requireHook(hook).draftTarget)?.prompt,
     ).toBe("changed");
+  });
+
+  it("lets a changed edit wait while the user answers an opened message", async () => {
+    const { hook } = setup();
+    await using screen = await render(view(THREAD_A, "queued", hook));
+    await beginChangedEdit(hook);
+    const editTarget = requireHook(hook).draftTarget;
+
+    await screen.rerender(view(THREAD_A, "queued", hook, [], undefined, true));
+    expect(requireHook(hook)).toMatchObject({ isEditing: false, draftTarget: THREAD_A });
+    // Its row in the queue leads back to it, with what was changed.
+    await act(() =>
+      requireHook(hook).beginEdit({
+        runId: RUN,
+        messageId: MessageId.make("message-1"),
+        text: "original",
+        attachments: [],
+      }),
+    );
+    await screen.rerender(view(THREAD_A, "queued", hook));
+    expect(requireHook(hook)).toMatchObject({ isEditing: true, draftTarget: editTarget });
+    expect(promptOf(editTarget)).toBe("changed");
   });
 
   it("moves a changed edit into the thread draft when its run starts while the user is away", async () => {

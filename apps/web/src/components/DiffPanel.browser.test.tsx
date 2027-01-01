@@ -1,15 +1,7 @@
 import { RegistryContext } from "@effect/atom-react";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { AssetResource } from "@t3tools/contracts/assets";
-import {
-  CheckpointRef,
-  EnvironmentId,
-  ProjectId,
-  RunId,
-  ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationGetTurnDiffResult } from "@t3tools/contracts/checkpointDiff";
+import { EnvironmentId, ProjectId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { VcsListRefsResult, VcsStatusResult } from "@t3tools/contracts/git";
 import type {
@@ -51,9 +43,6 @@ const state = vi.hoisted(() => ({
   localRefs: null as unknown as ResultAtom<VcsListRefsResult>,
   remoteRefs: null as unknown as ResultAtom<VcsListRefsResult>,
   commits: null as unknown as ResultAtom<ReviewBranchCommitsResult>,
-  checkpoints: [] as unknown[],
-  checkpointDiff: null as Partial<OrchestrationGetTurnDiffResult> | null,
-  checkpointDiffReads: 0,
   turnItemDetailReads: 0,
   editorOpens: [] as string[],
 }));
@@ -85,7 +74,6 @@ vi.mock("~/state/entities", () => ({
       ? null
       : { projectId: state.thread.projectId, worktreePath: state.thread.worktreePath },
   useProject: () => state.project,
-  useThreadCheckpointSummaries: () => state.checkpoints,
   useQuietThreadVisibleTurnItems: () => [],
   useQuietThreadProjection: () => null,
   useEnvironmentSupportsReviewFileGroups: () => true,
@@ -105,10 +93,6 @@ vi.mock("~/hooks/useTheme", () => ({
   subscribeRenderedAppearance: () => () => {},
 }));
 vi.mock("~/state/queries", () => ({
-  useCheckpointDiff: (_input: unknown, options?: { readonly enabled?: boolean }) => {
-    if (options?.enabled) state.checkpointDiffReads += 1;
-    return { data: state.checkpointDiff, error: null, isPending: false };
-  },
   useTurnItemDetail: (target: unknown) => {
     if (target !== null) state.turnItemDetailReads += 1;
     return {
@@ -230,9 +214,6 @@ function setup(failedBaseRef: string | null) {
   state.patchByPath.clear();
   state.taskFolder = null;
   state.toolCallItem = null;
-  state.checkpoints = [];
-  state.checkpointDiff = null;
-  state.checkpointDiffReads = 0;
   state.turnItemDetailReads = 0;
   state.editorOpens = [];
   const patch = Atom.make<AsyncResult.AsyncResult<ReviewDiffPreviewSource, Error>>(
@@ -604,41 +585,6 @@ it("copies a selection whose first row has scrolled out of the mounted rows", as
   expect(await diff.copiedRows()).toEqual(longFileLines.slice(0, 20));
 });
 
-it("says a turn diff cut off at the server's size limit is incomplete", async () => {
-  using context = setup("origin/orphan");
-  state.checkpoints = [
-    {
-      runId: "run",
-      checkpointTurnCount: 1,
-      checkpointRef: "ref",
-      status: "ready",
-      files: [],
-      assistantMessageId: null,
-      completedAt: "2026-01-01T00:00:00Z",
-    },
-  ];
-  state.checkpointDiff = {
-    diff: "diff --git a/first.txt b/first.txt\n--- a/first.txt\n+++ b/first.txt\n@@ -0,0 +1 @@\n+visible\n\n[truncated]",
-  };
-  useDiffPanelStore.getState().selectTurn(context.threadRef, RunId.make("run"));
-  await using screen = await render(
-    <RegistryContext.Provider value={context.registry}>
-      <div style={{ height: 600, display: "flex", flexDirection: "column" }}>
-        <DiffPanel
-          threadRef={context.threadRef}
-          composerDraftTarget={context.threadRef}
-          workspaceMutationId={null}
-          visible
-        />
-      </div>
-    </RegistryContext.Provider>,
-  );
-  await expect.element(screen.getByText("first.txt", { exact: true }).first()).toBeVisible();
-  await expect
-    .element(screen.getByText("This preview exceeds the size limit. Changes shown are incomplete."))
-    .toBeVisible();
-});
-
 it("opens a tool call diff expanded and uses the path its agent recorded", async () => {
   using context = setup("origin/orphan");
   state.diffFilesCollapsed = true;
@@ -792,7 +738,7 @@ it("selects the first matching base ref on Enter after searching in the default 
     expect(useDiffPanelStore.getState().gitRepositoryPathByThreadKey[key]).toBe("/project/api");
   });
 });
-it("skips diff, patch, status, checkpoint, and ref queries while hidden and loads them on show", async () => {
+it("skips diff, patch, status, and ref queries while hidden and loads them on show", async () => {
   using context = setup("origin/orphan");
   const path = "changed.ts";
   const metadata = preview();
@@ -841,17 +787,6 @@ it("skips diff, patch, status, checkpoint, and ref queries while hidden and load
     commitReads += 1;
     return commitsValue;
   });
-  state.checkpoints = [
-    {
-      runId: RunId.make("run-1"),
-      checkpointTurnCount: 1,
-      checkpointRef: CheckpointRef.make("refs/t3/root-1"),
-      status: "ready",
-      files: [],
-      assistantMessageId: null,
-      completedAt: "2026-01-01T00:00:00Z",
-    },
-  ];
   useDiffPanelStore.getState().selectBranchBaseRef(context.threadRef, "main");
 
   await using screen = await render(
@@ -867,7 +802,7 @@ it("skips diff, patch, status, checkpoint, and ref queries while hidden and load
     </RegistryContext.Provider>,
   );
 
-  // Mutations and selection changes while hidden must fire zero diff/VCS/checkpoint/ref queries.
+  // Mutations and selection changes while hidden must fire zero diff/VCS/ref queries.
   await screen.rerender(
     <RegistryContext.Provider value={context.registry}>
       <div style={{ height: 600, display: "flex", flexDirection: "column" }}>
@@ -880,9 +815,6 @@ it("skips diff, patch, status, checkpoint, and ref queries while hidden and load
       </div>
     </RegistryContext.Provider>,
   );
-  await act(() => {
-    useDiffPanelStore.getState().selectTurn(context.threadRef, RunId.make("run-1"));
-  });
   await act(() => {
     useDiffPanelStore.getState().selectToolCall(context.threadRef, {
       threadId: context.threadRef.threadId,
@@ -897,7 +829,6 @@ it("skips diff, patch, status, checkpoint, and ref queries while hidden and load
     localRefReads,
     remoteRefReads,
     commitReads,
-    checkpointDiffReads: state.checkpointDiffReads,
     turnItemDetailReads: state.turnItemDetailReads,
   }).toEqual({
     previewReads: 0,
@@ -906,7 +837,6 @@ it("skips diff, patch, status, checkpoint, and ref queries while hidden and load
     localRefReads: 0,
     remoteRefReads: 0,
     commitReads: 0,
-    checkpointDiffReads: 0,
     turnItemDetailReads: 0,
   });
 
@@ -1099,61 +1029,6 @@ it("preserves unsaved annotation drafts across hide and reopen without reading w
     useDiffPanelStore.getState().selectGitScope(context.threadRef, "unstaged");
   });
   await expect.element(draftBox).not.toBeInTheDocument();
-});
-
-it("hides Latest turn in the diff scope menu until a turn completes", async () => {
-  using context = setup("origin/orphan");
-  useDiffPanelStore.getState().selectBranchBaseRef(context.threadRef, "main");
-  await using screen = await render(
-    <RegistryContext.Provider value={context.registry}>
-      <DiffPanel
-        threadRef={context.threadRef}
-        composerDraftTarget={context.threadRef}
-        workspaceMutationId={null}
-        visible
-      />
-    </RegistryContext.Provider>,
-  );
-
-  const scopeButton = screen.getByRole("button", { name: "Diff scope: Changes" });
-  await userEvent.click(scopeButton);
-  await expect
-    .element(page.getByRole("menuitemradio", { name: "Changes", exact: true }))
-    .toBeVisible();
-  await expect
-    .element(page.getByRole("menuitemradio", { name: "Latest turn", exact: true }))
-    .not.toBeInTheDocument();
-
-  await userEvent.keyboard("{Escape}");
-  state.checkpoints = [
-    {
-      runId: RunId.make("run-1"),
-      checkpointTurnCount: 1,
-      checkpointRef: CheckpointRef.make("refs/t3/root-1"),
-      status: "ready",
-      files: [],
-      assistantMessageId: null,
-      completedAt: "2026-01-01T00:00:00Z",
-    },
-  ];
-  await screen.rerender(
-    <RegistryContext.Provider value={context.registry}>
-      <DiffPanel
-        threadRef={context.threadRef}
-        composerDraftTarget={context.threadRef}
-        workspaceMutationId={null}
-        visible
-      />
-    </RegistryContext.Provider>,
-  );
-
-  await userEvent.click(scopeButton);
-  const latestTurnItem = page.getByRole("menuitemradio", { name: "Latest turn", exact: true });
-  await expect.element(latestTurnItem).toBeVisible();
-  await userEvent.click(latestTurnItem);
-  await expect
-    .element(screen.getByRole("button", { name: "Diff scope: Latest turn" }))
-    .toBeVisible();
 });
 
 it("reopens a sheet at the line it was left on in a file past the first batch", async () => {

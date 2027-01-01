@@ -1,10 +1,11 @@
+import { isElectron } from "~/env";
 import { useAtomValue } from "@effect/atom-react";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { threadIssueKeyOf, type ThreadIssueLink } from "@t3tools/contracts/issue";
 import { formatCount } from "@t3tools/shared/usageFormat";
 import { useGT, useLocale, plural, part } from "gt-react";
 import { MessageSquareIcon } from "lucide-react";
-import { memo, type MouseEvent } from "react";
+import { memo, useState, type MouseEvent } from "react";
 
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { cn } from "~/lib/utils";
@@ -13,7 +14,6 @@ import { useThreadIssueLinks } from "~/state/entities";
 import { useLinkedIssueDetail } from "~/state/issues";
 import { environmentPresentations } from "~/state/presentation";
 import { textDirection } from "~/textDirection";
-import { setThreadDetailsExpanded, useThreadDetailsExpanded } from "~/threadDetailsExpandedStore";
 
 import {
   IssueGlyph,
@@ -29,9 +29,10 @@ import {
   PullRequestActorAvatar,
   PullRequestActorLabel,
 } from "../pullRequest/pullRequestPresentation";
-import { ThreadDetailsControl, ThreadDetailsMoreButton } from "./ThreadDetailsControl";
+import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { preloadIssueDetailPanel } from "./rightPanelSurfacePreload";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { LoadOnScroll } from "../LoadOnScroll";
 
 function LinkedIssueRow({
   link,
@@ -67,6 +68,7 @@ function LinkedIssueRow({
     onFocus: preloadIssueDetailPanel,
     onClick: (event: MouseEvent<HTMLElement>) => {
       event.stopPropagation();
+      if (isElectron && link.tracker === "github") return;
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       if (!offersIssues) return;
       event.preventDefault();
@@ -217,7 +219,8 @@ export function ThreadDetailsIssueRows({
   mountScope?: "thread-details" | "linked-items" | "sidebar-tooltip";
   onOpen?: () => void;
 }) {
-  const expanded = useThreadDetailsExpanded(compact ? threadRef : null, "issues");
+  // Every row reads its state from the tracker.
+  const [mounted, setMounted] = useState(6);
   const row = (link: ThreadIssueLink) => (
     <LinkedIssueRow
       // Legacy threads can hold one issue under two key spellings until it is unlinked.
@@ -234,16 +237,16 @@ export function ThreadDetailsIssueRows({
   return (
     <>
       {row(first)}
-      {expanded ? (
-        <div data-thread-details-issue-list className="flex flex-col">
-          {rest.map(row)}
-        </div>
-      ) : null}
-      <ThreadDetailsMoreButton
-        expanded={expanded}
-        remaining={rest.length}
-        onToggle={() => setThreadDetailsExpanded(threadRef, "issues", !expanded)}
-      />
+      <div data-thread-details-issue-list className="flex max-h-60 flex-col overflow-y-auto">
+        {rest.slice(0, mounted).map(row)}
+        {rest.length > mounted ? (
+          <LoadOnScroll
+            page={mounted}
+            pagesWithoutScrolling={0}
+            onLoad={() => setMounted(mounted + 6)}
+          />
+        ) : null}
+      </div>
     </>
   );
 }

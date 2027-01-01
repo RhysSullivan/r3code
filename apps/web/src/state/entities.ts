@@ -1,3 +1,4 @@
+import type { TakenOverThere } from "@t3tools/client-runtime/state/captain";
 import type * as DateTime from "effect/DateTime";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
@@ -33,7 +34,6 @@ import type {
   OrchestrationV2RemoteTaskChild,
   OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
-import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
 import * as Atom from "effect/reactivity/Atom";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentProjects } from "./projects";
@@ -80,9 +80,6 @@ const EMPTY_THREAD_STATUS_ATOM = Atom.make<EnvironmentThreadStatus>("empty").pip
 const EMPTY_VISIBLE_TURN_ITEMS_ATOM = Atom.make(EMPTY_VISIBLE_TURN_ITEMS).pipe(
   Atom.withLabel("web-thread-visible-turn-items:empty"),
 );
-const EMPTY_CHECKPOINT_SUMMARIES_ATOM = Atom.make<ReadonlyArray<ThreadCheckpointSummary>>(
-  Object.freeze([]),
-).pipe(Atom.withLabel("web-thread-checkpoint-summaries:empty"));
 const EMPTY_ASSISTANT_MESSAGE_TEXT_ATOM = Atom.make<string | null>(null).pipe(
   Atom.withLabel("web-assistant-message-text:empty"),
 );
@@ -471,16 +468,6 @@ export function useQuietThreadVisibleTurnItems(
   );
 }
 
-export function useThreadCheckpointSummaries(
-  ref: ScopedThreadRef | null,
-): ReadonlyArray<ThreadCheckpointSummary> {
-  return useAtomValue(
-    ref === null
-      ? EMPTY_CHECKPOINT_SUMMARIES_ATOM
-      : environmentThreadDetails.checkpointSummariesAtom(ref),
-  );
-}
-
 export function readProject(ref: ScopedProjectRef): EnvironmentProject | null {
   return appAtomRegistry.get(environmentProjects.projectAtom(ref));
 }
@@ -549,10 +536,6 @@ export function readEnvironmentThreadsWithFamily(environmentId: EnvironmentId, t
   return threadFamilies.readWithFamily(appAtomRegistry, environmentId, threadId, () =>
     appAtomRegistry.get(environmentThreadShells.environmentThreadsAtom(environmentId)),
   );
-}
-
-export function readThreadCheckpointSummaries(ref: ScopedThreadRef) {
-  return appAtomRegistry.get(environmentThreadDetails.checkpointSummariesAtom(ref));
 }
 
 export function readThreadShell(ref: ScopedThreadRef): EnvironmentThreadShell | null {
@@ -638,6 +621,14 @@ export function readEnvironmentThreadGroupsEnabled(environmentId: EnvironmentId)
   return (
     appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.settings
       .threadGroupsEnabled === true
+  );
+}
+
+/** Whether the environment's Labs → Captain mode setting is on. */
+export function readEnvironmentCaptainsEnabled(environmentId: EnvironmentId): boolean {
+  return (
+    appAtomRegistry.get(environmentServerConfigsAtom).get(environmentId)?.settings
+      .captainsEnabled === true
   );
 }
 
@@ -738,6 +729,12 @@ export function useDescendantSubagentShells(
   );
 }
 
+const NO_TAKEN_OVER_ATOM = Atom.make<ReadonlyArray<TakenOverThere>>([]);
+
+/** The threads in linked environments that this captain took over. */
+export const useTakenOverThere = (ref: ScopedThreadRef | null) =>
+  useAtomValue(ref === null ? NO_TAKEN_OVER_ATOM : environmentThreadShells.takenOverThereAtom(ref));
+
 const NO_WORKFLOW_AGENTS_ATOM = Atom.make(undefined);
 
 export function useWorkflowAgentCounts(ref: ScopedThreadRef | null) {
@@ -785,6 +782,7 @@ const threadHasSubagentsAtomFamily = Atom.family((key: string) => {
       excludedChildIds: get(threadNeedsFamilyAtomFamily(key))
         ? get(environmentThreadShells.excludedSubagentIdsAtom(ref))
         : null,
+      takenOverThere: get(environmentThreadShells.takenOverThereAtom(ref)),
     }),
   ).pipe(Atom.withLabel(`web-thread-has-subagents:${key}`));
 });

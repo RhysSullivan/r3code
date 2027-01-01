@@ -4,6 +4,7 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { Thread } from "../types";
 import { makeThreadFixture } from "../test-fixtures";
 import {
+  type CommandPaletteActionItem,
   buildProjectActionItems,
   buildThreadActionItems,
   filterCommandPaletteGroups,
@@ -393,6 +394,40 @@ it.each(["#10839", "https://github.com/pingdotgg/t3code/pull/10839"])(
     ]);
   },
 );
+
+describe("a command with a new name", () => {
+  it("still comes first by the one it had", () => {
+    const action = (title: string, fields: Partial<CommandPaletteActionItem> = {}) => ({
+      kind: "action" as const,
+      value: title,
+      searchTerms: [title],
+      title,
+      icon: null,
+      run: async () => undefined,
+      ...fields,
+    });
+    const search = (query: string) =>
+      filterCommandPaletteGroups({
+        activeGroups: [
+          {
+            value: "actions",
+            label: "Actions",
+            items: [
+              action("Settle notification", { searchTerms: ["Settle notification", "activity"] }),
+              action("Go to Notifications", { formerTitle: "Go to Activity" }),
+            ],
+          },
+        ],
+        query,
+        isInSubmenu: false,
+        projectSearchItems: [],
+        settingsSearchItems: [action("Inactivity does not settle threads")],
+        threadSearchItems: [],
+      }).flatMap(({ items }) => items.map(({ title }) => title));
+    expect(search("activity")[0]).toBe("Go to Notifications");
+    expect(search("notifications")).toEqual(["Go to Notifications"]);
+  });
+});
 
 describe("command palette search return", () => {
   const picker = { addonIcon: null, groups: [] };

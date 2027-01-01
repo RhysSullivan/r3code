@@ -1,3 +1,4 @@
+import { desktopReferenceUrl } from "~/lib/desktopReferences";
 import { appLinkIcon } from "@t3tools/client-runtime/app-links";
 import { projectPanelPath } from "@t3tools/client-runtime/project-entry-path";
 import type { ProviderMentionSkill } from "@t3tools/client-runtime/providerSkills";
@@ -163,8 +164,6 @@ import { cn } from "../lib/utils";
 import { resolveRemoteOpenState, useRemoteOpenResolution } from "../remoteOpen";
 import { rightPanelHostRef, startPanelOpen, useRightPanelStore } from "../rightPanelStore";
 import { FileLinkOpenerContext } from "./files/fileLinkOpener";
-import { useDiffPanelStore } from "../diffPanelStore";
-import { findLatestTurnChangingFile } from "@t3tools/client-runtime/state/thread-checkpoints";
 import { useOpenIssueLink } from "../lib/openIssueLink";
 import {
   preloadIssueDetailPanel,
@@ -172,7 +171,7 @@ import {
 } from "./chat/rightPanelSurfacePreload";
 import { issueTrackerEnvironment } from "../state/issueTrackers";
 import { useEnvironmentQuery } from "../state/query";
-import { readThreadCheckpointSummaries, readThreadShell, useProjects } from "../state/entities";
+import { readThreadShell, useProjects } from "../state/entities";
 import { environmentServerConfigsAtom, serverEnvironment } from "../state/server";
 import { shellEnvironment } from "../state/shell";
 import { assetEnvironment } from "../state/assets";
@@ -252,12 +251,13 @@ import {
   ChatMarkdownAssetImage,
   ChatMarkdownImage,
   ChatMarkdownImageFallback,
+  ChatMarkdownMediaRow,
   ChatMarkdownVideo,
   MarkdownLinkContext,
   markdownDestination,
   markdownImageCopy,
+  mediaRowCaptions,
   resolvePanelFilePath,
-  threadPanelRoot,
 } from "./chat/ChatMarkdownMedia";
 import { MarkdownExternalLinkContent } from "./chat/MarkdownExternalLink";
 import { MarkdownFileLink } from "./chat/MarkdownFileLink";
@@ -1241,19 +1241,6 @@ function useChatMarkdownState(
       openPanel(() => openAt(match === null ? panelPath : projectPanelPath(match)));
     })();
   };
-  // The diff panel shows the route thread, so a guest thread (side chat) or another folder's link
-  // offers no diff.
-  const resolveOpenInDiff = (fileLinkMeta: MarkdownFileLinkMeta) => {
-    const linkPath = fileLinkMeta.workspaceRelativePath;
-    if (!threadRef || linkPath === null || !cwd || cwd !== threadPanelRoot(threadRef)) return null;
-    if (scopedThreadKey(rightPanelHostRef(threadRef)) !== scopedThreadKey(threadRef)) return null;
-    const found = findLatestTurnChangingFile(readThreadCheckpointSummaries(threadRef), linkPath);
-    if (found === null) return null;
-    return () => {
-      useDiffPanelStore.getState().selectTurn(threadRef, found.summary.runId, found.path);
-      useRightPanelStore.getState().open(threadRef, "diff");
-    };
-  };
   const fileLinkChip = (
     fileLinkMeta: MarkdownFileLinkMeta,
     copyMarkdown: string,
@@ -1336,7 +1323,6 @@ function useChatMarkdownState(
           markdownFileCopyPaths(fileLinkMeta, await resolveHostPath(), cwd)
         }
         onOpenInPanel={(path, isDirectory) => openFileInPanel(fileLinkMeta, path, isDirectory)}
-        resolveOpenInDiff={() => resolveOpenInDiff(fileLinkMeta)}
         onOpenMedia={
           threadRef && canPreviewMedia
             ? () => openMarkdownMedia(mediaPath, async () => (await resolveHostPath()).absolutePath)
@@ -1533,8 +1519,14 @@ const CHAT_MARKDOWN_COMPONENTS = {
     }
     return <div {...props}>{children}</div>;
   },
-  p: function MarkdownParagraph({ node: _node, children, ...props }) {
-    const { skills, threadRef, environmentId } = use(ChatMarkdownRendererContext);
+  p: function MarkdownParagraph({ node, children, ...props }) {
+    const { skills, threadRef, environmentId, sourceControlContent } = use(
+      ChatMarkdownRendererContext,
+    );
+    // Pull request bodies put badges on one line, which are no pictures to compare.
+    const captions = sourceControlContent ? null : mediaRowCaptions(node);
+    if (captions !== null)
+      return <ChatMarkdownMediaRow captions={captions}>{children}</ChatMarkdownMediaRow>;
     return (
       <p {...props}>
         {renderSkillInlineMarkdownChildren(children, skills, threadRef, environmentId)}
@@ -1747,7 +1739,8 @@ const CHAT_MARKDOWN_COMPONENTS = {
             ? plainHastText(node)
             : undefined;
       const isPullRequestAutolink = pullRequestCopy !== undefined;
-      const confirmBeforeOpen = pullRequestAutolink === "reference";
+      const externalReference = href && desktopReferenceUrl(href);
+      const confirmBeforeOpen = !externalReference && pullRequestAutolink === "reference";
       const pullRequestCandidateUrl =
         confirmBeforeOpen && href
           ? sourceControlClients.changeRequestUrlFromReferenceAutolink(href)
@@ -1780,8 +1773,9 @@ const CHAT_MARKDOWN_COMPONENTS = {
       const onClick = props.onClick;
       const onPointerEnter = props.onPointerEnter;
       const onFocus = props.onFocus;
-      const preloadLinkedPanel =
-        pullRequestPreviewTarget !== null
+      const preloadLinkedPanel = externalReference
+        ? undefined
+        : pullRequestPreviewTarget !== null
           ? preloadPullRequestDetailPanel
           : issuePreviewTarget !== null
             ? preloadIssueDetailPanel
@@ -1798,7 +1792,9 @@ const CHAT_MARKDOWN_COMPONENTS = {
                 }
               : undefined;
       const canOpenInPreview =
-        canOperatePreview && Boolean(threadRef && isPreviewAvailableFor(threadRef.environmentId));
+        !externalReference &&
+        canOperatePreview &&
+        Boolean(threadRef && isPreviewAvailableFor(threadRef.environmentId));
       const linkChildren = <MarkdownLinkContext value>{children}</MarkdownLinkContext>;
       const link = (
         <a
@@ -1827,6 +1823,12 @@ const CHAT_MARKDOWN_COMPONENTS = {
           }
           onClick={(event) => {
             onClick?.(event);
+            if (externalReference && !event.defaultPrevented) {
+              event.preventDefault();
+              event.stopPropagation();
+              void openExternalLink(externalReference);
+              return;
+            }
             if (isSameDocumentLink && href) {
               handleMarkdownFragmentClick(event, href);
               return;
@@ -2550,6 +2552,10 @@ function markdownIslandOptions(state: ChatMarkdownComponentState): MarkdownIslan
           );
         }
         case "p":
+          return (
+            (!sourceControlContent && mediaRowCaptions(node) !== null) ||
+            hastTextHasChip(node, skills)
+          );
         case "li":
           return hastTextHasChip(node, skills);
         default:

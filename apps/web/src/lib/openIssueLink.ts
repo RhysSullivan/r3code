@@ -1,3 +1,4 @@
+import { isElectron } from "~/env";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { IssueTrackerConnectionList } from "@t3tools/contracts/issue";
@@ -47,7 +48,7 @@ export function useOpenIssueLink(
       projects: readProjects().filter((project) => project.environmentId === environmentId),
       trackers,
     });
-    if (target === null) return false;
+    if (target === null || (isElectron && target.ref.tracker === "github")) return false;
     event.preventDefault();
     event.stopPropagation();
     const surface = {

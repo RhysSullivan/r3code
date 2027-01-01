@@ -15,7 +15,6 @@ import {
 } from "@t3tools/client-runtime/state/thread-status";
 import {
   shouldCreateNewThreadInCurrentProject,
-  resolveScopedNewThreadProjectRef,
   deleteSelectedThreadEntries,
   getFallbackThreadIdAfterDelete,
   pinOrderKeyBetween,
@@ -51,7 +50,6 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 
 import { DEFAULT_INTERACTION_MODE, DEFAULT_RUNTIME_MODE, type Thread } from "../types";
 import { makeThreadFixture, type ThreadFixtureOverrides } from "../test-fixtures";
-import { resolveSidebarRouteReveal } from "./sidebar/routeReveal";
 
 const localEnvironmentId = EnvironmentId.make("environment-local");
 
@@ -946,27 +944,6 @@ describe("Working shelf (beta)", () => {
   });
 });
 
-describe("resolveSidebarRouteReveal", () => {
-  const scopedProjectKeys = new Set(["environment-test:project-scoped"]);
-  const hidden = makeThreadFixture({ projectId: ProjectId.make("project-other") });
-  const hiddenKey = "environment-test:thread-test";
-  const findThread = (key: string) => (key === hiddenKey ? hidden : undefined);
-
-  it("widens the scope for a newly opened thread the scope hides", () => {
-    expect(
-      resolveSidebarRouteReveal({
-        reveal: { observedKey: "environment-test:other", pendingKey: null },
-        routeKey: hiddenKey,
-        routeKeyInPlace: false,
-        isSearching: false,
-        scopedProjectKeys,
-        delegatedUnderParent: new Set(),
-        findThread,
-      }),
-    ).toEqual({ pendingKey: hiddenKey, hiddenThread: hidden });
-  });
-});
-
 describe("groupSidebarThreadsByProject", () => {
   it("puts each thread in its project's folder and drops empty projects unless kept", () => {
     const remoteEnvironmentId = EnvironmentId.make("environment-remote");
@@ -1025,45 +1002,10 @@ describe("groupSidebarThreadsByProject", () => {
 
 describe("shouldCreateNewThreadInCurrentProject", () => {
   it("opens the picker when several projects are open, or only archived ones exist", () => {
-    expect(shouldCreateNewThreadInCurrentProject(false, 2, 3)).toBe(false);
-    expect(shouldCreateNewThreadInCurrentProject(false, 0, 2)).toBe(false);
-    expect(shouldCreateNewThreadInCurrentProject(false, 1, 3)).toBe(true);
-    expect(shouldCreateNewThreadInCurrentProject(false, 0, 0)).toBe(true);
-    expect(shouldCreateNewThreadInCurrentProject(true, 0, 0)).toBe(false);
-  });
-});
-
-describe("resolveScopedNewThreadProjectRef", () => {
-  const local = { environmentId: "env-local", projectId: "api" };
-  const remote = { environmentId: "env-remote", projectId: "api-remote" };
-  const api = { environmentId: "env-local", id: "api", memberProjectRefs: [local, remote] };
-  const viewedWeb = { environmentId: "env-local", projectId: "web" };
-
-  it("starts in the one scoped project even while another project's thread is open", () => {
-    expect(
-      resolveScopedNewThreadProjectRef({
-        shiftKey: false,
-        scopedProjectGroups: [api],
-        viewed: viewedWeb,
-      }),
-    ).toBe(local);
-    expect(
-      resolveScopedNewThreadProjectRef({
-        shiftKey: false,
-        scopedProjectGroups: [api],
-        viewed: null,
-      }),
-    ).toBe(local);
-  });
-
-  it("keeps the viewed thread's environment when that thread is in the scoped project", () => {
-    expect(
-      resolveScopedNewThreadProjectRef({
-        shiftKey: false,
-        scopedProjectGroups: [api],
-        viewed: { environmentId: "env-remote", projectId: "api-remote" },
-      }),
-    ).toBe(remote);
+    expect(shouldCreateNewThreadInCurrentProject(2, 3)).toBe(false);
+    expect(shouldCreateNewThreadInCurrentProject(0, 2)).toBe(false);
+    expect(shouldCreateNewThreadInCurrentProject(1, 3)).toBe(true);
+    expect(shouldCreateNewThreadInCurrentProject(0, 0)).toBe(true);
   });
 });
 

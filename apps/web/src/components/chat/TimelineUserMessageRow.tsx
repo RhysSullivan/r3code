@@ -1,10 +1,12 @@
+import { ReplyReferences } from "./ReplyReferences";
+import { splitMessageReplies } from "@t3tools/client-runtime/message-reply";
 import type { ProviderMentionSkill } from "@t3tools/client-runtime/providerSkills";
 import { copySnapshot as copySnapshotToClipboard } from "./copySnapshot";
 import { InlineAudioPreview } from "../files/InlineAudioPreview";
 import { filePreviewKind } from "@t3tools/shared/filePreview";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import type { MarkdownExtensions } from "~/markdown/wordsHast";
-import { part, plural, T, useGT, useMessages, Var } from "gt-react";
+import { T, useGT, useMessages, Var } from "gt-react";
 import { findRevealRef } from "./markdownFindContext";
 import {
   type EnvironmentId,
@@ -32,6 +34,7 @@ import { serverEnvironment } from "../../state/server";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { composerFileLinksToPlainText } from "@t3tools/shared/composerInlineTokens";
 import { memo, use, useState, type ReactNode } from "react";
+import { isAgentGroupPost } from "@t3tools/contracts/agentGroups";
 import {
   createMessageAttachmentPreviewProjector,
   selectMessageImageResources,
@@ -98,8 +101,10 @@ import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
 import { WorkflowOpeningBlock } from "./WorkflowOpeningBlock";
 import { useTallEnoughToFold } from "./useTallEnoughToFold";
+import { AssistantCitationSource } from "./AssistantCitationSource";
 import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
 import {
+  CaptainTimelineContext,
   MESSAGE_HEADING_LEVEL,
   MessageAuthorHeading,
   OwnerMessageAuthorContext,
@@ -268,8 +273,8 @@ function UserFileCard({
   );
 }
 
-// Past this many, a message shows one fewer and folds the rest behind a toggle.
-const USER_FILE_CARDS_FOLD_AT = 4;
+// Past this many, the cards scroll in an area of their own, so they never bury the message.
+const USER_FILE_CARDS_BEFORE_SCROLL = 6;
 
 function UserFileCards({
   files,
@@ -280,42 +285,20 @@ function UserFileCards({
   readonly copyMarkdownFor: (file: ChatFileAttachment) => string | undefined;
   readonly lastCardClassName?: string | undefined;
 }) {
-  const gt = useGT();
-  const [expanded, setExpanded] = useState(false);
-  const foldable = files.length > USER_FILE_CARDS_FOLD_AT;
-  const shown = foldable && !expanded ? files.slice(0, USER_FILE_CARDS_FOLD_AT - 1) : files;
-  const hiddenCount = files.length - shown.length;
+  const cards = files.map((file, index) => (
+    <UserFileCard
+      key={file.id}
+      file={file}
+      copyMarkdown={copyMarkdownFor(file)}
+      className={cn("shrink-0", index === files.length - 1 && lastCardClassName)}
+    />
+  ));
+  if (files.length <= USER_FILE_CARDS_BEFORE_SCROLL) return cards;
   return (
-    <>
-      {shown.map((file, index) => (
-        <UserFileCard
-          key={file.id}
-          file={file}
-          copyMarkdown={copyMarkdownFor(file)}
-          className={index === shown.length - 1 && !foldable ? lastCardClassName : undefined}
-        />
-      ))}
-      {foldable ? (
-        <Button
-          type="button"
-          size="xs"
-          variant="ghost-muted"
-          aria-expanded={expanded}
-          data-scroll-anchor-ignore
-          onClick={() => setExpanded((value) => !value)}
-        >
-          {expanded
-            ? gt`Show less`
-            : gt`${plural(
-                { count: hiddenCount },
-                {
-                  one: part`Show ${{ count: hiddenCount }} more`,
-                  other: part`Show ${{ count: hiddenCount }} more`,
-                },
-              )}`}
-        </Button>
-      ) : null}
-    </>
+    // The height cuts the seventh card in half, which shows that the cards scroll.
+    <div className="flex max-h-91 max-w-full flex-col items-end gap-1 overflow-y-auto rounded-2xl [scrollbar-width:thin]">
+      {cards}
+    </div>
   );
 }
 
@@ -429,7 +412,23 @@ function UserVideoAttachment({
   );
 }
 
-export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+/** A message of the user, which something elsewhere in the app can ask to show. */
+export function UserTimelineMessage({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
+  const ctx = use(TimelineRowCtx);
+  return (
+    <AssistantCitationSource
+      messageId={row.message.id}
+      itemKey={row.id}
+      request={ctx.citationRequest}
+      listRef={ctx.listRef}
+      quotable={false}
+    >
+      <UserMessageRow row={row} />
+    </AssistantCitationSource>
+  );
+}
+
+function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
   const item = row.projectedItem?.item;
   const modelSwitch = item?.type === "user_message" ? item.modelSwitch : undefined;
@@ -753,17 +752,25 @@ function UserTimelineRow({
     use(OwnerMessageAuthorContext) ?? gt({ context: "author of the user's own message" })`You`;
   const author = userMessage.attribution === "t3code" ? "T3 Code" : ownerAuthor;
   // Messages from other agents fold to one line so the user's own messages stay easy to find.
-  const folded = userMessage.attribution === "agent";
+  // In a group chat between agents, what they write is the conversation, so it shows in full.
+  const inGroup = userMessage.attribution === "agent" && isAgentGroupPost(row.message.id);
+  const folded = userMessage.attribution === "agent" && !inGroup;
   const [expanded, setExpanded] = useState(false);
   const revealFoldRef = findRevealRef(() => setExpanded(true));
   const canOpenThreads = use(SideThreadsOpenContext);
   const senderTitle =
-    useThreadTitle(folded && canOpenThreads ? senderRef : null, ctx.activeThreadEnvironmentId) ||
-    sender?.title?.trim();
+    useThreadTitle(
+      (folded || inGroup) && canOpenThreads ? senderRef : null,
+      ctx.activeThreadEnvironmentId,
+    ) || sender?.title?.trim();
   const senderLabel =
     senderTitle || gt({ context: "sender of a message from another agent" })`Agent`;
   const resolvedContext = resolveUserMessageContext({ ...row.message, text: userMessage.text });
-  const body = splitUserMessageFileQuotes(resolvedContext.text, resolvedContext.records);
+  const original =
+    ctx.turnItemSource || !ctx.threadRef
+      ? { text: resolvedContext.text, references: [] }
+      : splitMessageReplies(resolvedContext.text, resolvedContext.records);
+  const body = splitUserMessageFileQuotes(original.text, resolvedContext.records);
   const annotationImages = new Map(
     resolvedContext.records.flatMap((candidate) => {
       const record = asKnownContextRecord(candidate);
@@ -806,7 +813,7 @@ function UserTimelineRow({
   const mediaOnly =
     !folded &&
     userMessage.attribution !== "guest" &&
-    resolvedContext.text.trim() === "" &&
+    original.text.trim() === "" &&
     userAudio.length === 0 &&
     unchippedFiles.length === 0 &&
     unknownAttachments.length === 0 &&
@@ -838,7 +845,7 @@ function UserTimelineRow({
     userMessage.attribution !== "guest" &&
     otherUserFiles.length > 0 &&
     regularImages.length + userVideos.length + userAudio.length + unknownAttachments.length === 0 &&
-    replaceComposerContextReferences(resolvedContext.text, (reference) =>
+    replaceComposerContextReferences(original.text, (reference) =>
       attachmentReferences.some(
         (attached) =>
           attached.contextId === reference.contextId &&
@@ -853,7 +860,7 @@ function UserTimelineRow({
     userAudio.length > 0 &&
     regularImages.length + userVideos.length + otherUserFiles.length + unknownAttachments.length ===
       0 &&
-    replaceComposerContextReferences(resolvedContext.text, (reference) =>
+    replaceComposerContextReferences(original.text, (reference) =>
       attachmentReferences.some(
         (attached) =>
           attached.contextId === reference.contextId &&
@@ -991,7 +998,13 @@ function UserTimelineRow({
           annotationImage={annotationImage}
           attachment={attachment}
           onExpandImage={(image) => {
-            const preview = buildExpandedImagePreview(userImages, image.id, copySnapshot);
+            const preview = buildExpandedImagePreview(
+              userImages,
+              image.id,
+              copySnapshot,
+              undefined,
+              ctx.activeThreadEnvironmentId,
+            );
             if (preview) onImageExpand(preview);
           }}
           onOpenFile={onFileOpen}
@@ -1067,7 +1080,13 @@ function UserTimelineRow({
                 className="block h-full w-full cursor-zoom-in"
                 aria-label={gt`Preview ${{ label: image.name }}`}
                 onClick={() => {
-                  const preview = buildExpandedImagePreview(regularImages, image.id, copySnapshot);
+                  const preview = buildExpandedImagePreview(
+                    regularImages,
+                    image.id,
+                    copySnapshot,
+                    undefined,
+                    ctx.activeThreadEnvironmentId,
+                  );
                   if (!preview) return;
                   ctx.onImageExpand(preview);
                 }}
@@ -1179,7 +1198,7 @@ function UserTimelineRow({
     </div>
   );
   const footerActions =
-    !folded || expanded ? (
+    (!folded || expanded) && !inGroup ? (
       <div
         className={cn(
           "flex justify-end",
@@ -1193,9 +1212,32 @@ function UserTimelineRow({
     ) : null;
   return (
     <div
-      className="group @container flex flex-col items-end gap-1"
+      className={cn("group @container flex flex-col gap-1", inGroup ? "items-start" : "items-end")}
       data-user-message-attribution={folded ? "agent" : undefined}
     >
+      {inGroup ? (
+        <p className="ms-1 flex items-baseline gap-1.5 text-xs text-muted-foreground">
+          <button
+            type="button"
+            className="font-medium hover:text-foreground"
+            disabled={senderRef === null || !canOpenThreads}
+            onClick={() =>
+              senderRef !== null && ctx.onOpenThread(senderRef.threadId, senderRef.environmentId)
+            }
+          >
+            {senderLabel}
+          </button>
+          <time dateTime={row.message.createdAt} className="tabular-nums">
+            {formatDayAwareTimestamp(
+              row.message.createdAt,
+              ctx.timestampFormat,
+              undefined,
+              undefined,
+              m,
+            )}
+          </time>
+        </p>
+      ) : null}
       {userMessage.attribution === "t3code" ? (
         <p
           className="me-1 text-2xs text-muted-foreground/70"
@@ -1211,6 +1253,7 @@ function UserTimelineRow({
         </div>
       ) : null}
       <UserMessageDeliveryMarker row={row} />
+      <ReplyReferences messageId={row.message.id} quotes={original.references} right={!inGroup} />
       {mediaAboveText ? (
         <div className="flex max-w-[80%] justify-end">
           {/* The heading leads the media so screen readers reach it before the images. */}
@@ -1232,6 +1275,7 @@ function UserTimelineRow({
         </div>
       ) : null}
       <div
+        data-message-bubble
         className={cn(
           "relative min-w-0 max-w-[80%] rounded-2xl text-message-foreground",
           (mediaAboveText || filesAboveText || row.groupedWithPrevious) && "rounded-tr-md",
@@ -1251,7 +1295,7 @@ function UserTimelineRow({
         {/* Outside the fold so a collapsed message still has a heading to navigate to. */}
         {mediaAboveText || filesAboveText ? null : (
           <MessageAuthorHeading>
-            {folded
+            {folded || inGroup
               ? senderLabel
               : userMessage.guestName === undefined
                 ? author
@@ -1413,7 +1457,7 @@ function UserTimelineRow({
                     renderContextReference={renderContextReference}
                     skills={ctx.skills}
                     markdownCwd={ctx.markdownCwd}
-                    collapsible={!folded}
+                    collapsible={!folded && !inGroup}
                   />
                 </div>
               )}
@@ -1449,6 +1493,7 @@ const ACTIONS_REVEAL_CLASS_NAME =
 
 function UserMessageDeliveryMarker({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const gt = useGT();
+  const isCaptain = use(CaptainTimelineContext);
   const intent = row.message.inputIntent;
   const delivery = resolveUserMessageDelivery({
     intent,
@@ -1466,7 +1511,10 @@ function UserMessageDeliveryMarker({ row }: { row: Extract<TimelineRow, { kind: 
   ) : cancelled ? (
     <span className="text-destructive">{gt({ context: "steer status" })`Cancelled`}</span>
   ) : null;
-  if (!delivery.isSteer) return <div className={className}>{problem}</div>;
+  // A captain takes every message at once, so how one reached it is not worth a label.
+  if (!delivery.isSteer || (isCaptain && problem === null)) {
+    return problem === null ? null : <div className={className}>{problem}</div>;
+  }
   return (
     <SharedTooltipTrigger
       render={<div className={className} data-user-message-intent={intent} />}

@@ -18,7 +18,7 @@ import {
 } from "@t3tools/contracts/chatAttachment";
 import type {
   ComposerContextRecord,
-  EnvironmentContextRecord,
+  DestinationContextRecord,
   ResponseContextRecord,
   ThreadContextRecord,
 } from "@t3tools/contracts/composerContext";
@@ -40,6 +40,7 @@ import {
   type ComposerFileAttachment,
   type ComposerImageAttachment,
   type ComposerThreadTarget,
+  composerTargetKey,
 } from "../../composerDraftStore";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
@@ -56,6 +57,7 @@ import {
 } from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import { readFileAsDataUrl } from "../../lib/imageCompression";
 import type { TerminalContextDraft } from "../../lib/terminalContext";
+import { closeReply } from "../../lib/placeReply";
 import type { ComposerSubmissionIntent } from "../../composer-logic";
 import type { ReviewCommentContext } from "../../reviewCommentContext";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
@@ -99,7 +101,7 @@ interface QueuedRunEditContent {
   readonly reviewComments: ReadonlyArray<ReviewCommentContext>;
   readonly previewAnnotations: ReadonlyArray<PreviewAnnotationPayload>;
   readonly threadContexts: ReadonlyArray<ThreadContextRecord>;
-  readonly environmentContexts: ReadonlyArray<EnvironmentContextRecord>;
+  readonly environmentContexts: ReadonlyArray<DestinationContextRecord>;
   readonly replyTo?: ResponseContextRecord | null;
 }
 
@@ -241,6 +243,8 @@ export function useQueuedRunEdit(input: {
   readonly routeThreadRef: ScopedThreadRef;
   readonly currentRouteThreadKeyRef: { readonly current: string | null };
   readonly threadDraftTarget: ComposerThreadTarget;
+  /** An opened message is answered in the composer, and the edit waits behind it. */
+  readonly isAnswering: boolean;
   readonly activeThreadId: ThreadId | null;
   readonly serverProjection: Pick<ThreadStructure, "thread" | "runs" | "messages"> | null;
   readonly openQuestionCount: number;
@@ -253,6 +257,7 @@ export function useQueuedRunEdit(input: {
     routeThreadRef,
     currentRouteThreadKeyRef,
     threadDraftTarget,
+    isAnswering,
     activeThreadId,
     serverProjection,
     openQuestionCount,
@@ -264,7 +269,7 @@ export function useQueuedRunEdit(input: {
   const cancelQueuedRun = useAtomCommand(threadEnvironment.cancelQueuedRun);
   const editKey = scopedThreadKey(routeThreadRef);
   const storedEdit = useAtomValue(queuedRunEdits.atom)[editKey] ?? null;
-  const editing = activeThreadId === null ? null : storedEdit;
+  const editing = activeThreadId === null || isAnswering ? null : storedEdit;
   const isSaving = useAtomValue(queuedRunEdits.savingAtom)[editKey] === true;
   const draftTarget =
     editing === null ? threadDraftTarget : queuedRunEditDraftId(routeThreadRef, editing.runId);
@@ -351,8 +356,14 @@ export function useQueuedRunEdit(input: {
       (queuedRunEdits.get(editKey) !== null || !composerDraftHasUserContent(savedDraft))
     )
       return;
+    if (!resume) {
+      closeReply();
+      // An edit that waited behind the answer shows first, also when another one was asked for:
+      // beginning that one drops what the user has changed here, which they could not see.
+      if (isAnswering && storedEdit !== null) return focusComposerSoon();
+    }
     // Only Save or Cancel ends an edit; opening another would drop what was typed.
-    if (editing !== null && editing.runId !== request.runId) return;
+    if (storedEdit !== null && storedEdit.runId !== request.runId) return;
     const sentText = stripAttachmentOnlyBootstrapPrompt(request.text);
     const message = serverProjection?.messages.find((message) => message.id === request.messageId);
     const context = message?.context;
@@ -704,7 +715,10 @@ export function useQueuedRunEdit(input: {
     if (changedAfterSave) return;
     releaseDraftAttachments(newAttachments);
     clearEditDraft(editing.runId);
-    if (currentRouteThreadKeyRef.current === editKey) {
+    if (
+      currentRouteThreadKeyRef.current === editKey &&
+      composerRef.current?.getAttachmentTargetKey() === composerTargetKey(draftTarget)
+    ) {
       promptRef.current = "";
       composerRef.current?.resetCursorState();
     }

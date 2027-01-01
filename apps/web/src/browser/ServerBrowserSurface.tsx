@@ -43,6 +43,7 @@ import { toastManager } from "~/components/ui/toast";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { useStableCallback } from "~/hooks/useStableCallback";
+import { UserHoldBar } from "./UserHoldBar";
 import { cn } from "~/lib/utils";
 import { refreshPreviewStreamAccess, usePreviewStreamAccess } from "~/state/previewStream";
 import { observeResize } from "~/lib/observeResize";
@@ -209,6 +210,8 @@ export function ServerBrowserSurface(props: {
   readonly onPopup?: (tabId: string) => void;
   readonly className?: string;
   readonly pdfUrl?: string | null;
+  /** A step only the user may do, such as a sign-in. Agents cannot see the tab until Done. */
+  readonly userHold?: { readonly site: string; readonly reason: string } | undefined;
   readonly ref?: Ref<ServerBrowserHandle>;
 }) {
   const {
@@ -226,8 +229,10 @@ export function ServerBrowserSurface(props: {
     onPopup,
     className,
     pdfUrl = null,
+    userHold,
     ref,
   } = props;
+  const holdsForUser = userHold !== undefined;
   const gt = useGT();
   const resolve = useMessages();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -563,6 +568,7 @@ export function ServerBrowserSurface(props: {
         maxWidth: cap.width,
         maxHeight: cap.height,
         paused: getDocumentHidden(),
+        userHold: holdsForUser,
       },
       {
         onFrame: (jpeg) => {
@@ -677,6 +683,7 @@ export function ServerBrowserSurface(props: {
     clearInput,
     environmentId,
     followSize,
+    holdsForUser,
     hostSetup,
     tabId,
     threadId,
@@ -995,10 +1002,14 @@ export function ServerBrowserSurface(props: {
           controlPosition === "bottom" ? "order-last border-t" : "border-b",
         )}
       >
-        <span role="status" className="text-xs text-muted-foreground">
-          {previewStreamControlLabel(control, resolve)}
-        </span>
-        {control?.canOperate ? (
+        {userHold ? (
+          <UserHoldBar hold={userHold} control={control} onInput={send} />
+        ) : (
+          <span role="status" className="text-xs text-muted-foreground">
+            {previewStreamControlLabel(control, resolve)}
+          </span>
+        )}
+        {!userHold && control?.canOperate ? (
           <Button
             variant="outline"
             size="xs"

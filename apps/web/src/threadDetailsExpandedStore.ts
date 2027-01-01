@@ -1,6 +1,5 @@
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import { useSyncExternalStore } from "react";
 
 import { createMemoryStorage } from "./lib/storage";
 
@@ -67,20 +66,6 @@ function writeKey(key: string, expanded: boolean): void {
   notifyKey(key);
 }
 
-function subscribeKey(key: string | null, listener: () => void): () => void {
-  if (key === null) return () => {};
-  let listeners = listenersByKey.get(key);
-  if (!listeners) {
-    listeners = new Set();
-    listenersByKey.set(key, listeners);
-  }
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-    if (listeners.size === 0) listenersByKey.delete(key);
-  };
-}
-
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   const handleStorage = (event: StorageEvent) => {
     if (event.key === null) {
@@ -96,18 +81,6 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
   };
   window.addEventListener("storage", handleStorage);
   import.meta.hot?.dispose(() => window.removeEventListener("storage", handleStorage));
-}
-
-export function useThreadDetailsExpanded(
-  ref: ScopedThreadRef | null,
-  section: ThreadDetailsExpandableSection,
-): boolean {
-  const key = ref === null ? null : storageKey(ref, section);
-  return useSyncExternalStore(
-    (onStoreChange) => subscribeKey(key, onStoreChange),
-    () => (key === null ? false : readKey(key)),
-    () => false,
-  );
 }
 
 export function readThreadDetailsExpanded(

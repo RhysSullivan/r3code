@@ -4,7 +4,6 @@ import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/mod
 import type { AssetResource } from "@t3tools/contracts/assets";
 import type { RunId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import type {
-  OrchestrationV2Checkpoint,
   OrchestrationV2ExecutionNode,
   OrchestrationV2PlanArtifact,
   OrchestrationV2ProjectedTurnItem,
@@ -29,6 +28,7 @@ import {
   homeWidgetIdFromToolItem,
   htmlRenderFromToolItem,
   mcpAppFromToolItem,
+  sentMessageExtrasFromToolItem,
   sentMessageFromToolItem,
 } from "@t3tools/shared/toolOutput";
 import {
@@ -36,7 +36,6 @@ import {
   providerErrorPresentation,
   workEntryIndicatesToolFailure,
 } from "@t3tools/client-runtime/work-log/presentation";
-import type { ThreadCheckpointSummary } from "@t3tools/client-runtime/state/thread-checkpoints";
 import type { ThreadHistoryGapSeam } from "@t3tools/client-runtime/state/threads";
 import type {
   ThreadPendingApproval,
@@ -55,7 +54,6 @@ import {
   type ChatMessage,
   type ProposedPlan,
   type SessionPhase,
-  type TurnDiffSummary,
 } from "./types";
 import type { MessageResolver } from "./i18n/messages";
 import * as DateTime from "effect/DateTime";
@@ -144,6 +142,8 @@ export type TimelineEntry = (
       readonly createdAt: string;
       readonly runId: RunId | null;
       readonly text: string;
+      /** The page it shows under its text. */
+      readonly htmlRender?: HtmlRenderReference;
     }
   | {
       readonly id: string;
@@ -744,6 +744,8 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
         ? sentMessageFromToolItem(item)
         : undefined;
     if (sentMessage !== undefined) {
+      const { htmlRender: shownPage } =
+        item.type === "dynamic_tool" ? sentMessageExtrasFromToolItem(item) : {};
       entries.push({
         id: item.id,
         kind: "sent-message",
@@ -751,6 +753,7 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
         historyOrdinal: item.ordinal,
         runId: item.runId,
         text: sentMessage,
+        ...(shownPage === undefined ? {} : { htmlRender: shownPage }),
         ...attemptMetadata,
       });
       continue;
@@ -848,7 +851,11 @@ export function selectMessageImageResources(
   }
   return attachmentIds.size === 0
     ? EMPTY_IMAGE_RESOURCES
-    : Array.from(attachmentIds, (attachmentId) => ({ _tag: "attachment", attachmentId }));
+    : Array.from(attachmentIds, (attachmentId) => ({
+        _tag: "attachment",
+        attachmentId,
+        scaled: true,
+      }));
 }
 
 export function selectHandoffImageResources(
@@ -865,7 +872,11 @@ export function selectHandoffImageResources(
   }
   return attachmentIds.size === 0
     ? EMPTY_IMAGE_RESOURCES
-    : Array.from(attachmentIds, (attachmentId) => ({ _tag: "attachment", attachmentId }));
+    : Array.from(attachmentIds, (attachmentId) => ({
+        _tag: "attachment",
+        attachmentId,
+        scaled: true,
+      }));
 }
 
 export function createMessageAttachmentPreviewProjector() {
@@ -1155,22 +1166,18 @@ export function deriveTimelineEntriesFromVisibleTurnItemsWithState(
   };
 }
 
-// Run ordinals keep increasing after a rewind; only visible local runs define predecessors.
+// Run ordinals keep increasing after a rewind. A predecessor is a local run that is still in the
+// thread, also one that a captain's chat leaves out.
 export function deriveRevertTurnCountByUserMessageId(input: {
   readonly timelineEntries: ReadonlyArray<TimelineEntry>;
-  readonly checkpoints: ReadonlyArray<ThreadCheckpointSummary>;
   readonly historyGaps?: ReadonlyArray<ThreadHistoryGapSeam> | undefined;
   readonly threadStartCheckpointAvailable: boolean;
-  readonly availableRevertTurnCounts?: ReadonlyMap<RunId | null, number> | undefined;
+  readonly availableRevertTurnCounts: ReadonlyMap<RunId | null, number>;
   readonly unsettledRunId?: RunId | null;
 }): Map<ChatMessage["id"], number> {
-  const turnCountByRunId =
-    input.availableRevertTurnCounts ??
-    new Map(
-      input.checkpoints
-        .filter(isRewindableCheckpoint)
-        .map((checkpoint) => [checkpoint.runId, checkpoint.checkpointTurnCount]),
-    );
+  const revertTurnCounts = [...input.availableRevertTurnCounts.values()];
+  const shownRunIds: RunId[] = [];
+  const edits: Array<{ messageId: ChatMessage["id"]; runId: RunId; target: number }> = [];
   const targetByRunId = new Map<RunId, number | undefined>();
   const byUserMessageId = new Map<ChatMessage["id"], number>();
   const historyGaps = input.historyGaps ?? [];
@@ -1200,15 +1207,16 @@ export function deriveRevertTurnCountByUserMessageId(input: {
           : null;
     if (runId == null) continue;
     if (!targetByRunId.has(runId)) {
+      shownRunIds.push(runId);
       targetByRunId.set(
         runId,
         previousRunId === null
           ? nextGap === 0 &&
             input.threadStartCheckpointAvailable &&
-            (input.availableRevertTurnCounts?.has(null) ?? true)
+            input.availableRevertTurnCounts.has(null)
             ? 0
             : undefined
-          : turnCountByRunId.get(previousRunId),
+          : input.availableRevertTurnCounts.get(previousRunId),
       );
       previousRunId = runId;
     }
@@ -1217,15 +1225,25 @@ export function deriveRevertTurnCountByUserMessageId(input: {
     if (message.role !== "user" || message.runId === input.unsettledRunId) continue;
     if (message.inputIntent !== "turn_start" && message.inputIntent !== "queued_turn") continue;
     const target = targetByRunId.get(runId);
-    if (target !== undefined) byUserMessageId.set(message.id, target);
+    if (target !== undefined) edits.push({ messageId: message.id, runId, target });
+  }
+  // A captain's chat leaves out the turns its threads started, and an edit must not undo them. So it
+  // goes back to the turn right before the message, shown or not.
+  for (const { messageId, runId, target } of edits) {
+    const own = input.availableRevertTurnCounts.get(runId);
+    const next = shownRunIds
+      .slice(shownRunIds.indexOf(runId) + 1)
+      .map((id) => input.availableRevertTurnCounts.get(id))
+      .find((count) => count !== undefined);
+    const before = Math.max(
+      target,
+      ...revertTurnCounts.filter((count) => count < (own ?? next ?? Infinity)),
+    );
+    // A turn that never started has no place of its own among the ones left out.
+    if (own === undefined && before !== target) continue;
+    byUserMessageId.set(messageId, before);
   }
   return byUserMessageId;
-}
-
-// A missing or failed snapshot (no git, a side chat, a capture error) still pins a
-// conversation position; only restoring files needs a ready one.
-function isRewindableCheckpoint(checkpoint: Pick<OrchestrationV2Checkpoint, "status">) {
-  return checkpoint.status !== "stale";
 }
 
 export function derivePhase(runtime: ThreadStructureRuntime | null): SessionPhase {
@@ -1250,5 +1268,3 @@ export function deriveCanInterruptRunningThread(
     (derivePhase(runtime) === "running" || threadRuntimeHasInterruptibleRun(runtime))
   );
 }
-
-export type { TurnDiffSummary };

@@ -17,6 +17,7 @@ import type {
 } from "@t3tools/contracts/ipc";
 import type { AdvertisedEndpoint } from "@t3tools/contracts/remoteAccess";
 import type { ServerDirectEndpoint } from "@t3tools/contracts/server";
+import { withCurrentProductName } from "@t3tools/shared/productName";
 import {
   getDesktopUpdateDownloadedVersion,
   resolveDesktopUpdateButtonAction,
@@ -271,5 +272,7 @@ export function describeConnectDeviceClient(
   const bits = [client?.label, client?.os, client?.browser, client?.ipAddress].filter(
     (value): value is string => typeof value === "string" && value.length > 0,
   );
-  return bits.length > 0 ? [...new Set(bits)].join(" · ") : resolve(msg("Unknown device"));
+  return bits.length > 0
+    ? withCurrentProductName([...new Set(bits)].join(" · "))
+    : resolve(msg("Unknown device"));
 }

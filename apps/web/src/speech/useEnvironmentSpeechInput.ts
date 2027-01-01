@@ -157,17 +157,36 @@ type HookInput = {
 };
 
 /**
- * Dictation audio leaves this device only for the environment the person chose, and the
- * recording is abandoned the moment that choice changes or its connection drops. Apple Speech
- * ("device") and `localDefaultEnvironmentId`, the environment on this same machine, keep audio
- * on the device; the latter becomes a grant only on a mic press.
+ * Audio leaves this device only for the environment the person chose. Apple Speech ("device") and
+ * `localDefaultEnvironmentId`, granted on a mic press, keep it here. A chosen environment without
+ * dictation gives way to Apple Speech, or else counts as no choice; one out of reach stays chosen.
  */
 export function useVoiceTranscriptionDestination() {
   const gt = useGT();
   const hydrated = useClientSettingsHydrated();
-  const choice = useAudioChoice();
-  const grant = choice === "off" ? null : choice;
+  const savedChoice = useAudioChoice();
+  const savedEnvironmentId =
+    savedChoice !== null && savedChoice !== "off" && savedChoice.destination.kind === "environment"
+      ? savedChoice.destination.environmentId
+      : null;
+  const unsupportedLabel = useAtomValue(
+    savedEnvironmentId === null
+      ? NULL_PRESENTATION_ATOM
+      : environmentPresentations.presentationAtom(savedEnvironmentId),
+    (presentation) =>
+      presentation?.serverConfig &&
+      presentation.serverConfig.environment.capabilities.voiceTranscription !== true
+        ? presentation.entry.target.label
+        : null,
+  );
   const appleSpeechAvailable = useAppleSpeechLocales().length > 0;
+  const choice: typeof savedChoice =
+    unsupportedLabel === null || savedChoice === null || savedChoice === "off"
+      ? savedChoice
+      : appleSpeechAvailable
+        ? { id: savedChoice.id, destination: { kind: "device" } }
+        : null;
+  const grant = choice === "off" ? null : choice;
   const device = hydrated && grant?.destination.kind === "device";
   const environmentId =
     hydrated && grant && grant.destination.kind !== "device"
@@ -208,6 +227,8 @@ export function useVoiceTranscriptionDestination() {
   );
   return {
     ...(hydrated && choice === null ? { offerFirstRunSetup: true } : {}),
+    // Names the chosen environment that has no dictation, while nothing takes its place.
+    ...(hydrated && choice === null && unsupportedLabel !== null ? { unsupportedLabel } : {}),
     ...(hydrated && choice === null && primaryIsClientHost && primaryTranscribes
       ? { localDefaultEnvironmentId: primaryEnvironmentId }
       : {}),

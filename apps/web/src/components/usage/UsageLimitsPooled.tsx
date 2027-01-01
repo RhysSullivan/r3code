@@ -1,8 +1,8 @@
+import { usagePlans } from "@t3tools/client-runtime/state/usage-plans";
 import {
   CHATGPT_USAGE_URL,
   collectHttpQuotaSources,
   collectLimitAccounts,
-  collectLimitPools,
   displayLimitWindows,
   type LimitAccount,
   type LimitPool,
@@ -39,7 +39,6 @@ import {
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { providerClients } from "../settings/providerDriverMeta";
-import { RedactedSensitiveText } from "../settings/RedactedSensitiveText";
 import { Button } from "../ui/button";
 import { OpenAI } from "../Icons";
 import { Alert, AlertTitle } from "../ui/alert";
@@ -198,15 +197,6 @@ function SegmentPopover({
             {account.displayName ?? providerClients.get(account.driver)?.label ?? account.driver}
           </span>
         </span>
-        {account.email ? (
-          <RedactedSensitiveText
-            value={account.email}
-            ariaLabel={gt`Toggle account email visibility`}
-            revealTooltip={gt`Click to reveal email`}
-            hideTooltip={gt`Click to hide email`}
-            className="w-fit"
-          />
-        ) : null}
       </div>
       <dl className="flex flex-col gap-1 border-t border-border/60 pt-2.5">
         {account.plan ? (
@@ -801,6 +791,7 @@ function ExternalUsageInfo({ link }: { readonly link: ExternalUsageLink }) {
 }
 
 function PoolSection({
+  detail,
   pool,
   now,
   links,
@@ -808,6 +799,7 @@ function PoolSection({
   readonly pool: LimitPool;
   readonly now: number;
   readonly links: readonly ExternalUsageLink[];
+  readonly detail: string;
 }) {
   const color = barColor(pool.driver);
   const label = providerClients.get(pool.driver)?.label ?? String(pool.driver);
@@ -830,6 +822,7 @@ function PoolSection({
           <ExternalUsageInfo key={`${link.driver}:${link.url}`} link={link} />
         ))}
       </div>
+      <p className="whitespace-pre-line text-xs leading-relaxed text-muted-foreground">{detail}</p>
       {windows.map((window) => {
         const details =
           pool.driver === "cursor" ? cursorUsageWindowDetails(window.id, pool, m) : undefined;
@@ -860,9 +853,11 @@ export function UsageLimitsPooled({
   const m = useMessages();
   const [segmentPopover] = useState(() => PopoverCreateHandle<SegmentPayload>());
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
-  const pools = collectLimitPools(collectLimitAccounts(presentations), now);
+
+  const plans = usagePlans(presentations, now, showUsed);
+  const pools = plans.pools;
   const quotaSources = collectHttpQuotaSources(presentations);
-  const notices = collectLimitNotices(presentations, m);
+  const notices = [...plans.warnings, ...collectLimitNotices(presentations, m)];
   const externalLinks = collectExternalUsageLinks(presentations, m);
   const unplacedLinks = externalLinks.filter(
     (link) => !pools.some((pool) => pool.driver === link.driver),
@@ -872,11 +867,31 @@ export function UsageLimitsPooled({
       {pools.length === 0 &&
       notices.length === 0 &&
       externalLinks.length === 0 &&
+      plans.sections.length === 0 &&
       quotaSources.length === 0 ? (
         <p className="text-sm text-muted-foreground">
           <T>No provider on the selected environments reports subscription limits.</T>
         </p>
       ) : null}
+      {plans.sections.map((section) => (
+        <section key={section.title} className="space-y-2">
+          <h2 className="text-sm font-medium">{section.title}</h2>
+          <div className="divide-y divide-border/60 rounded-lg border border-border/60 px-4">
+            {section.rows.map((row) => (
+              <div
+                key={row.title + row.detail}
+                className="grid grid-cols-[1fr_auto] items-baseline gap-x-3 gap-y-1 py-2.5 text-sm tabular-nums"
+              >
+                <span>{row.title}</span>
+                <strong className="font-medium">{row.value}</strong>
+                <p className="col-span-2 text-xs leading-relaxed text-muted-foreground">
+                  {row.detail}
+                </p>
+              </div>
+            ))}
+          </div>
+        </section>
+      ))}
       <SegmentPopoverContext value={segmentPopover}>
         {pools.map((pool) => (
           <Fragment key={pool.driver}>
@@ -884,6 +899,7 @@ export function UsageLimitsPooled({
               pool={pool}
               now={now}
               links={externalLinks.filter((link) => link.driver === pool.driver)}
+              detail={plans.details(pool)}
             />
           </Fragment>
         ))}

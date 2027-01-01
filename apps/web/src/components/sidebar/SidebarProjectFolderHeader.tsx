@@ -27,7 +27,7 @@ const FOLDER_DOT_CLASS_NAME = {
 } as const;
 
 const FOLDER_DOT_LABEL = {
-  attention: msg({ context: "project folder status, read after its name" })`, needs you`,
+  attention: msg({ context: "project folder status, read after its name" })`, waiting`,
   failed: msg({ context: "project folder status, read after its name" })`, failed`,
   unread: msg({ context: "project folder status, read after its name" })`, done`,
   working: msg({ context: "project folder status, read after its name" })`, working`,

@@ -1,3 +1,4 @@
+import { ReplyReferences } from "./ReplyReferences";
 import { htmlRenderCitation } from "@t3tools/client-runtime/html-render-citation";
 import { ReadAloudButton, toastReadAloudError } from "./ReadAloudButton";
 import {
@@ -7,7 +8,8 @@ import {
   readAloudHighlightRoot,
 } from "../../speech/readAloudHighlight";
 import { shouldPreserveAssistantLineBreaks } from "@t3tools/shared/assistantInsights";
-import { MessageId, type TurnItemId } from "@t3tools/contracts/baseSchemas";
+import type { HtmlRenderReference } from "@t3tools/shared/htmlRender";
+import { MessageId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
 import {
   agentDelegateWorktrees,
@@ -15,7 +17,7 @@ import {
   agentWorkingDirectories,
 } from "@t3tools/client-runtime/workspace-basename-lookup";
 import { T, useGT, useMessages } from "gt-react";
-import { use, useState } from "react";
+import { type ReactNode, use, useState } from "react";
 import { type ChatMessage } from "../../types";
 import ChatMarkdown from "../ChatMarkdown";
 import { GitForkIcon, LayoutGridIcon, ReplyIcon } from "lucide-react";
@@ -32,13 +34,19 @@ import { McpAppFrame } from "./McpAppFrame";
 import { readResponseSubagents, useAssistantMessageText } from "../../state/entities";
 import { MessageCopyButton } from "./MessageCopyButton";
 import { AssistantCitationSource } from "./AssistantCitationSource";
+import { MessageNeedMark } from "../activity/NeedMark";
+import { CaptainMessageThreads } from "./CaptainMessageThreads";
 import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
 import { cn } from "~/lib/utils";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
 import { readEnvironmentThreadsWithFamily, readThreadTurnItems } from "../../state/entities";
 import { useV2ItemSupport } from "../../state/v2ItemSupport";
 import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
-import { MESSAGE_HEADING_LEVEL, MessageAuthorHeading } from "./TimelineRowParts";
+import {
+  MESSAGE_HEADING_LEVEL,
+  MessageAuthorHeading,
+  CaptainTimelineContext,
+} from "./TimelineRowParts";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
@@ -58,6 +66,8 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
     <>
       <div className="relative min-w-0 px-1 py-0.5">
         <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
+        <ReplyReferences messageId={row.message.id} />
+        <MessageNeedMark threadRef={ctx.threadRef ?? null} messageId={row.message.id} />
         <div
           data-thread-find-text="true"
           ref={readAloudHighlightRoot(readAloudId)}
@@ -120,6 +130,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
             />
           </AssistantCitationSource>
         </div>
+        <CaptainMessageThreads anchor={row.message.id} />
         {!row.showAssistantMeta &&
         !row.assistantMetaBelow &&
         row.projectedItem?.item.status === "interrupted" ? (
@@ -168,10 +179,13 @@ export function SentMessageTimelineRow({
   row: Extract<TimelineRow, { kind: "sent-message" }>;
 }) {
   const ctx = use(TimelineRowCtx);
+  const isReply = use(CaptainTimelineContext);
 
   return (
-    <div className="min-w-0 px-1 py-0.5">
+    <div className={cn("min-w-0 px-1 py-0.5", isReply && "group/assistant pb-2.5")}>
       <MessageAuthorHeading>T3 Code</MessageAuthorHeading>
+      <ReplyReferences messageId={row.id} />
+      <MessageNeedMark threadRef={ctx.threadRef ?? null} messageId={row.id} />
       {/* Sent messages have no message id; citations name their turn item instead. */}
       <AssistantCitationSource
         messageId={MessageId.make(row.id)}
@@ -179,20 +193,95 @@ export function SentMessageTimelineRow({
         itemKey={row.id}
         request={ctx.citationRequest}
         listRef={ctx.listRef}
+        textInFrame={row.htmlRender !== undefined}
       >
-        <ChatMarkdown
-          text={row.text}
-          previewMarkdownFences
-          cwd={ctx.markdownCwd}
-          threadRef={ctx.threadRef ?? undefined}
-          lineBreaks={shouldPreserveAssistantLineBreaks(row.text)}
-          skills={ctx.skills}
-          headingLevelOffset={MESSAGE_HEADING_LEVEL}
-          onUseArtifactTemplate={ctx.onUseArtifactTemplate}
-          onRunShellCommand={ctx.onRunShellCommand}
-          onImageExpand={ctx.onImageExpand}
-        />
+        <div data-thread-find-text="true">
+          <ChatMarkdown
+            text={row.text}
+            renderInsights={isReply}
+            previewMarkdownFences
+            cwd={ctx.markdownCwd}
+            threadRef={ctx.threadRef ?? undefined}
+            lineBreaks={shouldPreserveAssistantLineBreaks(row.text)}
+            skills={ctx.skills}
+            headingLevelOffset={MESSAGE_HEADING_LEVEL}
+            onUseArtifactTemplate={ctx.onUseArtifactTemplate}
+            onRunShellCommand={ctx.onRunShellCommand}
+            onImageExpand={ctx.onImageExpand}
+          />
+        </div>
+        {row.htmlRender === undefined ? null : (
+          // Undoes the message's own inset, so the page is as wide as one in a row of its own.
+          <div className="-mx-1 mt-3">
+            <TimelineHtmlRender
+              rowId={row.id}
+              createdAt={row.createdAt}
+              htmlRender={row.htmlRender}
+            />
+          </div>
+        )}
       </AssistantCitationSource>
+      <CaptainMessageThreads anchor={row.id} />
+      {isReply ? (
+        <AssistantMessageMeta
+          className="mt-1.5"
+          message={{
+            id: MessageId.make(row.id),
+            role: "assistant",
+            text: row.text,
+            runId: null,
+            streaming: false,
+            createdAt: row.createdAt,
+            updatedAt: row.createdAt,
+          }}
+          replyItemId={TurnItemId.make(row.id)}
+          showCopyButton
+          copyStreaming={false}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+/** A page in the timeline: a row of its own, or below the words of a sent message. */
+function TimelineHtmlRender({
+  rowId,
+  createdAt,
+  htmlRender,
+  children,
+}: {
+  readonly rowId: string;
+  readonly createdAt: string;
+  readonly htmlRender: HtmlRenderReference;
+  readonly children?: ReactNode;
+}) {
+  const ctx = use(TimelineRowCtx);
+  const { threadRef } = ctx;
+  const selectionAction = (action: typeof ctx.onCiteAssistantText) =>
+    threadRef && action
+      ? (text: string, sourceAnchor?: AssistantCitationSourceAnchor) =>
+          action(htmlRenderCitation(threadRef, rowId, text), sourceAnchor)
+      : undefined;
+
+  if (ctx.renderHtmlRender) {
+    return (
+      <div className="min-w-0 px-1">
+        {ctx.renderHtmlRender({ kind: "html-render", id: rowId, createdAt, htmlRender })}
+      </div>
+    );
+  }
+  return (
+    <div className="html-preview-lane relative min-w-0 px-1">
+      <HtmlRenderFrame
+        onCite={selectionAction(ctx.onCiteAssistantText)}
+        onAskInSideChat={selectionAction(ctx.onAskAssistantTextInSideChat)}
+        key={htmlRender.attachmentId}
+        environmentId={ctx.activeThreadEnvironmentId}
+        htmlRender={htmlRender}
+        threadRef={threadRef ?? undefined}
+        onFullscreenChange={(fullscreen) => ctx.onAppFullscreenChange(rowId, fullscreen)}
+      />
+      {children}
     </div>
   );
 }
@@ -269,6 +358,7 @@ export function AssistantMetaTimelineRow({
 function AssistantMessageMeta({
   className,
   projectedItem,
+  replyItemId: ownReplyItemId,
   message,
   showCopyButton,
   copyStreaming,
@@ -276,6 +366,7 @@ function AssistantMessageMeta({
 }: {
   className?: string;
   projectedItem?: Extract<TimelineRow, { kind: "message" }>["projectedItem"];
+  replyItemId?: TurnItemId | undefined;
   message: ChatMessage;
   showCopyButton: boolean;
   copyStreaming: boolean;
@@ -283,9 +374,11 @@ function AssistantMessageMeta({
 }) {
   const ctx = use(TimelineRowCtx);
   const m = useMessages();
+  const replyItemId = ownReplyItemId ?? projectedItem?.sourceItemId;
 
   return (
     <div
+      data-message-meta
       className={cn(
         "flex items-center gap-2 text-xs tabular-nums transition-opacity duration-200",
         alwaysVisible
@@ -305,8 +398,8 @@ function AssistantMessageMeta({
       {projectedItem?.item.type === "assistant_message" ? (
         <AssistantForkButton projectedItem={projectedItem} />
       ) : null}
-      {!message.streaming && projectedItem ? (
-        <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
+      {!message.streaming && replyItemId !== undefined ? (
+        <AssistantReplyButton message={message} itemId={replyItemId} />
       ) : null}
       {!copyStreaming && message.text?.trim() && (
         <ReadAloudButton
@@ -442,50 +535,30 @@ export function HtmlRenderTimelineRow({
 }) {
   const ctx = use(TimelineRowCtx);
   const active = use(ThreadFindTimelineContext)?.activeFindMatch?.entryId === row.id;
-  const { onAppFullscreenChange } = ctx;
-  const onFullscreenChange = (fullscreen: boolean) => onAppFullscreenChange(row.id, fullscreen);
-  const { threadRef } = ctx;
-  const selectionAction = (action: typeof ctx.onCiteAssistantText) =>
-    threadRef && action
-      ? (text: string, sourceAnchor?: AssistantCitationSourceAnchor) =>
-          action(htmlRenderCitation(threadRef, row.id, text), sourceAnchor)
-      : undefined;
 
-  if (ctx.renderHtmlRender) {
-    return <div className="min-w-0 px-1">{ctx.renderHtmlRender(row)}</div>;
-  }
   return (
-    <div className="html-preview-lane relative min-w-0 px-1">
-      <AssistantCitationSource
-        messageId={MessageId.make(row.id)}
-        itemKey={row.id}
-        {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
-        request={ctx.citationRequest}
-        listRef={ctx.listRef}
-        textInFrame
-      >
-        <HtmlRenderFrame
-          onCite={selectionAction(ctx.onCiteAssistantText)}
-          onAskInSideChat={selectionAction(ctx.onAskAssistantTextInSideChat)}
-          key={row.htmlRender.attachmentId}
-          environmentId={ctx.activeThreadEnvironmentId}
-          htmlRender={row.htmlRender}
-          threadRef={ctx.threadRef ?? undefined}
-          onFullscreenChange={onFullscreenChange}
+    <AssistantCitationSource
+      messageId={MessageId.make(row.id)}
+      itemKey={row.id}
+      {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
+      request={ctx.citationRequest}
+      listRef={ctx.listRef}
+      textInFrame
+    >
+      <TimelineHtmlRender rowId={row.id} createdAt={row.createdAt} htmlRender={row.htmlRender}>
+        {/* The highlight observer needs a data-thread-find-text node to notice this row mounting. */}
+        <span
+          aria-hidden
+          data-thread-find-text
+          data-thread-find-visual
+          className={cn(
+            "pointer-events-none absolute inset-0 rounded-md",
+            active &&
+              "outline-2 outline-(color:--app-theme-search-match-active-background,oklch(0.774202_0.151946_74.331))",
+          )}
         />
-      </AssistantCitationSource>
-      {/* The highlight observer needs a data-thread-find-text node to notice this row mounting. */}
-      <span
-        aria-hidden
-        data-thread-find-text
-        data-thread-find-visual
-        className={cn(
-          "pointer-events-none absolute inset-0 rounded-md",
-          active &&
-            "outline-2 outline-(color:--app-theme-search-match-active-background,oklch(0.774202_0.151946_74.331))",
-        )}
-      />
-    </div>
+      </TimelineHtmlRender>
+    </AssistantCitationSource>
   );
 }
 

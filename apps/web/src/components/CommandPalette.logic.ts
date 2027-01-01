@@ -228,6 +228,8 @@ export interface CommandPaletteItem {
   readonly title: ReactNode;
   /** The title as plain text, for searching, when `title` is styled. */
   readonly searchTitle?: string;
+  /** What it was called before. It is found by that name as well as by the new one. */
+  readonly formerTitle?: string;
   /** The start of a string `title` that is laid out apart from the name after it. */
   readonly titlePrefix?: string;
   readonly description?: ReactNode;
@@ -603,6 +605,11 @@ function scorePaletteItem(
       ? [name, ...item.searchTerms]
       : item.searchTerms;
   const match = scoreSearchTerms(normalizedQuery, terms, options);
+  const former =
+    item.formerTitle === undefined
+      ? null
+      : scoreSearchTerms(normalizedQuery, [item.formerTitle], options);
+  if (former !== null && former.quality > (match?.quality ?? 0)) return { ...former, ranges: [] };
   return match && (item.title === terms[0] ? match : { ...match, ranges: [] });
 }
 

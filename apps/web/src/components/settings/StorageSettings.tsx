@@ -192,7 +192,7 @@ function RetentionControl({
   return (
     <div
       ref={row}
-      className="flex items-center gap-3"
+      className="flex min-w-0 items-center gap-3"
       onBlur={(event) => {
         if (event.currentTarget.contains(event.relatedTarget)) return;
         const untouched = enabling === "draft";
@@ -231,7 +231,7 @@ function RetentionControl({
           max={3650}
           step={1}
           size="sm"
-          className="w-auto"
+          className="w-auto min-w-0"
           onValueChange={(next, { reason }) => {
             setDraft(next);
             if (reason === "input-paste") setEdited(true);

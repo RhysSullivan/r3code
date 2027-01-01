@@ -89,14 +89,14 @@ export function StatBlock({
   const gt = useGT();
   return (
     <div className="min-w-0 border-border/60 px-4 py-3 sm:px-5">
-      <div className="flex min-w-0 items-center gap-1.5 text-2xs font-medium uppercase tracking-widest text-muted-foreground/70">
+      <div className="flex min-w-0 items-center gap-1.5 text-2xs font-medium uppercase tracking-wide text-muted-foreground/70 sm:tracking-widest">
         <span className="min-w-0 truncate">{label}</span>
         {tooltip ? (
           <SharedTooltipTrigger
             render={
               <button
                 type="button"
-                className="cursor-pointer inline-flex size-3.5 shrink-0 items-center justify-center rounded-sm text-muted-foreground/60 hover:text-foreground"
+                className="relative cursor-pointer inline-flex size-3.5 shrink-0 items-center justify-center rounded-sm text-muted-foreground/60 hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:-inset-3.5"
                 aria-label={gt`${{ label }} details`}
               >
                 <InfoIcon className="size-3" />

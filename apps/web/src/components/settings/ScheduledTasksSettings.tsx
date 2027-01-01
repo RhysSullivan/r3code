@@ -1,4 +1,5 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { shownScheduledRunStatus } from "@t3tools/client-runtime/scheduled-task-script-use";
 import { managedCapabilityDenial } from "@t3tools/client-runtime/contract-labels";
 import { useAtomValue } from "@effect/atom-react";
 import { connectionStatusTitle } from "@t3tools/client-runtime/connection";
@@ -49,7 +50,6 @@ import {
   MAX_WEBHOOK_DELIVERY_AGE_MINUTES,
   MAX_WEBHOOK_FILTERS,
   MIN_SCHEDULED_TASK_INTERVAL_MS,
-  reportedScheduledRunStatus,
   scheduledTaskThreadMode,
 } from "@t3tools/contracts/scheduledTask";
 import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
@@ -105,7 +105,7 @@ import { requestConfirmDialog } from "../../confirmDialog";
 import { webhookAddress } from "@t3tools/client-runtime/webhook-address";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
-import { ScheduledRelativeLabel } from "./ScheduledRelativeLabel";
+import { ScheduledRelativeLabel, ScheduledTaskState } from "./ScheduledRelativeLabel";
 import {
   useEnvironment,
   useEnvironmentHttpBaseUrl,
@@ -988,7 +988,7 @@ function ScheduledTaskRow({
   const [busy, setBusy] = useState(false);
   const [deliveriesOpen, setDeliveriesOpen] = useState(false);
   const isWebhook = task.schedule.type === "webhook";
-  const runStatus = reportedScheduledRunStatus(task);
+  const runStatus = shownScheduledRunStatus(task);
   const toggle = useAtomCommand(serverEnvironment.setScheduledTaskEnabled, {
     label: "scheduled task enabled",
   });
@@ -1085,7 +1085,7 @@ function ScheduledTaskRow({
               </T>
             </span>
           ) : null}
-          {task.lastRunError ? <span className="text-destructive">{task.lastRunError}</span> : null}
+          <ScheduledTaskState task={task} />
         </div>
       }
       control={

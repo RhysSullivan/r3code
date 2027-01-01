@@ -2,6 +2,8 @@ import {
   effectiveSnoozed,
   type ThreadSnoozeShell,
 } from "@t3tools/client-runtime/state/thread-settled";
+import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
+import { backgroundWorkNeedsUserAction } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 
 export type ThreadNotificationKind = "input" | "completion";
 
@@ -10,6 +12,8 @@ export interface ThreadNotificationObservation {
   readonly attention: string | null;
   /** The pending request's id, when it has one; null whenever attention is. */
   readonly requestId: string | null;
+  /** When the latest news came beside that request. Newer news alerts again. */
+  readonly newsAt?: string | undefined;
   /** The thread is idle and its latest run completed. */
   readonly settled: boolean;
   /** When the latest run completed, if it did. */
@@ -17,6 +21,24 @@ export interface ThreadNotificationObservation {
   /** The latest run answers a background-work progress wake, like a Monitor line. */
   readonly backgroundWake: boolean;
 }
+
+/**
+ * What stands for a notification that its agent waits at, which alerts once, however many turns come
+ * before the user answers. Null when it waits for more.
+ */
+export const waitingNotificationId = ({
+  userNotification: sent,
+  pendingRuntimeRequest,
+  pendingBackgroundTasks,
+}: Pick<
+  OrchestrationV2ThreadShell,
+  "userNotification" | "pendingRuntimeRequest" | "pendingBackgroundTasks"
+>): string | null =>
+  sent?.waits === true &&
+  pendingRuntimeRequest === null &&
+  !backgroundWorkNeedsUserAction(pendingBackgroundTasks ?? [])
+    ? `${sent.id}:${sent.at}`
+    : null;
 
 /** Matches the push relay's completion confirmation: a final wake can start right after a progress wake. */
 export const RELEASED_COMPLETION_GRACE_MS = 5_000;
@@ -61,8 +83,9 @@ export function createThreadNotificationGate<Key>(
     clearTimeout(releases.get(key)?.timer);
     releases.delete(key);
   };
-  // Attention keys with a request id seen since the thread last stopped needing attention.
-  const attended = new Map<Key, Set<string>>();
+  // Attention keys with a request id seen since the thread last stopped needing attention, each with
+  // its latest news. Once that is settled, older news is the latest again, and was told already.
+  const attended = new Map<Key, Map<string, string>>();
   const attend = (
     key: Key,
     prior: ThreadNotificationObservation | undefined,
@@ -73,10 +96,12 @@ export function createThreadNotificationGate<Key>(
       return false;
     }
     if (next.requestId === null) return next.attention !== prior?.attention;
-    const seen = attended.get(key);
-    if (seen?.has(next.attention)) return false;
-    if (seen) seen.add(next.attention);
-    else attended.set(key, new Set([next.attention]));
+    const seen = attended.get(key) ?? new Map<string, string>();
+    attended.set(key, seen);
+    const known = seen.get(next.attention);
+    const { newsAt = "" } = next;
+    if (known !== undefined && newsAt <= known) return false;
+    seen.set(next.attention, newsAt);
     return true;
   };
   return {

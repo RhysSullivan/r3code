@@ -11,6 +11,7 @@ import {
 import {
   bulkHideModels,
   describeModelCapabilities,
+  FOLD_ROWS,
   foldProviderModels,
   type ListedModel,
   listProviderModels,
@@ -31,6 +32,7 @@ import { Switch } from "../ui/switch";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { CustomModelEditor } from "./CustomModelEditor";
 import { SettingsSection } from "./settingsLayout";
+import { LoadOnScroll } from "../LoadOnScroll";
 
 const UNDO_TOAST_MS = 10_000;
 const NO_SLUGS: ReadonlySet<string> = new Set();
@@ -90,7 +92,7 @@ export function ProviderModelsSection({
   const addFormRef = useRef<HTMLDivElement>(null);
   const addButtonRef = useRef<HTMLButtonElement>(null);
   const [isBulkSaving, setIsBulkSaving] = useState(false);
-  const [showAll, setShowAll] = useState(false);
+  const [listed, setListed] = useState(FOLD_ROWS);
   // A row that was just moved or unstarred stays on screen even if it lands below the fold.
   const [keptSlugs, setKeptSlugs] = useState(NO_SLUGS);
   // A row toggled on its own keeps its placement until a bulk toggle or remount regroups the list.
@@ -111,9 +113,7 @@ export function ProviderModelsSection({
     filtering: isFiltering,
   } = listing;
   const bulk = bulkHideModels(listing);
-  const folded = foldProviderModels(shown, keptSlugs);
-  const canFold = folded.length < shown.length;
-  const visibleRows = showAll ? shown : folded;
+  const visibleRows = foldProviderModels(shown, keptSlugs, listed);
   const positions = new Map(rows.map((row, index) => [row, index]));
 
   // An added model lands in a later commit, so each commit looks for the pending row.
@@ -501,20 +501,8 @@ export function ProviderModelsSection({
           })}
         </div>
 
-        {canFold ? (
-          <Button
-            size="sm"
-            variant="outline"
-            className="w-full"
-            aria-expanded={showAll}
-            onClick={() => setShowAll(!showAll)}
-          >
-            {showAll
-              ? gt`Show less`
-              : isFiltering
-                ? gt`Show all ${{ count: shown.length }} matches`
-                : gt`Show all ${{ count: shown.length }} models`}
-          </Button>
+        {visibleRows.length < shown.length ? (
+          <LoadOnScroll page={listed} onLoad={() => setListed(listed + FOLD_ROWS)} />
         ) : null}
       </div>
     </SettingsSection>
@@ -576,13 +564,17 @@ const ProviderModelRow = memo(function ProviderModelRow({
   return (
     <div
       data-model-slug={model.slug}
-      className="group/model flex min-h-8 items-center gap-1 @min-[28rem]/models:gap-2 rounded-md px-2 py-0.5 transition-colors hover:bg-muted/30 pointer-coarse:min-h-11"
+      className="group/model flex min-h-8 items-center gap-1 @min-[28rem]/models:gap-2 @max-[28rem]/models:flex-wrap @max-[28rem]/models:justify-end rounded-md px-2 py-0.5 transition-colors hover:bg-muted/30 pointer-coarse:min-h-11"
     >
       <SharedTooltipTrigger
         render={
           <span
             tabIndex={0}
-            className="flex min-w-0 flex-1 flex-col rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring @min-[28rem]/models:flex-row @min-[28rem]/models:items-baseline @min-[28rem]/models:gap-2"
+            className={cn(
+              "flex min-w-0 flex-1 flex-col rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring @min-[28rem]/models:flex-row @min-[28rem]/models:items-baseline @min-[28rem]/models:gap-2",
+              // Its badge and menu leave a narrow row too little width for a typed model ID.
+              model.isCustom && "@max-[28rem]/models:basis-full",
+            )}
           />
         }
         label={<span className="select-all">{model.slug}</span>}

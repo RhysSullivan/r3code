@@ -24,6 +24,8 @@ export type AttachmentUploadState =
       readonly reason: string;
       /** `reason` as a `msg()`, so the composer shows it in the current language. */
       readonly reasonMessage?: string | Msg;
+      /** The server has no room for it, which trying again won't change. The composer says so. */
+      readonly noRoom?: true;
       /** Retry/release deletes this id; never use a persisted draft attachment id. */
       readonly attachmentId?: string;
       readonly previous?: ReadyAttachmentUpload;

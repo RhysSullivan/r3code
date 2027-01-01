@@ -1,4 +1,5 @@
 import {
+  FolderIcon,
   PanelBottomIcon,
   PanelRightIcon,
   SquareMenuIcon,
@@ -33,6 +34,11 @@ export interface PanelLayoutControlsProps {
   threadPanelPresentation: ThreadPanelPresentation;
   threadPanelPopoverHandle?: ReturnType<typeof PopoverCreateHandle>;
   threadPanelShortcutLabel: string | null;
+  /** Whether the thread panel shows the chat's project. Null for a chat without one. */
+  projectPanelOpen?: boolean | null;
+  onToggleProjectPanel?: () => void;
+  /** Runs when the popover's own trigger opens it, so it shows the details and not the project. */
+  onShowThreadDetails?: () => void;
   rightPanelAvailable: boolean;
   rightPanelOpen: boolean;
   rightPanelShortcutLabel: string | null;
@@ -53,6 +59,9 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
   threadPanelPresentation,
   threadPanelPopoverHandle,
   threadPanelShortcutLabel,
+  projectPanelOpen = null,
+  onToggleProjectPanel,
+  onShowThreadDetails,
   rightPanelAvailable,
   rightPanelOpen,
   rightPanelShortcutLabel,
@@ -64,11 +73,14 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
   const gt = useGT();
   const ownerDocument = useOwnerWindow().document;
   const closeFromPanelByPointer = useRef(false);
+  // With the project in the popover, this button puts the details back instead of closing it.
+  const threadPanelTriggersPopover =
+    threadPanelPresentation === "popover" && projectPanelOpen !== true;
   const threadPanelToggle = (
     <Toggle
       className="relative shrink-0 [-webkit-app-region:no-drag]"
-      pressed={threadPanelOpen}
-      onPressedChange={threadPanelPresentation === "popover" ? undefined : onToggleThreadPanel}
+      pressed={threadPanelOpen && projectPanelOpen !== true}
+      onPressedChange={threadPanelTriggersPopover ? onShowThreadDetails : onToggleThreadPanel}
       aria-label={gt`Toggle thread details panel`}
       variant="ghost"
       size="sm"
@@ -78,7 +90,13 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
   );
   const threadPanelControl = (
     <SharedTooltipTrigger
-      render={<span className="flex shrink-0" data-thread-panel-toggle />}
+      render={
+        <span
+          className="flex shrink-0"
+          data-thread-panel-toggle
+          data-thread-panel-switch={projectPanelOpen === true ? "" : undefined}
+        />
+      }
       label={
         threadPanelShortcutLabel
           ? gt`Toggle thread details (${{ shortcut: threadPanelShortcutLabel }})`
@@ -86,7 +104,7 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
       }
       side="bottom"
     >
-      {threadPanelPresentation === "popover" ? (
+      {threadPanelTriggersPopover ? (
         <PopoverTrigger handle={threadPanelPopoverHandle} render={threadPanelToggle} />
       ) : (
         threadPanelToggle
@@ -99,6 +117,24 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
       className="flex h-full shrink-0 items-center gap-1 [-webkit-app-region:no-drag]"
       data-panel-layout-controls
     >
+      {showThreadPanelControl && projectPanelOpen !== null ? (
+        <SharedTooltipTrigger
+          render={<span className="flex shrink-0" data-thread-panel-switch />}
+          label={gt`Toggle project`}
+          side="bottom"
+        >
+          <Toggle
+            className="shrink-0 [-webkit-app-region:no-drag]"
+            pressed={projectPanelOpen}
+            onPressedChange={onToggleProjectPanel}
+            aria-label={gt`Toggle project panel`}
+            variant="ghost"
+            size="sm"
+          >
+            <FolderIcon className="size-4" />
+          </Toggle>
+        </SharedTooltipTrigger>
+      ) : null}
       {showThreadPanelControl ? threadPanelControl : null}
       {showTerminalControl ? (
         <SharedTooltipTrigger

@@ -10,12 +10,10 @@ import type {
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { AnyRouter } from "@tanstack/react-router";
 
-import { hasPendingKeys } from "./components/chat/pendingKeys";
-import { countPreparingComposerImages } from "./components/chat/preparingComposerImages";
 import { sortScopedProjectsForSidebar } from "./components/Sidebar.logic";
-import { composerDraftHasUserContent, useComposerDraftStore } from "./composerDraftStore";
+import { useComposerDraftStore } from "./composerDraftStore";
 import { getClientSettings } from "./hooks/useSettings";
-import { readNewThreadProject } from "./lib/newThreadProject";
+import { isDraftEmpty, readNewThreadProject } from "./lib/newThreadProject";
 import { appAtomRegistry } from "./rpc/atomRegistry";
 import { readProjects, readThreadShell, readVisibleThreadShells } from "./state/entities";
 import { readEnvironment, readPrimaryEnvironmentId } from "./state/environments";
@@ -62,7 +60,7 @@ export function isHomeDraftOpen(router: AnyRouter): boolean {
   });
   if (homeProject === null) return false;
   const project = readNewThreadProject(homeProject);
-  const { getComposerDraft, getDraftSessionByLogicalProjectKey } = useComposerDraftStore.getState();
+  const { getDraftSessionByLogicalProjectKey } = useComposerDraftStore.getState();
   const draft = getDraftSessionByLogicalProjectKey(
     deriveLogicalProjectKeyFromSettings(
       project,
@@ -76,8 +74,6 @@ export function isHomeDraftOpen(router: AnyRouter): boolean {
     draft.projectId === project.id &&
     draft.promotedTo == null &&
     readThreadShell(scopeThreadRef(draft.environmentId, draft.threadId)) === null &&
-    !hasPendingKeys(target.draftId) &&
-    countPreparingComposerImages(target.draftId) === 0 &&
-    !composerDraftHasUserContent(getComposerDraft(target.draftId))
+    isDraftEmpty(target.draftId)
   );
 }

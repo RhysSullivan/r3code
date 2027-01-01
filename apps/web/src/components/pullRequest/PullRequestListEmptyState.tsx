@@ -4,6 +4,7 @@ import { part, plural, T, useGT, Var } from "gt-react";
 import { PlusIcon, SearchIcon } from "lucide-react";
 
 import { openCommandPalette } from "../../commandPaletteBus";
+import { LoadOnScroll } from "../LoadOnScroll";
 import { Button } from "../ui/button";
 import { PullRequestListGhost } from "./PullRequestGhosts";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty";
@@ -59,6 +60,7 @@ export function PullRequestListEmptyState({
   hasProjects,
   canLoadMore,
   loadingMore,
+  nextPage,
   refreshing,
   onClearQuery,
   onLoadMore,
@@ -71,6 +73,8 @@ export function PullRequestListEmptyState({
   hasProjects: boolean;
   canLoadMore: boolean;
   loadingMore: boolean;
+  /** Names the page `onLoadMore` reads, for `LoadOnScroll`. */
+  nextPage: string;
   refreshing: boolean;
   onClearQuery: () => void;
   onLoadMore: () => void;
@@ -78,10 +82,8 @@ export function PullRequestListEmptyState({
 }) {
   const gt = useGT();
   const shownQuery = shortQuery(query);
-  const loadMoreButton = canLoadMore ? (
-    <Button size="sm" variant="outline" disabled={loadingMore} onClick={onLoadMore}>
-      {loadingMore ? gt`Loading...` : gt`Load more pull requests`}
-    </Button>
+  const moreOnScroll = canLoadMore ? (
+    <LoadOnScroll page={nextPage} loading={loadingMore} onLoad={onLoadMore} />
   ) : null;
   if (!hasProjects) {
     return (
@@ -147,8 +149,8 @@ export function PullRequestListEmptyState({
             {listError === undefined ? (
               canLoadMore ? (
                 <T>
-                  Nothing loaded so far matches it. Load more pull requests to search older ones, or
-                  try fewer words.
+                  Nothing loaded so far matches it. Scroll to search older pull requests, or try
+                  fewer words.
                 </T>
               ) : (
                 <T>
@@ -162,7 +164,6 @@ export function PullRequestListEmptyState({
           </EmptyDescription>
         </EmptyHeader>
         <div className="flex flex-wrap justify-center gap-2">
-          {loadMoreButton}
           <Button size="sm" variant="outline" onClick={onClearQuery}>
             <SearchIcon className="size-3.5" />
             <T>Clear search</T>
@@ -172,6 +173,7 @@ export function PullRequestListEmptyState({
             {refreshing ? gt`Checking...` : gt`Check again`}
           </Button>
         </div>
+        {moreOnScroll}
       </Empty>
     );
   }
@@ -195,12 +197,12 @@ export function PullRequestListEmptyState({
         </EmptyDescription>
       </EmptyHeader>
       <div className="flex flex-wrap justify-center gap-2">
-        {loadMoreButton}
         <Button size="sm" variant="outline" disabled={refreshing} onClick={onRefresh}>
           <RefreshIcon size="sm" refreshing={refreshing} />
           {refreshing ? gt`Checking...` : gt`Check again`}
         </Button>
       </div>
+      {moreOnScroll}
     </Empty>
   );
 }

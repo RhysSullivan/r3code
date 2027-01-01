@@ -3,7 +3,6 @@ import { turnItemDetailRevision } from "@t3tools/client-runtime/work-log/item-de
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import {
   trimAsciiWhitespace,
-  type RunId,
   type ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
@@ -13,7 +12,6 @@ import { persist } from "zustand/middleware";
 
 import { withNewFilesFolded } from "./lib/diffCollapse";
 import { createTabMergedStorage } from "./lib/storage";
-import { randomUUID } from "./lib/utils";
 
 export interface ToolCallDiffTarget {
   readonly threadId: ThreadId;
@@ -25,28 +23,22 @@ export type DiffPanelSelection =
   | ({ kind: "tool-call" } & ToolCallDiffTarget)
   | { kind: "branch"; baseRef: string | null }
   | { kind: "unstaged" }
-  /** Follows the thread's newest turn, falling back to the branch while it has none. */
-  | { kind: "latest-turn" }
-  | { kind: "commit"; sha: string; baseRef: string | null }
-  | {
-      kind: "turn";
-      turnId: RunId;
-      /** From the thread's folder, so a tracked repository's file carries that repository's folder. */
-      filePath: string | null;
-      /** Unique per reveal, across browser tabs too; selections saved by older versions hold a number. */
-      revealRequestId: number | string;
-      /** A turn diff section key to narrow to; absent shows every repository. */
-      repository?: string;
-    };
+  | { kind: "commit"; sha: string; baseRef: string | null };
 
 /** The scope picked last in the panel's menu; threads without their own pick open on it. */
-export type DiffPanelDefaultScope = "branch" | "unstaged" | "latest-turn";
+export type DiffPanelDefaultScope = "branch" | "unstaged";
 
 const DEFAULT_SELECTIONS: Record<DiffPanelDefaultScope, DiffPanelSelection> = {
   branch: { kind: "branch", baseRef: null },
   unstaged: { kind: "unstaged" },
-  "latest-turn": { kind: "latest-turn" },
 };
+
+const SELECTION_KINDS: ReadonlySet<string> = new Set<DiffPanelSelection["kind"]>([
+  "tool-call",
+  "branch",
+  "unstaged",
+  "commit",
+]);
 
 interface DiffPanelStoreState {
   byThreadKey: Record<string, DiffPanelSelection>;
@@ -68,12 +60,9 @@ interface DiffPanelStoreState {
     repositoryPath?: string | null,
   ) => void;
   selectToolCall: (ref: ScopedThreadRef, target: ToolCallDiffTarget) => void;
-  selectTurn: (ref: ScopedThreadRef, turnId: RunId, filePath?: string) => void;
-  selectTurnRepository: (ref: ScopedThreadRef, turnId: RunId, repository: string | null) => void;
   /** Records the checkout the commit came from; null is the thread's folder. */
   selectCommit: (ref: ScopedThreadRef, sha: string, repositoryPath: string | null) => void;
   selectGitRepository: (ref: ScopedThreadRef, repositoryPath: string | null) => void;
-  reconcileTurnSelection: (ref: ScopedThreadRef, availableTurnIds: ReadonlyArray<RunId>) => void;
   removeThread: (ref: ScopedThreadRef) => void;
 }
 
@@ -115,8 +104,9 @@ function withScope(
     byThreadKey: {
       ...state.byThreadKey,
       [threadKey]:
+        // A default saved by an older version can name a scope that is gone.
         // A pending commit link uses selection identity to notice even a return to the same scope.
-        scope === "branch" ? { kind: "branch" as const, baseRef } : { kind: scope },
+        scope === "unstaged" ? { kind: "unstaged" as const } : { kind: "branch" as const, baseRef },
     },
     branchBaseRefByThreadKey: { ...state.branchBaseRefByThreadKey, [threadKey]: baseRef },
     gitRepositoryPathByThreadKey: switching
@@ -138,7 +128,7 @@ function setThread(
 
 export const useDiffPanelStore = create<DiffPanelStoreState>()(
   persist(
-    (set, get) => ({
+    (set) => ({
       byThreadKey: {},
       defaultScope: "branch",
       branchBaseRefByThreadKey: {},
@@ -181,47 +171,6 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
             [scopedThreadKey(ref)]: { kind: "tool-call", ...target },
           },
         })),
-      selectTurn: (ref, turnId, filePath) =>
-        setThread(ref, (state) => {
-          const threadKey = scopedThreadKey(ref);
-          const previous = state.byThreadKey[threadKey];
-          // Git reports paths with their edge whitespace; only a blank one means no file.
-          const requestedPath = filePath !== undefined && filePath.trim() !== "" ? filePath : null;
-          return {
-            byThreadKey: {
-              ...state.byThreadKey,
-              [threadKey]: {
-                kind: "turn",
-                turnId,
-                filePath: requestedPath,
-                revealRequestId: randomUUID(),
-                // A requested file may sit outside the repository the view was narrowed to.
-                ...(requestedPath === null &&
-                previous?.kind === "turn" &&
-                previous.repository !== undefined
-                  ? { repository: previous.repository }
-                  : {}),
-              },
-            },
-          };
-        }),
-      selectTurnRepository: (ref, turnId, repository) =>
-        setThread(ref, (state) => {
-          const threadKey = scopedThreadKey(ref);
-          const previous = state.byThreadKey[threadKey];
-          return {
-            byThreadKey: {
-              ...state.byThreadKey,
-              [threadKey]: {
-                kind: "turn",
-                turnId,
-                filePath: null,
-                revealRequestId: previous?.kind === "turn" ? previous.revealRequestId : 0,
-                ...(repository === null ? {} : { repository }),
-              },
-            },
-          };
-        }),
       selectCommit: (ref, sha, repositoryPath) =>
         setThread(ref, (state) => {
           const threadKey = scopedThreadKey(ref);
@@ -247,23 +196,6 @@ export const useDiffPanelStore = create<DiffPanelStoreState>()(
             repositoryPath,
           ),
         })),
-      reconcileTurnSelection: (ref, availableTurnIds) => {
-        const state = get();
-        const threadKey = scopedThreadKey(ref);
-        const previous = state.byThreadKey[threadKey];
-        const latestTurnId = availableTurnIds[0];
-        if (previous?.kind !== "turn" || availableTurnIds.includes(previous.turnId)) return;
-        if (latestTurnId === undefined) {
-          setThread(ref, () => withScope(state, ref, state.defaultScope));
-          return;
-        }
-        setThread(ref, () => ({
-          byThreadKey: {
-            ...state.byThreadKey,
-            [threadKey]: { ...previous, turnId: latestTurnId },
-          },
-        }));
-      },
       removeThread: (ref) =>
         setThread(ref, (state) => {
           const threadKey = scopedThreadKey(ref);
@@ -300,9 +232,6 @@ interface DiffPanelSessionStoreState {
   collapsedFileKeysByScopeKey: Record<string, ReadonlySet<string>>;
   // Every file present at a fold change; a file outside it starts folded as the default says.
   knownFileKeysByScopeKey: Record<string, ReadonlySet<string>>;
-  /** The last file reveal each scope finished, so a remounted panel does not repeat it. */
-  revealedFileRequestByScopeKey: Record<string, string>;
-  rememberRevealedFile: (scopeKey: string, requestKey: string) => void;
   updateCollapsedFileKeys: (
     scopeKey: string,
     fileKeys: ReadonlyArray<string>,
@@ -319,19 +248,6 @@ interface DiffPanelSessionStoreState {
 export const useDiffPanelSessionStore = create<DiffPanelSessionStoreState>()((set) => ({
   collapsedFileKeysByScopeKey: {},
   knownFileKeysByScopeKey: {},
-  revealedFileRequestByScopeKey: {},
-  rememberRevealedFile: (scopeKey, requestKey) =>
-    set((state) => {
-      if (state.revealedFileRequestByScopeKey[scopeKey] === requestKey) return state;
-      const { [scopeKey]: _previous, ...others } = state.revealedFileRequestByScopeKey;
-      const entries = { ...others, [scopeKey]: requestKey };
-      const keys = Object.keys(entries);
-      const oldestScopeKey = keys.at(0);
-      if (keys.length > 128 && oldestScopeKey !== undefined) {
-        delete entries[oldestScopeKey];
-      }
-      return { revealedFileRequestByScopeKey: entries };
-    }),
   updateCollapsedFileKeys: (scopeKey, fileKeys, defaults, update) =>
     set((state) => {
       const current = withNewFilesFolded(
@@ -359,8 +275,9 @@ export function selectThreadDiffPanelSelection(
   ref: ScopedThreadRef | null | undefined,
 ): DiffPanelSelection {
   const fallback = DEFAULT_SELECTIONS[state.defaultScope] ?? DEFAULT_SELECTIONS.branch;
-  if (!ref) return fallback;
-  return state.byThreadKey[scopedThreadKey(ref)] ?? fallback;
+  const selection = ref ? state.byThreadKey[scopedThreadKey(ref)] : undefined;
+  // Older versions saved turns, which have no diff of their own any more.
+  return selection !== undefined && SELECTION_KINDS.has(selection.kind) ? selection : fallback;
 }
 
 export function selectThreadBranchBaseRef(

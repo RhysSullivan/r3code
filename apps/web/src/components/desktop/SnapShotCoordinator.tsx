@@ -17,6 +17,8 @@ import {
   type DraftId,
   type PersistedComposerImageAttachment,
   useComposerDraftStore,
+  openReplyDraftOf,
+  type ReplyDraftRef,
 } from "../../composerDraftStore";
 import {
   LAST_USED_PROJECT_STORAGE_KEY,
@@ -48,7 +50,7 @@ import {
   updateSnapShotAnimationSource,
   waitForSnapShotAnimationDestination,
 } from "../../lib/snapShotAnimation";
-import { resizeSnapShotSource } from "../../lib/snapShotSource";
+import { resizeSnapShotSource } from "@t3tools/shared/snapShotSource";
 import { playSnapShotSound } from "../../lib/snapShotSound";
 import { dispatchSnapShotComposerFocus, getDesktopSnapShotBridge } from "../../lib/desktopSnapShot";
 import {
@@ -90,14 +92,20 @@ function resolveExistingSnapShotTarget(
 
 // Pin absence too: a later question must never claim an earlier capture.
 export function resolveSnapShotAttachmentTarget(
-  pins: Map<string, DraftId | null>,
+  pins: Map<string, DraftId | ReplyDraftRef | null>,
   id: string,
   target: CaptureTarget,
 ): CaptureTarget {
   const open = typeof target === "string" ? null : openQuestionAttachmentDraft(target);
-  if (!pins.has(id)) pins.set(id, open?.draftId ?? null);
+  const drafts = useComposerDraftStore.getState();
+  if (!pins.has(id)) {
+    const reply = typeof target === "string" ? null : openReplyDraftOf(drafts, target);
+    pins.set(id, open?.draftId ?? reply);
+  }
   const pinned = pins.get(id);
-  return pinned && pinned === open?.draftId ? pinned : target;
+  if (typeof pinned === "string") return pinned === open?.draftId ? pinned : target;
+  // A reply that was sent meanwhile is gone, and the capture goes to the chat's own draft.
+  return pinned && drafts.getComposerDraft(pinned) !== null ? pinned : target;
 }
 
 const NEXT_PAINT_FALLBACK_MS = 100;
@@ -269,7 +277,7 @@ async function deliverSnapShotAddition(
 
 function useSnapShotCaptureState() {
   const captureTargetsRef = useRef(new Map<string, Promise<CaptureTarget | null>>());
-  const questionPinsRef = useRef(new Map<string, DraftId | null>());
+  const questionPinsRef = useRef(new Map<string, DraftId | ReplyDraftRef | null>());
   const targetResolutionRef = useRef<Promise<CaptureTarget | null> | null>(null);
   const drainingRef = useRef<Promise<void> | null>(null);
   const rerunRequestedRef = useRef(false);

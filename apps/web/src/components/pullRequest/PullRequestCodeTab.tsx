@@ -213,7 +213,8 @@ const NO_PATHS: ReadonlyArray<string> = [];
 
 type ReviewAnnotation = DiffLineAnnotation<ReviewAnnotationGroup>;
 
-const COMMIT_PAGE_SIZE = 10;
+/** Our fork: the menu lists every commit, so upstream's "Show more" item never appears. */
+const COMMIT_PAGE_SIZE = Infinity;
 
 const PULL_REQUEST_FILE_TREE_STORAGE_KEY = "t3code.pullRequestFileTreeOpen";
 
@@ -2250,8 +2251,9 @@ function PullRequestCodeTab({
               entries={fileTreeEntries}
               expansionKey={scopeKey}
               onSelectFile={revealFile}
+              onEndNear={canLoadNextSlice ? loadNextSlice : undefined}
               footer={
-                nextCursor === null ? null : (
+                nextCursor === null || (diffQuery.error === null && !diffQuery.isPending) ? null : (
                   <div className="shrink-0 border-t border-border/60 p-2">
                     <Button
                       type="button"
@@ -2259,13 +2261,9 @@ function PullRequestCodeTab({
                       variant="outline"
                       className="w-full"
                       disabled={diffQuery.isPending}
-                      onClick={diffQuery.error !== null ? () => diffQuery.refresh() : loadNextSlice}
+                      onClick={() => diffQuery.refresh()}
                     >
-                      {diffQuery.error !== null
-                        ? gt`Retry`
-                        : diffQuery.isPending
-                          ? gt`Loading more files...`
-                          : gt`Load more files`}
+                      {diffQuery.error !== null ? gt`Retry` : gt`Loading more files...`}
                     </Button>
                   </div>
                 )

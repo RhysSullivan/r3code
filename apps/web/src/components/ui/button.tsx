@@ -123,6 +123,9 @@ const inlineButtonVariants = cva(
     variants: {
       touchTarget: {
         padded: "pointer-coarse:min-h-11 pointer-coarse:px-1.5",
+        // Reaches past the text without moving the line it sits in.
+        overlay:
+          "relative pointer-coarse:after:absolute pointer-coarse:after:-inset-x-1.5 pointer-coarse:after:-inset-y-3.5",
       },
       tone: {
         default: "text-foreground",

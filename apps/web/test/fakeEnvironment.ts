@@ -259,6 +259,7 @@ export interface FakeThread {
   /** Makes this a thread a linked environment's agent started, delegated from that thread. */
   readonly linkOrigin?: OrchestrationV2ThreadShell["linkOrigin"];
   readonly delegatedFrom?: OrchestrationV2ThreadShell["delegatedFrom"];
+  readonly captain?: OrchestrationV2ThreadShell["captain"];
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
   readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
   readonly runtimeRequests?: OrchestrationV2ThreadProjection["runtimeRequests"];
@@ -314,6 +315,7 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
       : { pendingBackgroundTasks: thread.pendingBackgroundTasks }),
     ...(thread.linkOrigin === undefined ? {} : { linkOrigin: thread.linkOrigin }),
     ...(thread.delegatedFrom === undefined ? {} : { delegatedFrom: thread.delegatedFrom }),
+    ...(thread.captain === undefined ? {} : { captain: thread.captain }),
     lineage: {
       rootThreadId: parentOf(thread) ?? thread.id,
       parentThreadId: parentOf(thread) ?? null,
@@ -371,6 +373,7 @@ function projectionOf(thread: FakeThread): OrchestrationV2ThreadProjection {
       forkedFrom: null,
       ...(shell.linkOrigin === undefined ? {} : { linkOrigin: shell.linkOrigin }),
       ...(shell.delegatedFrom === undefined ? {} : { delegatedFrom: shell.delegatedFrom }),
+      ...(shell.captain === undefined ? {} : { captain: shell.captain }),
       createdBy: shell.createdBy,
       creationSource: shell.creationSource,
       createdAt: AT,
@@ -691,7 +694,12 @@ export function installFakeEnvironment(
   };
 }
 
-/** Answers the oldest unanswered command with the server's rejection. */
+/** Replaces every thread the environment lists, as an update from the server would. */
+export function pushThreads(fixtures: ReadonlyArray<FakeThread>): void {
+  threads = fixtures;
+  publishSnapshots();
+}
+
 /** Delivers a live event to the open thread's subscription, as the server streams one. */
 export function pushThreadEvent(event: OrchestrationV2DomainEvent): void {
   const subscriber = threadSubscribers.get(event.threadId);
@@ -700,7 +708,8 @@ export function pushThreadEvent(event: OrchestrationV2DomainEvent): void {
   Effect.runSync(Queue.offer(subscriber, { kind: "event", sequence, event }));
 }
 
-export async function rejectPendingCommand(message: string): Promise<void> {
+/** Answers the oldest unanswered command with the server's rejection. */
+export async function rejectPendingCommand(message: string, cause?: Error): Promise<void> {
   const pending = pendingDispatches.shift();
   if (!pending) throw new Error("No pending command");
   await Effect.runPromise(
@@ -710,6 +719,7 @@ export async function rejectPendingCommand(message: string): Promise<void> {
         commandId: pending.command.commandId,
         commandType: pending.command.type,
         message,
+        ...(cause ? { cause } : {}),
       }),
     ),
   );

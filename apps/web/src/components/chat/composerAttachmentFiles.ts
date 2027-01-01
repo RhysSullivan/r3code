@@ -186,6 +186,7 @@ export function composerFileAttachmentMimeType(file: Pick<File, "name" | "type">
   if (isSvgAttachment({ name: file.name, mimeType: file.type })) return "image/svg+xml";
   return (
     videoMimeType({ name: file.name, mimeType: file.type }) ??
+    imageMimeType({ name: file.name, mimeType: file.type }) ??
     (file.type || "application/octet-stream")
   );
 }
@@ -216,11 +217,15 @@ function isFileUploadedTo(
   return file.uploadedAttachmentId !== undefined && file.uploadEnvironmentId === environmentId;
 }
 
-export function isPreviewableComposerVideo(
+/** A video, or a picture that goes as a file because of its size. */
+export function isPreviewableComposerMedia(
   file: ComposerFileAttachment,
   environmentId: EnvironmentId,
 ): boolean {
-  return isVideoAttachment(file) && (file.file !== null || isFileUploadedTo(file, environmentId));
+  return (
+    (isVideoAttachment(file) || imageMimeType(file) !== null) &&
+    (file.file !== null || isFileUploadedTo(file, environmentId))
+  );
 }
 
 export function composerOtherFilesForPresentation(
@@ -229,7 +234,7 @@ export function composerOtherFilesForPresentation(
   inlineFileIds: ReadonlySet<string>,
 ): ComposerFileAttachment[] {
   return files.filter(
-    (file) => !isPreviewableComposerVideo(file, environmentId) && !inlineFileIds.has(file.id),
+    (file) => !isPreviewableComposerMedia(file, environmentId) && !inlineFileIds.has(file.id),
   );
 }
 

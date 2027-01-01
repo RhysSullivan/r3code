@@ -25,10 +25,8 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { PlusIcon } from "lucide-react";
-import { getMessages, part, plural, T, useGT, useMessages, Var } from "gt-react";
+import { getMessages, T, useGT, useMessages, Var } from "gt-react";
 import { type ReactNode, useId, useRef, useState } from "react";
-import { flushSync } from "react-dom";
-import { cn } from "../../lib/utils";
 import { textDirection } from "../../textDirection";
 
 import { requestConfirmDialog } from "~/confirmDialog";
@@ -50,6 +48,7 @@ import {
 import { useAtomCommand } from "~/state/use-atom-command";
 import { accessConfig } from "../auth/ConnectAgentSurface";
 import { ConnectionStatusDot } from "../ConnectionStatusDot";
+import { LoadOnScroll } from "../LoadOnScroll";
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
 import {
@@ -181,27 +180,7 @@ export function LinkedEnvironmentsSettings({
             />
           ))}
           {links.data.links.length > shown ? (
-            <div className={cn(ITEM_ROW_CLASSNAME, "grid")}>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={(event) => {
-                  const lastRow = event.currentTarget.parentElement?.previousElementSibling;
-                  flushSync(() => setShown(shown + LINKS_PER_PAGE));
-                  // The new rows are before the button, so without this Tab would skip them.
-                  const firstNewRow = lastRow?.nextElementSibling;
-                  if (firstNewRow instanceof HTMLElement) firstNewRow.focus();
-                }}
-              >
-                {gt`${plural(
-                  { count: links.data.links.length - shown },
-                  {
-                    one: part`Show more (${{ count: links.data.links.length - shown }} left)`,
-                    other: part`Show more (${{ count: links.data.links.length - shown }} left)`,
-                  },
-                )}`}
-              </Button>
-            </div>
+            <LoadOnScroll page={shown} onLoad={() => setShown(shown + LINKS_PER_PAGE)} />
           ) : null}
         </>
       )}

@@ -1,4 +1,6 @@
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+import { perRow } from "@t3tools/client-runtime/state/per-row";
 import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
 import { isListedThreadLineage } from "@t3tools/contracts/orchestrationV2";
 import type { AnyRouter } from "@tanstack/react-router";
@@ -31,6 +33,17 @@ function readOpenThreadKey(router: AnyRouter): string | null {
   return ref === null ? null : scopedThreadKey(ref);
 }
 
+const describeThread = perRow(
+  (thread: EnvironmentThreadShell): Omit<BackgroundThreadSnapshot, "snoozed"> => ({
+    key: scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+    title: thread.title,
+    ...resolveBackgroundThreadRequest(thread),
+    runId: thread.latestRun?.runId ?? null,
+    runStatus: resolveBackgroundThreadRunStatus(thread),
+    activeRunId: thread.runtime?.activeRunId ?? null,
+  }),
+);
+
 /** Speaks status changes for threads other than the open one, for the life of the app. */
 export function startBackgroundThreadAnnouncements(
   registry: AtomRegistry.AtomRegistry,
@@ -50,12 +63,7 @@ export function startBackgroundThreadAnnouncements(
       if (thread.archivedAt !== null || !isListedThreadLineage(thread.lineage)) continue;
       if (!liveEnvironmentIds.has(thread.environmentId)) continue;
       snapshots.push({
-        key: scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
-        title: thread.title,
-        ...resolveBackgroundThreadRequest(thread),
-        runId: thread.latestRun?.runId ?? null,
-        runStatus: resolveBackgroundThreadRunStatus(thread),
-        activeRunId: thread.runtime?.activeRunId ?? null,
+        ...describeThread(thread),
         snoozed: effectiveSnoozed(thread, { now }),
       });
     }

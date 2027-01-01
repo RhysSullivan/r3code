@@ -1,11 +1,16 @@
 import { managedRuntimeModeDenial } from "@t3tools/client-runtime/contract-labels";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { WorktreeSubmodules } from "@t3tools/contracts/environment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import {
+  BEST_WORKER_ENVIRONMENT_ID,
+  DEFAULT_SERVER_SETTINGS,
+  WORKER_ENVIRONMENT_NOTE_MAX_CHARS,
+} from "@t3tools/contracts/settings";
 import { createModelSelection, pickModelSelection } from "@t3tools/shared/model";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { useNavigate } from "@tanstack/react-router";
-import { T, useGT, useMessages } from "gt-react";
+import { msg, T, useGT, useMessages } from "gt-react";
 
 import { useClientSettings } from "../../hooks/useSettings";
 import {
@@ -18,6 +23,7 @@ import {
   useEnvironments,
 } from "../../state/environments";
 import { firstManagedDenial } from "../../state/managedPolicy";
+import { useLinkedEnvironments } from "../../state/peerLinks";
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { resolveEnvModeLabel, WORKTREE_SUBMODULES_LABELS } from "../BranchToolbar.logic";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
@@ -27,6 +33,7 @@ import { TraitsPicker } from "../chat/TraitsPicker";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { toastManager } from "../ui/toast";
 import { Switch } from "../ui/switch";
+import { Textarea } from "../ui/textarea";
 import { resolveDefaultModelSettingsPresentation } from "./ProjectDefaultsSettings.logic";
 import type { ProjectSettingsCategory } from "./ProjectSettingsPanel";
 import { ProjectSourceControlAccountRow } from "./SourceControlAccountSettings";
@@ -46,6 +53,7 @@ import {
   useUpdateScopedSettings,
 } from "./useScopedSettings";
 
+const THIS_MACHINE = "this-machine";
 const WORKTREE_SUBMODULES_OPTIONS = ["recursive", "top-level", "none"] as const;
 function isWorktreeSubmodules(value: string | null): value is WorktreeSubmodules {
   return value !== null && (WORKTREE_SUBMODULES_OPTIONS as readonly string[]).includes(value);
@@ -182,7 +190,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
       }
       control={
         selection ? (
-          <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5 @min-[32rem]/settings-row:justify-end">
             <ProviderModelPicker
               environmentId={representative?.environmentId ?? null}
               activeInstanceId={selection.instanceId}
@@ -303,7 +311,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
       }
       control={
         fallbackSelection ? (
-          <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5 @min-[32rem]/settings-row:justify-end">
             <ProviderModelPicker
               environmentId={representative?.environmentId ?? null}
               activeInstanceId={fallbackSelection.instanceId}
@@ -379,6 +387,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
           {modelRow}
           {fallbackRow}
           {workspaceRow}
+          <WorkersStartOnRow />
         </>
       ) : category === "general" ? (
         <>
@@ -457,6 +466,8 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
             }
           />
           {workspaceRow}
+          <NewThreadsStartHereRow />
+          <WorkersStartOnRow />
         </>
       ) : (
         <>
@@ -582,6 +593,254 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
         </>
       )}
     </SettingsSection>
+  );
+}
+
+/** One machine's wish, so it shows only while the settings are for one of several. */
+function NewThreadsStartHereRow() {
+  const searchableSetting = useSearchableSetting();
+  const { scope, targets } = useSettingsScope();
+  const { environments } = useEnvironments();
+  const gt = useGT();
+  const checked = useScopedSettings((settings) => settings.newThreadsStartHere);
+  const updateSettings = useUpdateScopedSettings();
+  const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
+  const isOneMachine = new Set(targets.map((target) => target.environmentId)).size === 1;
+  if (isProjectScope || !isOneMachine || (environments.length < 2 && !checked)) return null;
+  return (
+    <SettingsRow
+      serverScoped
+      settingKeys={["newThreadsStartHere"]}
+      {...searchableSetting("new-threads-start-here")}
+      description={gt`Every app connected to this machine starts new threads on it, if it has the project. A machine you pick yourself always wins. Off: each app prefers the machine it runs on.`}
+      control={
+        <Switch
+          aria-label={gt`New threads start here`}
+          checked={checked}
+          onCheckedChange={(enabled) => updateSettings({ newThreadsStartHere: enabled })}
+        />
+      }
+    />
+  );
+}
+
+/** Machines differ in what they link to, so this asks for one machine, and only where it has a link. */
+function WorkersStartOnRow() {
+  const searchableSetting = useSearchableSetting();
+  const { scope, targets } = useSettingsScope();
+  const gt = useGT();
+  const chosen = useScopedSettings((settings) => settings.workerEnvironmentId);
+  const updateSettings = useUpdateScopedSettings();
+  const mixed = useScopedSettingsMixed(["workerEnvironmentId"]);
+  const overrides = useScopedSettings((settings) => settings.projectSettingsOverrides);
+  const weights = useScopedSettings((settings) => settings.workerEnvironmentWeights);
+  const picks = new Set([
+    chosen,
+    ...Object.values(overrides).map((project) => project.workerEnvironmentId),
+  ]);
+  const picksBest = picks.has(BEST_WORKER_ENVIRONMENT_ID);
+  const paused = useScopedSettings((settings) => settings.workerEnvironmentPaused);
+  const environmentIds = new Set(targets.map((target) => target.environmentId));
+  const environmentId = environmentIds.size === 1 ? targets[0]!.environmentId : null;
+  const machines = useLinkedEnvironments(environmentId, chosen ?? undefined);
+  if (environmentId === null || (machines.size === 0 && chosen === null)) return null;
+  const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
+  const nameOf = (value: string) =>
+    value === THIS_MACHINE
+      ? gt`This machine`
+      : value === BEST_WORKER_ENVIRONMENT_ID
+        ? gt`The one with the most room`
+        : (machines.get(value as EnvironmentId) ?? gt`A machine that is no longer linked`);
+  return (
+    <SettingsRow
+      serverScoped
+      settingKeys={["workerEnvironmentId"]}
+      mixed={mixed}
+      {...searchableSetting("workers-start-on")}
+      description={
+        isProjectScope
+          ? gt`Where tasks that agents in this project delegate start, unless the agent names a machine.`
+          : gt`Where tasks that agents delegate start, unless the agent names a machine. If that machine is unreachable, they start here. Projects can override it.`
+      }
+      resetAction={
+        !isProjectScope && chosen !== null ? (
+          <SettingResetButton
+            ariaLabel={gt`Reset where workers start to this machine`}
+            onClick={() => updateSettings({ workerEnvironmentId: null })}
+          />
+        ) : null
+      }
+      control={
+        <Select
+          value={mixed ? null : (chosen ?? THIS_MACHINE)}
+          onValueChange={(value) => {
+            if (value !== null)
+              updateSettings({
+                workerEnvironmentId: value === THIS_MACHINE ? null : (value as EnvironmentId),
+              });
+          }}
+        >
+          <SelectTrigger size="sm" aria-label={gt`Workers start on`}>
+            <SelectValue>
+              {(value: string | null) =>
+                value === null
+                  ? gt({ context: "values differ across targets" })`Mixed`
+                  : nameOf(value)
+              }
+            </SelectValue>
+          </SelectTrigger>
+          <SelectPopup align="end" alignItemWithTrigger={false}>
+            <SelectItem value={THIS_MACHINE}>{nameOf(THIS_MACHINE)}</SelectItem>
+            <SelectItem value={BEST_WORKER_ENVIRONMENT_ID}>
+              {nameOf(BEST_WORKER_ENVIRONMENT_ID)}
+            </SelectItem>
+            {[...machines].map(([id, label]) => (
+              <SelectItem key={id} value={id}>
+                {label}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+      }
+    >
+      {isProjectScope || mixed ? null : (
+        <>
+          {[...machines].map(([id, label]) =>
+            paused[id] === undefined ? null : (
+              <p key={id} className="mt-3 text-sm text-warning-foreground">
+                {gt`${{ machine: label }} takes no new tasks for now: ${{ reason: paused[id] }}`}
+              </p>
+            ),
+          )}
+          {picksBest ? <WorkerMachines machines={machines} /> : null}
+          {[...machines].map(([id, label]) =>
+            picks.has(id) || (picksBest && (weights[id] ?? 0) > 0) ? (
+              <WorkerMachineNotes key={`${environmentId}:${id}`} machineId={id} label={label} />
+            ) : null,
+          )}
+        </>
+      )}
+    </SettingsRow>
+  );
+}
+
+const WORKER_PREFERENCES = [
+  { value: 0, label: msg("Not used") },
+  { value: 100, label: msg("Prefer") },
+  { value: 50, label: msg({ context: "load balancing preference" })`Normal` },
+  { value: 25, label: msg("Less often") },
+] as const;
+
+/** The linked machines the one with the most room may be; none until someone clears it. */
+function WorkerMachines({ machines }: { machines: ReadonlyMap<EnvironmentId, string> }) {
+  const gt = useGT();
+  const m = useMessages();
+  const weights = useScopedSettings((settings) => settings.workerEnvironmentWeights);
+  const updateSettings = useUpdateScopedSettings();
+  const items = WORKER_PREFERENCES.map((entry) => ({ ...entry, label: m(entry.label) }));
+  return (
+    <div className="mt-3 space-y-2">
+      <p className="text-xs text-muted-foreground">
+        <T>
+          Tasks also start on these machines, if they have the repository. This machine always takes
+          part.
+        </T>
+      </p>
+      {[...machines].map(([id, label]) => (
+        <div key={id} className="flex items-center justify-between gap-3">
+          <span dir="auto" className="min-w-0 flex-1 truncate text-sm">
+            {label}
+          </span>
+          <div className="w-32 shrink-0">
+            <Select
+              items={items}
+              value={weights[id] ?? 0}
+              onValueChange={(value) => {
+                if (value !== null)
+                  updateSettings({ workerEnvironmentWeights: { ...weights, [id]: value } });
+              }}
+            >
+              <SelectTrigger size="sm" aria-label={gt`Tasks on ${{ machine: label }}`}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectPopup align="end" alignItemWithTrigger={false}>
+                {items.map((item) => (
+                  <SelectItem key={item.value} value={item.value}>
+                    {item.label}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** What a small model reads before a task that nobody sent there by name goes, and what goes along. */
+function WorkerMachineNotes({ machineId, label }: { machineId: EnvironmentId; label: string }) {
+  const gt = useGT();
+  return (
+    <>
+      <WorkerMachineNote
+        setting="workerEnvironmentNotes"
+        machineId={machineId}
+        title={gt`${{ machine: label }}: what it has and what it lacks`}
+        placeholder={gt`It has: these repositories, Linux, Node. It lacks: a browser, my sign-ins, the notes on this machine.`}
+        description={gt`With this text a small model checks each task first, and one that needs something else starts on this machine. A task that an agent sends to a machine by name is not checked.`}
+      />
+      <WorkerMachineNote
+        setting="workerEnvironmentTaskNotes"
+        machineId={machineId}
+        title={gt`${{ machine: label }}: note for tasks sent there`}
+        placeholder={gt`Push a branch and put everything else into your report.`}
+        description={gt`Added to each task that starts there without an agent naming the machine.`}
+      />
+    </>
+  );
+}
+
+function WorkerMachineNote({
+  setting,
+  machineId,
+  title,
+  placeholder,
+  description,
+}: {
+  setting: "workerEnvironmentNotes" | "workerEnvironmentTaskNotes";
+  machineId: EnvironmentId;
+  title: string;
+  placeholder: string;
+  description: string;
+}) {
+  const notes = useScopedSettings((settings) => settings[setting]);
+  const updateSettings = useUpdateScopedSettings();
+  const note = notes[machineId] ?? "";
+  return (
+    <div className="mt-3 max-w-2xl space-y-1.5 pb-3.5">
+      <p className="text-sm">{title}</p>
+      <Textarea
+        key={note}
+        aria-label={title}
+        rows={4}
+        maxLength={WORKER_ENVIRONMENT_NOTE_MAX_CHARS}
+        defaultValue={note}
+        placeholder={placeholder}
+        onBlur={(event) => {
+          const value = event.target.value.trim();
+          if (value === note) return;
+          // An empty text is as good as none.
+          const changed = { ...notes, [machineId]: value };
+          updateSettings(
+            setting === "workerEnvironmentNotes"
+              ? { workerEnvironmentNotes: changed }
+              : { workerEnvironmentTaskNotes: changed },
+          );
+        }}
+      />
+      <p className="text-xs text-muted-foreground">{description}</p>
+    </div>
   );
 }
 

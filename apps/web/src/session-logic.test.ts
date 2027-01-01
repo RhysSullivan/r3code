@@ -170,17 +170,10 @@ describe("V2 session presentation", () => {
     const targets = deriveRevertTurnCountByUserMessageId({
       timelineEntries,
       threadStartCheckpointAvailable: true,
-      checkpoints: [
-        {
-          runId,
-          checkpointTurnCount: 1,
-          checkpointRef: "checkpoint-run-1" as never,
-          status: "ready",
-          files: [],
-          assistantMessageId,
-          completedAt: "2026-06-20T00:00:03.000Z",
-        },
-      ],
+      availableRevertTurnCounts: new Map([
+        [null, 0],
+        [runId, 1],
+      ]),
     });
 
     expect([...targets]).toEqual([[turnStartMessageId, 0]]);
@@ -209,27 +202,20 @@ describe("V2 session presentation", () => {
           },
         };
       });
-    const checkpoint = (
-      ordinal: number,
-      status: "ready" | "missing" | "stale" | "error" = "ready",
-    ) => ({
-      runId: runId(ordinal),
-      checkpointTurnCount: ordinal,
-      checkpointRef: `checkpoint-${ordinal}` as never,
-      status,
-      files: [],
-      assistantMessageId: MessageId.make(`assistant-${ordinal}`),
-      completedAt: "2026-06-20T00:00:09.000Z",
-    });
+    const available = (ordinals: ReadonlyArray<number>) =>
+      new Map<RunId | null, number>([
+        [null, 0],
+        ...ordinals.map((ordinal) => [runId(ordinal), ordinal] as const),
+      ]);
     const targets = (
       ordinals: ReadonlyArray<number>,
-      checkpoints: ReadonlyArray<ReturnType<typeof checkpoint>>,
+      availableOrdinals: ReadonlyArray<number>,
       options: { threadStartCheckpointAvailable?: boolean; unsettledRunId?: RunId } = {},
     ) =>
       Object.fromEntries(
         deriveRevertTurnCountByUserMessageId({
           timelineEntries: ordinals.flatMap(turn),
-          checkpoints,
+          availableRevertTurnCounts: available(availableOrdinals),
           threadStartCheckpointAvailable: options.threadStartCheckpointAvailable ?? true,
           unsettledRunId: options.unsettledRunId ?? null,
         }),
@@ -237,22 +223,12 @@ describe("V2 session presentation", () => {
 
     it("keeps rewound and stopped runs editable at the previous visible checkpoint", () => {
       // Runs 1 and 3 were rewound; run 5 stopped without capturing a checkpoint.
-      expect(targets([2, 4, 5], [checkpoint(2), checkpoint(3, "stale"), checkpoint(4)])).toEqual({
+      expect(targets([2, 4, 5], [2, 4])).toEqual({
         "user-2": 0,
         "user-4": 2,
         "user-5": 4,
       });
-      expect(targets([2], [checkpoint(1, "stale")])).toEqual({ "user-2": 0 });
-      // Without file snapshots, missing checkpoints still pin the conversation.
-      expect(targets([1, 2], [checkpoint(1, "missing"), checkpoint(2, "missing")])).toEqual({
-        "user-1": 0,
-        "user-2": 1,
-      });
-      // A failed snapshot capture still pins the conversation; only file restore needs one.
-      expect(targets([1, 2], [checkpoint(1, "error")])).toEqual({
-        "user-1": 0,
-        "user-2": 1,
-      });
+      expect(targets([2], [])).toEqual({ "user-2": 0 });
     });
 
     it("preserves a notification-only wake run while ignoring inherited and unrelated work", () => {
@@ -309,29 +285,27 @@ describe("V2 session presentation", () => {
               work,
               ...turn(3),
             ],
-            checkpoints: [
-              checkpoint(1),
-              checkpoint(2),
-              checkpoint(3),
-              checkpoint(7),
-              checkpoint(8),
-            ],
+            availableRevertTurnCounts: available([1, 2, 3, 7, 8]),
             threadStartCheckpointAvailable: true,
           }),
         ),
       ).toEqual({ "user-1": 0, "user-3": 2 });
     });
 
+    it("keeps the turns that a captain's chat leaves out", () => {
+      // Turns 2 and 3 were started by the captain's threads.
+      expect(targets([1, 4], [1, 2, 3, 4])).toEqual({ "user-1": 0, "user-4": 3 });
+      // Turn 4 failed to start, so nothing says which of the others came before it.
+      expect(targets([1, 4], [1, 2, 3])).toEqual({ "user-1": 0 });
+    });
+
     it("hides edit when the predecessor is unavailable or the run is unsettled", () => {
-      expect(targets([1, 2], [checkpoint(2)])).toEqual({ "user-1": 0 });
-      expect(targets([1, 2], [checkpoint(1, "stale"), checkpoint(2)])).toEqual({ "user-1": 0 });
+      expect(targets([1, 2], [2])).toEqual({ "user-1": 0 });
       // Earlier history is paged out, so the first loaded run's predecessor is unknown.
-      expect(
-        targets([4, 5], [checkpoint(4), checkpoint(5)], { threadStartCheckpointAvailable: false }),
-      ).toEqual({ "user-5": 4 });
-      expect(targets([1, 2], [checkpoint(1), checkpoint(2)], { unsettledRunId: runId(2) })).toEqual(
-        { "user-1": 0 },
-      );
+      expect(targets([4, 5], [4, 5], { threadStartCheckpointAvailable: false })).toEqual({
+        "user-5": 4,
+      });
+      expect(targets([1, 2], [1, 2], { unsettledRunId: runId(2) })).toEqual({ "user-1": 0 });
     });
 
     it("hides edit for the first run after a history gap until its predecessor loads", () => {
@@ -360,7 +334,6 @@ describe("V2 session presentation", () => {
               visibleTurnItems: ordinals.map(userRow),
               optimisticMessages: [],
             }),
-            checkpoints: [checkpoint(1), checkpoint(99), checkpoint(100)],
             historyGaps: hasGap ? [{ seamItemId: "prompt-100", ordinal: 100 }] : undefined,
             threadStartCheckpointAvailable: true,
             availableRevertTurnCounts: new Map([
@@ -380,7 +353,6 @@ describe("V2 session presentation", () => {
         Object.fromEntries(
           deriveRevertTurnCountByUserMessageId({
             timelineEntries: [1, 2, 3].flatMap(turn),
-            checkpoints: [checkpoint(1), checkpoint(2), checkpoint(3)],
             threadStartCheckpointAvailable: true,
             availableRevertTurnCounts: new Map([
               [null, 0],
@@ -447,7 +419,7 @@ describe("V2 session presentation", () => {
         Object.fromEntries(
           deriveRevertTurnCountByUserMessageId({
             timelineEntries: [...inheritedEntries, ...turn(2)],
-            checkpoints: [{ ...checkpoint(7), runId: fixture.historyRunId }, checkpoint(2)],
+            availableRevertTurnCounts: available([2]).set(fixture.historyRunId, 7),
             threadStartCheckpointAvailable: true,
           }),
         ),
@@ -1128,7 +1100,6 @@ describe("native provider presentation in the v2 timeline", () => {
       },
       isWorking: false,
       activeTurnStartedAt: null,
-      turnDiffSummaries: [],
       supportsConversationRollback: false,
     });
     expect(rows.map((row) => row.kind)).toEqual(["message"]);
@@ -1242,7 +1213,6 @@ describe("HTML renders in the timeline", () => {
       ...(expanded ? { expandedRunIds: new Set([runId]) } : {}),
       isWorking: false,
       activeTurnStartedAt: null,
-      turnDiffSummaries: [],
       supportsConversationRollback: false,
     }).map((row) => row.kind);
 
@@ -1646,10 +1616,10 @@ describe("image asset requests", () => {
     ]);
 
     expect(selectMessageImageResources(attachments)).toEqual([
-      { _tag: "attachment", attachmentId: "image" },
-      { _tag: "attachment", attachmentId: "second" },
-      { _tag: "attachment", attachmentId: "crop" },
-      { _tag: "attachment", attachmentId: "provided" },
+      { _tag: "attachment", attachmentId: "image", scaled: true },
+      { _tag: "attachment", attachmentId: "second", scaled: true },
+      { _tag: "attachment", attachmentId: "crop", scaled: true },
+      { _tag: "attachment", attachmentId: "provided", scaled: true },
     ]);
   });
 });

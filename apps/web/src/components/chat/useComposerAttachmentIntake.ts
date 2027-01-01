@@ -44,6 +44,7 @@ import {
   endAttachmentAddition,
   fileAttachmentTooLargeMessage,
   formatAttachmentSize,
+  takesLargeImagesAsFiles,
   uploadTooLargeMessage,
 } from "@t3tools/client-runtime/state/attachments";
 import { fileContextReference, imageContextReference } from "~/lib/composerContextRecords";
@@ -57,6 +58,7 @@ import {
 import { readResizeImageAttachments } from "../../hooks/useResizeImageAttachments";
 import {
   inheritComposerImageThumbnail,
+  isHeicImageFile,
   MAX_COMPRESSIBLE_SOURCE_BYTES,
   prepareImageForAttachment,
 } from "../../lib/imageCompression";
@@ -260,7 +262,17 @@ export function useComposerAttachmentIntake(input: {
       };
     };
     for (const file of files) {
-      const attachmentKind = classifyComposerAttachmentFile(file);
+      const fileKind = classifyComposerAttachmentFile(file);
+      // The server scales the original down for the agent. It cannot read HEIC, so that one goes
+      // converted here as well.
+      const keepsOriginal =
+        fileKind === "image" &&
+        file.size > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES &&
+        takesLargeImagesAsFiles(fileStagingLimit);
+      const attachmentKind =
+        keepsOriginal && (!isHeicImageFile(file) || file.size > MAX_COMPRESSIBLE_SOURCE_BYTES)
+          ? "file"
+          : fileKind;
       const fileMimeType =
         attachmentKind === "file" ? composerFileAttachmentMimeType(file) : file.type;
       // Rejected before it reserves a slot that a readable image later in the batch needs.
@@ -306,6 +318,8 @@ export function useComposerAttachmentIntake(input: {
         unstageableError ??
         (attachmentKind === "file" &&
         file.size > PROVIDER_SEND_TURN_MAX_FILE_BYTES &&
+        // Only an upload is shown to the agent.
+        !keepsOriginal &&
         !matchingReattachMarker
           ? fileAttachmentTooLargeMessage(file.name, PROVIDER_SEND_TURN_MAX_FILE_BYTES, m)
           : null);
@@ -336,6 +350,10 @@ export function useComposerAttachmentIntake(input: {
       }
       if (normalizedImage !== null) {
         acceptedImages.push(normalizedImage);
+        if (keepsOriginal && reservedCount + 1 < PROVIDER_SEND_TURN_MAX_ATTACHMENTS) {
+          acceptedFiles.push(fileAttachment(file));
+          reservedCount += 1;
+        }
       } else {
         if (fileStagingLimit === null) {
           error = unstageableError;

@@ -36,6 +36,7 @@ import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { toastManager } from "../ui/toast";
 import { SettingsRow } from "./settingsLayout";
+import { LoadOnScroll } from "../LoadOnScroll";
 
 interface AcpSessionProject {
   readonly id: ProjectId;
@@ -422,8 +423,9 @@ function InstanceSessionManagement(
       >
         {canList && (sessions.length > 0 || nextCursor !== null) ? (
           <>
-            {sessions.length > 0 ? (
-              <div className="divide-y divide-border/60 border-y border-border/60">
+            {/* Bounded, so its next pages never push the settings below it out of reach. */}
+            {sessions.length > 0 || nextCursor !== null ? (
+              <div className="max-h-96 divide-y divide-border/60 overflow-y-auto border-y border-border/60">
                 {sessions.map((session) => (
                   <div
                     key={session.sessionId}
@@ -474,20 +476,14 @@ function InstanceSessionManagement(
                     </div>
                   </div>
                 ))}
+                {nextCursor !== null && canRead ? (
+                  <LoadOnScroll
+                    page={nextCursor}
+                    loading={loading}
+                    onLoad={() => void loadSessions(nextCursor)}
+                  />
+                ) : null}
               </div>
-            ) : null}
-
-            {nextCursor !== null ? (
-              <Button
-                type="button"
-                size="xs"
-                variant="ghost-muted"
-                className="w-fit"
-                disabled={!canRead || loading}
-                onClick={() => void loadSessions(nextCursor)}
-              >
-                {loading ? gt`Loading` : gt`Load more`}
-              </Button>
             ) : null}
           </>
         ) : null}

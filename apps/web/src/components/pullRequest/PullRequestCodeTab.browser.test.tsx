@@ -740,12 +740,10 @@ it("refreshes inline review pagination when comment count or cursor changes", as
   await screen.rerender(tab(0, null, undefined, undefined, thread(2)));
   await expect.element(screen.getByRole("button", { name: "Open · 2 comments" })).toBeVisible();
   await expect
-    .element(screen.getByRole("button", { name: "Load more comments", exact: true }))
+    .element(screen.getByText(/^(Scroll to load more|Loading…)$/))
     .not.toBeInTheDocument();
   await screen.rerender(tab(0, null, undefined, undefined, thread(2, "page-2")));
-  await expect
-    .element(screen.getByRole("button", { name: "Load more comments", exact: true }))
-    .toBeVisible();
+  await expect.element(screen.getByText(/^(Scroll to load more|Loading…)$/)).toBeVisible();
 });
 
 it("places the plus right after the file count while more diff pages remain", async () => {

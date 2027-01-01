@@ -647,14 +647,6 @@ export function filterPullRequestConversationItems(
   });
 }
 
-export function pagePullRequestConversationItems(
-  items: ReadonlyArray<PullRequestConversationItem>,
-  count: number,
-): { readonly shown: ReadonlyArray<PullRequestConversationItem>; readonly hidden: number } {
-  const shown = items.slice(Math.max(0, items.length - count));
-  return { shown, hidden: items.length - shown.length };
-}
-
 /**
  * A body as it reads, for text sent to the agent under a length bound. A bot's HTML-comment
  * bookkeeping would otherwise use up the bound before the remark got any of it. Comments in code

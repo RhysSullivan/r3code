@@ -31,6 +31,8 @@ export function workspaceAreaProps(name: string, order: number, label?: string) 
 export interface WorkspaceFocusTarget {
   area: string;
   selector?: string;
+  /** Picks the control in the area by looking at it, where a selector cannot. */
+  find?: (area: HTMLElement) => HTMLElement | null;
   restore?: boolean;
 }
 
@@ -228,7 +230,12 @@ export function createWorkspaceFocusController(doc: Document) {
     }
     return false;
   };
-  const focus = (name: string, restore = true, selector?: string, keepScroll = false) => {
+  const focus = (
+    name: string,
+    restore = true,
+    find?: WorkspaceFocusTarget["find"],
+    keepScroll = false,
+  ) => {
     const areas = Array.from(doc.querySelectorAll<HTMLElement>(AREA_SELECTOR)).filter(
       isWorkspaceElementVisible,
     );
@@ -258,9 +265,9 @@ export function createWorkspaceFocusController(doc: Document) {
     // A lazy surface's Suspense fallback is empty. Wait for its content instead
     // of claiming focus on the tab strip before the useful controls mount.
     if (content?.length === 0) return false;
-    if (!selector && content?.some((node) => node.contains(doc.activeElement))) return true;
-    if (selector) {
-      const target = area.querySelector<HTMLElement>(selector);
+    if (!find && content?.some((node) => node.contains(doc.activeElement))) return true;
+    if (find) {
+      const target = find(area);
       if (!target || !isWorkspaceElementVisible(target)) return false;
       target.focus({ preventScroll: true });
       return doc.activeElement === target;
@@ -436,7 +443,14 @@ export function createWorkspaceFocusController(doc: Document) {
   const schedule = () => {
     cancelAnimationFrame(frame);
     frame = requestAnimationFrame(() => {
-      if (pending && focus(pending.area, pending.restore, pending.selector)) cancelRequest();
+      if (!pending) return;
+      const { area, restore, selector } = pending;
+      const find =
+        pending.find ??
+        (selector
+          ? (element: HTMLElement) => element.querySelector<HTMLElement>(selector)
+          : undefined);
+      if (focus(area, restore, find)) cancelRequest();
     });
   };
   const request = (target: WorkspaceFocusTarget) => {
@@ -560,16 +574,20 @@ export function requestWorkspaceContentFocus(doc?: Document) {
   requestWorkspaceFocus({ area: "content" }, doc);
 }
 
-let pendingPaletteDirection: 1 | -1 | undefined;
-export function queueWorkspaceFocusFromPalette(direction: 1 | -1) {
-  pendingPaletteDirection = direction;
+let pendingPaletteFocus: 1 | -1 | WorkspaceFocusTarget | undefined;
+/** A direction to move in, or where to go. */
+export function queueWorkspaceFocusFromPalette(to: 1 | -1 | WorkspaceFocusTarget) {
+  pendingPaletteFocus = to;
 }
 
 /** Runs at the palette's normal focus restoration milestone, after its focus trap closes. */
 export function restoreWorkspaceFocusFromPalette(): boolean {
-  if (pendingPaletteDirection === undefined) return false;
-  const direction = pendingPaletteDirection;
-  pendingPaletteDirection = undefined;
-  window.requestAnimationFrame(() => controllerOf()?.move(direction, undefined, true));
+  if (pendingPaletteFocus === undefined) return false;
+  const to = pendingPaletteFocus;
+  pendingPaletteFocus = undefined;
+  window.requestAnimationFrame(() => {
+    if (typeof to === "number") controllerOf()?.move(to, undefined, true);
+    else requestWorkspaceFocus(to);
+  });
   return true;
 }

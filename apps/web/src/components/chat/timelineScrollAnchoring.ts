@@ -109,8 +109,37 @@ export interface RememberedTimelinePosition {
 
 const rememberedTimelinePositions = new Map<string, RememberedTimelinePosition>();
 
+/** What of a position outlives the page. Which rows were unfolded does not. */
+export type SavedTimelinePosition = Omit<RememberedTimelinePosition, "disclosures"> & {
+  readonly threadKey: string;
+};
+
+export const recentTimelinePositions = (count = 20): Array<SavedTimelinePosition> =>
+  Array.from(rememberedTimelinePositions)
+    .slice(-count)
+    .map(([threadKey, { rowId, offsetWithinRow, scrollOffset, atEnd }]) => ({
+      threadKey,
+      rowId,
+      offsetWithinRow,
+      scrollOffset,
+      atEnd,
+    }));
+
+export function restoreTimelinePositions(positions: ReadonlyArray<SavedTimelinePosition>) {
+  for (const { threadKey, ...position } of positions) {
+    if (!rememberedTimelinePositions.has(threadKey))
+      rememberedTimelinePositions.set(threadKey, position);
+  }
+}
+
 export function readTimelinePosition(threadKey: string) {
   return rememberedTimelinePositions.get(threadKey);
+}
+
+/** The thread opens at its end next time, with what was unfolded in it still unfolded. */
+export function forgetTimelinePlace(threadKey: string) {
+  const position = rememberedTimelinePositions.get(threadKey);
+  if (position) rememberedTimelinePositions.set(threadKey, { ...position, atEnd: true });
 }
 
 export function rememberTimelinePosition(

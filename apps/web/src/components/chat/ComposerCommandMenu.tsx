@@ -1,4 +1,5 @@
 import { formatProviderSkillDisplayName } from "@t3tools/shared/inlineSkills";
+import type { ComposerTopicProjectItem } from "@t3tools/client-runtime/composerThreadItems";
 import type { ComposerPathSearchTarget } from "@t3tools/client-runtime/state/threads";
 import {
   resolveProviderSkillSourceKind,
@@ -13,6 +14,7 @@ import type { ServerProviderSkill, ServerProviderSlashCommand } from "@t3tools/c
 import {
   BlocksIcon,
   FolderIcon,
+  LayersIcon,
   MessagesSquareIcon,
   PackageIcon,
   SettingsIcon,
@@ -39,6 +41,7 @@ import { type ComposerSlashCommand, type ComposerTriggerKind } from "../../compo
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
+import { TopicProjectIcon } from "../topicProjects/TopicProjectIcon";
 import { Badge } from "../ui/badge";
 import { Command, CommandGroup, CommandItem, CommandList } from "../ui/command";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -100,6 +103,7 @@ export type ComposerCommandItem =
       label: string;
       description: string;
     }
+  | ComposerTopicProjectItem
   | {
       id: string;
       type: "environment";
@@ -442,6 +446,13 @@ const ComposerCommandMenuItem = memo(function ComposerCommandMenuItem(props: {
       ) : null}
       {props.item.type === "thread" ? (
         <MessagesSquareIcon aria-hidden="true" className="size-4 shrink-0 text-secondary-label" />
+      ) : null}
+      {props.item.type === "project" ? (
+        <TopicProjectIcon
+          icon={props.item.icon}
+          fallback={LayersIcon}
+          className="text-secondary-label"
+        />
       ) : null}
       {props.item.type === "environment" ? (
         <EnvironmentMachineIcon

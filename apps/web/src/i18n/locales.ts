@@ -3,7 +3,11 @@ import { resolveLocale } from "@t3tools/client-runtime/locales";
 import gtConfig from "../../gt.config.json";
 
 export const DEFAULT_LOCALE = gtConfig.defaultLocale;
-export const SUPPORTED_LOCALES: ReadonlyArray<string> = [DEFAULT_LOCALE, ...gtConfig.locales];
+/** Builds for one person can leave the other languages out. */
+const ENGLISH_ONLY = import.meta.env.VITE_ENGLISH_ONLY === "1";
+export const SUPPORTED_LOCALES: ReadonlyArray<string> = ENGLISH_ONLY
+  ? [DEFAULT_LOCALE]
+  : [DEFAULT_LOCALE, ...gtConfig.locales];
 
 export function resolveWebLocaleSelection(
   language: string,

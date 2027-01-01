@@ -56,6 +56,7 @@ import { useOpenLink } from "~/browser/useOpenLink";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { RelativeTime } from "~/components/RelativeTime";
 
+import { LoadOnScroll } from "../LoadOnScroll";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button, InlineButton } from "../ui/button";
@@ -1032,15 +1033,12 @@ export function IssueDetailPanel({
         >
           <div className="flex flex-col gap-3">
             {nextCursor !== null ? (
-              <Button
-                size="sm"
-                variant="outline"
-                className="self-start"
-                disabled={!canLoadOlder}
-                onClick={() => void loadOlder()}
-              >
-                {loadingOlder ? <T>Loading…</T> : <T>Load older comments</T>}
-              </Button>
+              <LoadOnScroll
+                page={nextCursor}
+                loading={loadingOlder || !canLoadOlder}
+                pagesWithoutScrolling={1}
+                onLoad={() => void loadOlder()}
+              />
             ) : null}
             {detail.commentsUnavailable ? (
               <p className="text-sm text-muted-foreground">

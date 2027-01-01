@@ -2,6 +2,7 @@ import { idleCompactionModeLabel } from "@t3tools/client-runtime/contract-labels
 import type { WorktreeSubmodules } from "@t3tools/contracts/environment";
 import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
 import {
+  BEST_WORKER_ENVIRONMENT_ID,
   DEFAULT_SERVER_SETTINGS,
   globalIdleCompaction,
   IdleCompactionMode,
@@ -80,9 +81,11 @@ function formatValue(
             ? resolve(msg("Text generation model"))
             : key === "reviewGuideModelSelection"
               ? resolve(msg("Source control writer model"))
-              : key === "defaultThreadEnvMode" || key === "worktreeSubmodules"
-                ? resolve(msg("Inherit"))
-                : resolve(msg("Not set"));
+              : key === "workerEnvironmentId"
+                ? resolve(msg("This machine"))
+                : key === "defaultThreadEnvMode" || key === "worktreeSubmodules"
+                  ? resolve(msg("Inherit"))
+                  : resolve(msg("Not set"));
   }
   if (typeof value === "boolean") {
     return value
@@ -103,6 +106,9 @@ function formatValue(
       : String(value);
   }
   if (typeof value === "string") {
+    if (key === "workerEnvironmentId" && value === BEST_WORKER_ENVIRONMENT_ID) {
+      return resolve(msg("The one with the most room"));
+    }
     if (key === "defaultThreadEnvMode" && (value === "local" || value === "worktree")) {
       return resolveEnvModeLabel(value, resolve);
     }

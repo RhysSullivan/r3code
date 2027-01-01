@@ -146,7 +146,8 @@ import { IssuesPage } from "./IssuesPage";
 
 function setup() {
   state.navigate.mockReset();
-  state.loadPage.mockReset();
+  // A list this short asks for its next page by itself; tests that care answer it.
+  state.loadPage.mockReset().mockReturnValue(new Promise(() => {}));
   state.reload.mockReset();
   state.detailReads = [];
   state.detailAtomFactory = null;

@@ -274,7 +274,6 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
   const pin = useThreadRepositoryPinsStore((state) => state.pin);
   const unpin = useThreadRepositoryPinsStore((state) => state.unpin);
   const { canReadFiles } = useFilesystemReadAccess(props.environmentId);
-  const [showAll, setShowAll] = useState(false);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const [isPickerOpen, setIsPickerOpen] = useState(false);
   const canAddWorktree = useAtomValue(
@@ -292,7 +291,7 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
     changed: structure === null ? [] : threadChangedRepositories(structure.projection),
     pinned,
     threadCwd: props.threadCwd,
-    showAll,
+    showAll: true,
     taskFolder,
     reachesTracked: props.reachesTracked,
   });
@@ -317,7 +316,6 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
       return;
     }
     props.onTaskFolderChange();
-    setShowAll(true);
     setExpandedKey(repository.repositoryPath);
   };
   const owner = props.isServerThread
@@ -354,21 +352,6 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
         </p>
       ) : null}
       {sections.visible.map(renderSection)}
-      {sections.hidden.length > 0 ||
-      (showAll && sections.visible.length > THREAD_REPOSITORY_SECTIONS_VISIBLE) ? (
-        <ThreadDetailsControl
-          size="sm"
-          variant="ghost"
-          part="row"
-          tone="muted"
-          aria-expanded={showAll}
-          onClick={() => setShowAll((current) => !current)}
-        >
-          <span className={cn("ms-6.5", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
-            {showAll ? gt`Show fewer` : gt`Show ${{ count: sections.hidden.length }} more`}
-          </span>
-        </ThreadDetailsControl>
-      ) : null}
       {props.reachesTracked &&
       canReadFiles &&
       (taskFolder === null || (props.isServerThread && canAddWorktree)) ? (
@@ -399,7 +382,6 @@ export function ThreadRepositorySections(props: ThreadRepositorySectionsProps) {
                   }
                   pin(threadRef, repository);
                   // Pins beyond the visible few would land folded away, out of sight.
-                  if (pinned.length >= THREAD_REPOSITORY_SECTIONS_VISIBLE) setShowAll(true);
                   setExpandedKey(repository.repositoryPath);
                 }}
               />

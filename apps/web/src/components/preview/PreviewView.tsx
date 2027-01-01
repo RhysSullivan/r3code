@@ -42,7 +42,12 @@ import {
   removeUrlForThread,
   useThreadRecentHistory,
 } from "~/browserHistoryStore";
-import { type ComposerImageAttachment, useComposerDraftStore } from "~/composerDraftStore";
+import {
+  type ComposerImageAttachment,
+  useComposerDraftStore,
+  composerTargetKey,
+  shownDraftTarget,
+} from "~/composerDraftStore";
 import { capturePreviewAnnotationScreenshot } from "~/lib/previewAnnotation";
 import { readComposerImageBytes } from "../chat/composerAttachmentFiles";
 import { ensureLocalApi } from "~/localApi";
@@ -286,6 +291,10 @@ export function PreviewView({
   const layoutZoomFactor = useBrowserLayoutZoomFactor(desktopOverlay?.zoomFactor ?? 1);
   const navStatus = previewNavStatus(snapshot, desktopOverlay);
   const url = navStatus._tag === "Idle" ? "" : navStatus.url;
+  const userHold = snapshot?.userHold && {
+    site: URL.canParse(url) ? new URL(url).host : url,
+    reason: snapshot.userHold.reason,
+  };
   const loading = desktopOverlay?.loading ?? navStatus._tag === "Loading";
   const canGoBack = desktopOverlay?.canGoBack ?? snapshot?.canGoBack ?? false;
   const canGoForward = desktopOverlay?.canGoForward ?? snapshot?.canGoForward ?? false;
@@ -903,13 +912,14 @@ export function PreviewView({
         submitted = true;
       }
       const { annotation: picked, submission, screenshotFailed = false } = result;
+      const draftTarget = shownDraftTarget(threadRef);
       // Send annotations even if the optional crop fails or stalls; drop failed screenshots so prompts cannot
       // claim an attachment.
       const capture = capturePreviewAnnotationScreenshot(picked);
       const cropDropped = screenshotFailed || capture.status === "failed";
       const annotation = capture.status === "failed" ? { ...picked, screenshot: null } : picked;
       if (capture.status === "captured") await readComposerImageBytes(capture.file);
-      addPreviewAnnotation(threadRef, annotation);
+      addPreviewAnnotation(draftTarget, annotation);
       if (cropDropped) {
         toastManager.add(
           stackedThreadToast({
@@ -933,13 +943,18 @@ export function PreviewView({
             } satisfies ComposerImageAttachment)
           : null;
       if (image) {
-        addImage(threadRef, image);
+        addImage(draftTarget, image);
       }
       if (
         submission === "send" &&
         readEnvironmentScope(threadRef.environmentId, AuthOrchestrationOperateScope)
       ) {
-        onSendAnnotation?.(annotation, image);
+        // Sending takes the draft on screen, which is another one if the user opened a message.
+        if (composerTargetKey(shownDraftTarget(threadRef)) === composerTargetKey(draftTarget)) {
+          onSendAnnotation?.(annotation, image);
+        } else {
+          toastManager.add({ type: "info", title: gt`Annotation attached to draft` });
+        }
       }
     }).then(finishPick);
   };
@@ -1066,83 +1081,85 @@ export function PreviewView({
           keybindings={keybindings}
         />
       ) : null}
-      <PreviewChromeRow
-        url={url}
-        loading={loading || serverStreamPending}
-        canGoBack={canGoBack && !serverInputDisabled}
-        canGoForward={canGoForward && !serverInputDisabled}
-        refreshDisabled={refreshDisabled || serverInputDisabled}
-        inputDisabled={serverInputDisabled}
-        urlInputRef={urlInputRef}
-        onBack={handleBack}
-        onForward={handleForward}
-        onRefresh={handleRefresh}
-        onStopLoading={handleStopLoading}
-        onSubmit={(next) => void handleSubmitUrl(next)}
-        onOpenInBrowser={tabId && url ? handleOpenInBrowser : undefined}
-        onCapture={previewBridge && tabId && !isServerTab ? handleCapture : undefined}
-        captureDisabled={recordingRuntimeTabId === null && pageUnavailable}
-        recording={recordingRuntimeTabId !== null}
-        onPictureInPicture={
-          tabId && (isServerTab || previewBridge) ? handlePictureInPicture : undefined
-        }
-        pictureInPictureDisabled={pageUnavailable}
-        onPickElement={previewBridge && tabId && !isServerTab ? handlePickElement : undefined}
-        pickActive={pickActive}
-        pickDisabled={!pickActive && pageUnavailable}
-        pickDisabledReason={
-          isUnreachable
-            ? gt`Page didn't load. Pick is unavailable until the page renders`
-            : undefined
-        }
-        leadingActions={
-          activeProfileId !== browserDefaults.profileId || hasTabInOtherBrowser ? (
-            <SharedTooltipTrigger
-              render={<Badge variant="outline" className="max-w-28 shrink-0" />}
-              label={profileLabel}
-            >
-              <span className="truncate" dir={textDirection(activeProfileName)}>
-                {activeProfileName}
-              </span>
-              {isElectron && isServerTab ? (
-                <EnvironmentMachineIcon aria-hidden kind={environmentMachine} />
-              ) : null}
-              {profileLocation === null ? null : (
-                <span className="sr-only">, {profileLocation}</span>
-              )}
-            </SharedTooltipTrigger>
-          ) : null
-        }
-        trailingActions={
-          moreMenuActions ? (
-            <PreviewMoreMenu
-              enabled={
-                runtimeTabId !== null &&
-                (serverOwnsRendering || (desktopOverlay?.hasWebContents ?? false))
-              }
-              actions={moreMenuActions}
-              {...(moveTarget
-                ? { move: { label: moveLabel, onMove: () => void handleMoveTab() } }
-                : {})}
-              profileLabel={profileLabel}
-              findShortcutLabel={shortcutLabelForCommand(keybindings, "preview.find", {
-                context: { previewFocus: true },
-              })}
-              zoomFactor={
-                serverOwnsRendering ? serverZoomFactor : (desktopOverlay?.zoomFactor ?? 1)
-              }
-              colorScheme={
-                serverOwnsRendering
-                  ? (snapshot?.colorScheme ?? "system")
-                  : (desktopOverlay?.colorScheme ?? "system")
-              }
-              deviceToolbarVisible={viewport._tag !== "fill"}
-              onToggleDeviceToolbar={handleToggleDeviceToolbar}
-              nativePictureInPicture={desktopOverlay?.pictureInPicture ?? false}
-            />
-          ) : null
-        }
-      />
+      {userHold ? null : (
+        <PreviewChromeRow
+          url={url}
+          loading={loading || serverStreamPending}
+          canGoBack={canGoBack && !serverInputDisabled}
+          canGoForward={canGoForward && !serverInputDisabled}
+          refreshDisabled={refreshDisabled || serverInputDisabled}
+          inputDisabled={serverInputDisabled}
+          urlInputRef={urlInputRef}
+          onBack={handleBack}
+          onForward={handleForward}
+          onRefresh={handleRefresh}
+          onStopLoading={handleStopLoading}
+          onSubmit={(next) => void handleSubmitUrl(next)}
+          onOpenInBrowser={tabId && url ? handleOpenInBrowser : undefined}
+          onCapture={previewBridge && tabId && !isServerTab ? handleCapture : undefined}
+          captureDisabled={recordingRuntimeTabId === null && pageUnavailable}
+          recording={recordingRuntimeTabId !== null}
+          onPictureInPicture={
+            tabId && (isServerTab || previewBridge) ? handlePictureInPicture : undefined
+          }
+          pictureInPictureDisabled={pageUnavailable}
+          onPickElement={previewBridge && tabId && !isServerTab ? handlePickElement : undefined}
+          pickActive={pickActive}
+          pickDisabled={!pickActive && pageUnavailable}
+          pickDisabledReason={
+            isUnreachable
+              ? gt`Page didn't load. Pick is unavailable until the page renders`
+              : undefined
+          }
+          leadingActions={
+            activeProfileId !== browserDefaults.profileId || hasTabInOtherBrowser ? (
+              <SharedTooltipTrigger
+                render={<Badge variant="outline" className="max-w-28 shrink-0" />}
+                label={profileLabel}
+              >
+                <span className="truncate" dir={textDirection(activeProfileName)}>
+                  {activeProfileName}
+                </span>
+                {isElectron && isServerTab ? (
+                  <EnvironmentMachineIcon aria-hidden kind={environmentMachine} />
+                ) : null}
+                {profileLocation === null ? null : (
+                  <span className="sr-only">, {profileLocation}</span>
+                )}
+              </SharedTooltipTrigger>
+            ) : null
+          }
+          trailingActions={
+            moreMenuActions ? (
+              <PreviewMoreMenu
+                enabled={
+                  runtimeTabId !== null &&
+                  (serverOwnsRendering || (desktopOverlay?.hasWebContents ?? false))
+                }
+                actions={moreMenuActions}
+                {...(moveTarget
+                  ? { move: { label: moveLabel, onMove: () => void handleMoveTab() } }
+                  : {})}
+                profileLabel={profileLabel}
+                findShortcutLabel={shortcutLabelForCommand(keybindings, "preview.find", {
+                  context: { previewFocus: true },
+                })}
+                zoomFactor={
+                  serverOwnsRendering ? serverZoomFactor : (desktopOverlay?.zoomFactor ?? 1)
+                }
+                colorScheme={
+                  serverOwnsRendering
+                    ? (snapshot?.colorScheme ?? "system")
+                    : (desktopOverlay?.colorScheme ?? "system")
+                }
+                deviceToolbarVisible={viewport._tag !== "fill"}
+                onToggleDeviceToolbar={handleToggleDeviceToolbar}
+                nativePictureInPicture={desktopOverlay?.pictureInPicture ?? false}
+              />
+            ) : null
+          }
+        />
+      )}
 
       <div ref={serverBodyRef} className="relative min-h-0 flex-1 overflow-hidden">
         {runtimeTabId && snapshot && isServerTab ? (
@@ -1183,6 +1200,7 @@ export function PreviewView({
                     : null
                 }
                 visible={visible}
+                userHold={userHold}
                 onFirstFrame={() => setServerStreamSettledTabId(runtimeTabId)}
                 onNoFrames={() => setServerStreamSettledTabId(runtimeTabId)}
                 onControl={(control) =>

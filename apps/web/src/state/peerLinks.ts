@@ -1,3 +1,5 @@
+import { environmentThreadShells } from "./threads";
+import { createCaptainReachAtom } from "@t3tools/client-runtime/state/captain";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
   linkableMachines,
@@ -27,6 +29,12 @@ import { useEnvironmentsWithScope } from "./session";
 import { useAtomCommand } from "./use-atom-command";
 
 export const peerLinkEnvironment = createPeerLinkEnvironmentAtoms(connectionAtomRuntime);
+
+/** Where else the listed captains can take over threads. */
+export const captainReachAtom = createCaptainReachAtom({
+  listedCaptainsAtom: environmentThreadShells.listedCaptainsAtom,
+  linkNamesAtom: (environmentId) => peerLinkEnvironment.names({ environmentId, input: {} }),
+});
 
 /** Each environment's link list as the settings list loads it, in the order of the ids. */
 export const peerLinkListsAtom = environmentAtomList("peer-links:lists", (environmentId) =>

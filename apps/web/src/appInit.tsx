@@ -18,7 +18,10 @@ import { startPreviewTitleRecording } from "./browserHistoryStore";
 import { setServerRelayTelemetry } from "./cloud/publicConfig";
 import { startClientErrorReporting } from "./lib/clientErrorReporting";
 import { startFollowingWorkspaceDefaults } from "./lib/followWorkspaceDefaults";
+import { startInterfaceUpdates } from "./lib/interfaceUpdate";
+import { restoreReturnPlace, saveReturnPlace } from "./lib/returnPlace";
 import { startTelemetry } from "./lib/telemetryFleet";
+import { startUserPresence } from "./lib/userPresence";
 import {
   dismissChatOverlays,
   retainThreadOverlaysForThread,
@@ -70,6 +73,7 @@ import {
 import { isLocalEnvironmentDisabled } from "./localEnvironment";
 import { startProviderAuthDelivery } from "./providerAuthDelivery";
 import { getRouter, type AppRouter } from "./router";
+import { startSendOutbox } from "./sendOutbox/browserSendOutbox";
 import { isThreadPoppedOut, useThreadPopoutStore } from "./threadPopoutStore";
 import { appAtomRegistry } from "./rpc/atomRegistry";
 import { environmentProjects } from "./state/projects";
@@ -307,6 +311,9 @@ export function startAppServices(): AppRouter {
   // Ahead of the history: the provider auth code must leave the address before anything reads it.
   startProviderAuthDelivery();
 
+  restoreReturnPlace(window, Date.now(), isElectron);
+  window.addEventListener("pagehide", () => saveReturnPlace(window, Date.now(), isElectron));
+
   // Electron loads the app from a file-backed shell, so hash history avoids path resolution issues.
   const router = getRouter(
     skipEmbeddedPages(isElectron ? createHashHistory() : createBrowserHistory()),
@@ -387,6 +394,9 @@ export function startAppServices(): AppRouter {
   startWorkspaceFocus(router);
   startThreadVisitedMigration(appAtomRegistry);
   startSshPasswordPromptQueue();
+  startInterfaceUpdates();
+  startUserPresence();
+  startSendOutbox(router);
 
   return router;
 }

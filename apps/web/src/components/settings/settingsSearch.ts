@@ -584,6 +584,15 @@ const SETTINGS_ROWS = [
     ],
   },
   {
+    id: "captain-mode",
+    title: msg("Captain mode"),
+    to: "/settings/labs",
+    scope: "environment-defaults",
+    searchTerms: [
+      msg("beta captain coordinator orchestrator manager agents delegate threads message user"),
+    ],
+  },
+  {
     id: "boring-sidebar-multiline",
     title: msg("Two-line folder rows"),
     to: "/settings/general",
@@ -662,6 +671,13 @@ const SETTINGS_ROWS = [
     title: msg("Shared threads"),
     to: "/settings/access",
     searchTerms: [msg("guest link stop sharing revoke end access")],
+  },
+  {
+    id: "group-chats",
+    title: msg("Group chats"),
+    to: "/settings/labs",
+    scope: "environment-defaults",
+    searchTerms: [msg("beta agents group chat mention talk to each other private search messages")],
   },
   {
     id: "workflows-beta",
@@ -916,7 +932,7 @@ const SETTINGS_ROWS = [
   },
   {
     id: "notifications-only-when-needed",
-    title: msg("Only when a thread needs you"),
+    title: msg("Only questions and problems"),
     to: "/settings/general",
     searchTerms: [msg("notification sound quiet completion finished approval input failure")],
   },
@@ -1006,13 +1022,9 @@ const SETTINGS_ROWS = [
   },
   {
     id: "proactive-panels",
-    title: msg("Open subagents, pull requests, and changes panels proactively"),
+    title: msg("Open subagents and pull requests panels proactively"),
     to: "/settings/diffs",
-    searchTerms: [
-      msg(
-        "proactive automatically open subagents agents diff pull request pr right panel agent completion",
-      ),
-    ],
+    searchTerms: [msg("proactive automatically open subagents agents pull request pr right panel")],
   },
   {
     id: "skills-in-slash-menu",
@@ -1116,6 +1128,21 @@ const SETTINGS_ROWS = [
     to: "/settings/threads",
     scope: "project-defaults",
     searchTerms: [msg("default workspace mode draft local worktree")],
+  },
+  {
+    id: "new-threads-start-here",
+    title: msg("New threads start here"),
+    to: "/settings/threads",
+    scope: "environment-defaults",
+    searchTerms: [msg("machine environment preferred default new chats every app phone")],
+  },
+  {
+    id: "workers-start-on",
+    title: msg("Workers start on"),
+    to: "/settings/threads",
+    scope: "project-defaults",
+    peerLinksOnly: true,
+    searchTerms: [msg("subagents delegated tasks linked machine environment remote default")],
   },
   {
     id: "worktree-submodules",
@@ -1844,7 +1871,8 @@ export type SettingsSearchItemId = (typeof SETTINGS_ROWS)[number]["id"];
 // Panels take their section headings from here, so search finds each row by the heading shown above it.
 const SETTINGS_SUBSECTIONS = {
   notifications: {
-    title: msg("Notifications"),
+    // "Notifications" is the list in the sidebar.
+    title: msg({ context: "settings section: sounds and pop-ups about threads" })`Alerts`,
     rows: [
       "thread-notifications",
       "notifications-only-when-needed",
@@ -2041,6 +2069,7 @@ const SETTINGS_SUBSECTIONS = {
       "broadcast-mode",
       "thread-popout-windows",
       "guest-links",
+      "group-chats",
       "workflows-beta",
       "background-compaction-beta",
       "keep-running-in-tray",
@@ -2252,6 +2281,7 @@ export function settingsForThisPlatform(
   const platform = typeof navigator === "undefined" ? "" : navigator.platform;
   return items.filter(
     (item) =>
+      (!isElectron || item.id !== "pull-request-links-open-in-app") &&
       (isElectron || item.desktopOnly !== true) &&
       (!item.releaseChannelOnly || isElectron || HOSTED_APP_CHANNEL !== null) &&
       (!item.macOnly || isMacPlatform(platform)) &&

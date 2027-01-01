@@ -8,6 +8,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { getMessages, msg } from "gt-react";
@@ -20,6 +21,7 @@ import {
   usePrimaryEnvironmentId,
 } from "~/state/environments";
 import { projectEnvironment } from "~/state/projects";
+import { readEnvironmentScope } from "~/state/session";
 import { type NewThreadHandler, useNewThreadHandler } from "./useHandleNewThread";
 
 async function reportScratchFailure(error: unknown, title?: string) {
@@ -40,6 +42,7 @@ type ScratchEnvironment = Pick<EnvironmentPresentation, "connection" | "serverCo
 export function createScratchProjectActions(input: {
   readonly environments: () => Iterable<ScratchEnvironment>;
   readonly primaryEnvironmentId: () => EnvironmentId | null;
+  readonly canOperate: (environmentId: EnvironmentId) => boolean;
   readonly registry: AtomRegistry.AtomRegistry;
   readonly handleNewThread: NewThreadHandler;
 }) {
@@ -51,8 +54,22 @@ export function createScratchProjectActions(input: {
     return availableScratchWorkspaceRoot(environment?.connection.phase, environment?.serverConfig);
   };
 
-  // The primary (local) environment wins; `fallback` only applies when it offers no scratch root.
-  const scratchEnvironmentId = (fallback: EnvironmentId | null): EnvironmentId | null => {
+  // A machine that asks for new threads wins, unless the user `picked` one by hand, then the
+  // primary (local) one; `fallback` only applies when that offers no scratch root.
+  const scratchEnvironmentId = (
+    fallback: EnvironmentId | null,
+    picked: EnvironmentId | null = null,
+  ): EnvironmentId | null => {
+    const asking = [...input.environments()].flatMap(({ environmentId, serverConfig }) =>
+      serverConfig?.settings.newThreadsStartHere === true &&
+      input.canOperate(environmentId) &&
+      scratchWorkspaceRootFor(environmentId) !== null
+        ? [environmentId]
+        : [],
+    );
+    if (asking[0] !== undefined) {
+      return picked !== null && scratchWorkspaceRootFor(picked) !== null ? picked : asking[0];
+    }
     const primary = input.primaryEnvironmentId();
     if (primary !== null && scratchWorkspaceRootFor(primary) !== null) return primary;
     if (fallback !== null && scratchWorkspaceRootFor(fallback) !== null) return fallback;
@@ -100,6 +117,7 @@ export function useScratchProject() {
   return createScratchProjectActions({
     environments: () => environments,
     primaryEnvironmentId: () => primaryEnvironmentId,
+    canOperate: (id) => readEnvironmentScope(id, AuthOrchestrationOperateScope),
     registry,
     handleNewThread,
   });

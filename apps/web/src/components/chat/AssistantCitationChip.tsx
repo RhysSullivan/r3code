@@ -58,6 +58,21 @@ function useCitationSourceLinkProps(citation: AssistantCitation) {
   };
 }
 
+/** Leads to the quoted message. */
+export function CitationSourceLink(props: {
+  readonly citation: AssistantCitation;
+  readonly children: ReactNode;
+}) {
+  return (
+    <Link
+      {...useCitationSourceLinkProps(props.citation)}
+      className="min-w-0 rounded-sm hover:opacity-80 focus-visible:outline-2 focus-visible:outline-ring"
+    >
+      {props.children}
+    </Link>
+  );
+}
+
 // Send is optional and both labels are translated. Measure Save before placing it under the click.
 function saveOffset(popup: HTMLElement | null) {
   const save = popup?.querySelector("[data-citation-save]");

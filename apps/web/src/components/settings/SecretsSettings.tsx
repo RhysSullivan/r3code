@@ -167,7 +167,7 @@ function EnvironmentSecretProviders({
                         ariaLabel={gt`Toggle account visibility`}
                         revealTooltip={gt`Click to reveal account`}
                         hideTooltip={gt`Click to hide account`}
-                        className="max-w-full truncate"
+                        className="max-w-full truncate pointer-coarse:-my-3 pointer-coarse:py-3"
                       />
                     </span>
                   ) : (

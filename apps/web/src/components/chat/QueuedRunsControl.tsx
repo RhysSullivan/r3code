@@ -1,10 +1,13 @@
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   isAtomCommandInterrupted,
+  isAtomCommandOutcomeUnknown,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
   deriveThreadQueueWorkflowState,
+  presentQueuedMessageWait,
+  queuedMessageWaitDeadline,
   queuedRunMoves,
 } from "@t3tools/client-runtime/state/thread-workflows";
 import {
@@ -22,6 +25,7 @@ import type { EnvironmentId, MessageId, RunId, ThreadId } from "@t3tools/contrac
 import type { ChatAttachment as ContractChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { KeybindingShortcut } from "@t3tools/contracts/keybindings";
 import { parseGoalCommand } from "@t3tools/contracts/orchestrationV2";
+import { type MessageReply, messageReply } from "@t3tools/client-runtime/message-reply";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import { Link } from "@tanstack/react-router";
 import {
@@ -32,17 +36,31 @@ import {
   Clock3Icon,
   MessagesSquareIcon,
   PencilIcon,
+  ReplyIcon,
+  RotateCwIcon,
   XIcon,
 } from "lucide-react";
 import * as DateTime from "effect/DateTime";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import { useId, useImperativeHandle, useState, type ReactNode, type Ref } from "react";
+import {
+  useId,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type Ref,
+} from "react";
 
+import { shouldRetryThreadOutboxDelivery } from "@t3tools/client-runtime/state/thread-outbox";
 import { useAssetUrls } from "../../assets/assetUrls";
+import { sendOutbox } from "../../sendOutbox/browserSendOutbox";
+import type { OutboxEntry } from "../../sendOutbox/sendOutbox";
 import { threadEnvironment } from "../../state/threads";
 import { useQuietThreadProjection } from "../../state/entities";
 import { useThreadTitle } from "../../state/threadTitles";
+import { useDeadlinePassed } from "../../hooks/useDeadline";
 import { messageSenderReference, threadReferenceRef } from "@t3tools/client-runtime/thread-origin";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { isImageAttachment, type ChatImageAttachment, type ChatMessage } from "../../types";
@@ -58,7 +76,7 @@ import { toastManager } from "../ui/toast";
 
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
-import { AssistantCitationChip } from "./AssistantCitationChip";
+import { AssistantCitationChip, CitationSourceLink } from "./AssistantCitationChip";
 import { GuestMessageName } from "./guestMessageStyle";
 import { ModelMentionChip } from "./ModelMentionChip";
 import { TimelineRowTimestamp } from "./TimelineRowParts";
@@ -73,7 +91,10 @@ export interface EditQueuedRunRequest {
 }
 
 // A longer queue shows its first messages and a button that shows the rest.
-const QUEUE_VISIBLE_ROWS = 3;
+/** Our fork: the whole queue shows, so upstream's "Show all" toggle never appears. */
+const QUEUE_VISIBLE_ROWS = Infinity;
+/** A longer queue scrolls in an area of its own, so it never pushes the reply off screen. */
+const QUEUE_ROWS_BEFORE_SCROLL = 3;
 export interface QueuedRunsControlHandle {
   steerNext: (repeat: boolean) => boolean;
   editLatest: (repeat: boolean) => boolean;
@@ -103,8 +124,13 @@ export function QueuedRunsControl({
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly optimisticMessages: ReadonlyArray<
-    Pick<ChatMessage, "id" | "inputIntent" | "text" | "attachments">
+    Pick<ChatMessage, "id" | "inputIntent" | "text" | "attachments" | "context">
   >;
+  /** Messages this device still has to deliver, oldest first. */
+  readonly waitingMessages: ReadonlyArray<OutboxEntry>;
+  /** Messages being taken back once the server can be reached. */
+  readonly removingMessageIds: ReadonlyArray<MessageId>;
+  readonly connected: boolean;
   readonly editingRunId: RunId | null;
   readonly isSavingEdit?: boolean;
   readonly workspaceMissing?: boolean;
@@ -140,6 +166,8 @@ export function QueuedRunsControl({
     queuedImageAttachmentResources,
   );
   const workflow = projection ? deriveThreadQueueWorkflowState(projection, messages) : null;
+  const wait = workflow?.wait ?? null;
+  const explainsWait = useDeadlinePassed(queuedMessageWaitDeadline(wait));
   const queued = workflow?.queuedRuns ?? [];
   const activeRun = workflow?.activeRun ?? null;
   const canSendRun = (startsOwnTurn: boolean, stopBlocksPromotion = false) =>
@@ -165,8 +193,10 @@ export function QueuedRunsControl({
       messageId: run.userMessageId,
       startsOwnTurn: queued[serverIndex]!.startsOwnTurn,
       stopBlocksPromotion: queued[serverIndex]!.stopBlocksPromotion,
+      looksSent: queued[serverIndex]!.looksSent,
       serverIndex,
       text,
+      context,
       // A guest's message keeps the guest's words; the owner can cancel it, not rewrite it.
       editable: context?.guest === undefined,
       attachments,
@@ -179,6 +209,26 @@ export function QueuedRunsControl({
         };
       }),
       pending: false,
+      waiting: null,
+    })),
+    ...props.waitingMessages.map((entry) => ({
+      key: entry.id,
+      message: undefined,
+      runId: null,
+      messageId: entry.id,
+      startsOwnTurn: false,
+      stopBlocksPromotion: false,
+      looksSent: false,
+      serverIndex: null,
+      text: entry.text,
+      context: entry.send?.input.message.context,
+      editable: false,
+      attachments: [] as ReadonlyArray<ContractChatAttachment>,
+      thumbnails: (entry.send?.attachments ?? []).filter(
+        (attachment) => attachment.type === "image",
+      ),
+      pending: false,
+      waiting: entry,
     })),
     ...optimisticQueued.map((message) => ({
       key: message.id,
@@ -187,12 +237,15 @@ export function QueuedRunsControl({
       messageId: null,
       startsOwnTurn: false,
       stopBlocksPromotion: false,
+      looksSent: projection?.thread.captain != null,
       serverIndex: null,
       text: message.text,
+      context: message.context,
       editable: true,
       attachments: [] as ReadonlyArray<ContractChatAttachment>,
       thumbnails: (message.attachments ?? []).filter(isImageAttachment),
       pending: true,
+      waiting: null,
     })),
   ];
 
@@ -245,15 +298,46 @@ export function QueuedRunsControl({
     },
   }));
 
+  const queueListRef = useRef<HTMLOListElement>(null);
+  const newestKey = items.at(-1)?.key;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls a message that was just queued into view
+  useLayoutEffect(() => {
+    const list = queueListRef.current;
+    if (list && newestKey !== undefined) list.scrollTop = list.scrollHeight;
+  }, [newestKey]);
+
   if (items.length === 0) return null;
 
-  const remove = async (runId: RunId) => {
-    setBusyRunId(runId);
-    await cancel({
+  const remove = async (item: (typeof items)[number]) => {
+    if (item.waiting !== null) return sendOutbox.remove(item.waiting.id);
+    if (item.runId === null) return;
+    const removeOnceConnected = () =>
+      sendOutbox.removeQueued({
+        id: item.messageId,
+        environmentId: props.environmentId,
+        threadId: props.threadId,
+        createdAt: new Date().toISOString(),
+        text: item.text,
+      });
+    if (!props.connected) return removeOnceConnected();
+    setBusyRunId(item.runId);
+    const result = await cancel({
       environmentId: props.environmentId,
-      input: { threadId: props.threadId, runId },
+      input: { threadId: props.threadId, runId: item.runId },
     });
     setBusyRunId(null);
+    if (result._tag !== "Failure") return;
+    // An unanswered removal must not leave the message to run later.
+    if (isAtomCommandInterrupted(result) || isAtomCommandOutcomeUnknown(result)) {
+      return removeOnceConnected();
+    }
+    const error = squashAtomCommandFailure(result);
+    if (shouldRetryThreadOutboxDelivery(error)) return removeOnceConnected();
+    toastManager.add({
+      type: "error",
+      title: messages(msg("Could not remove the message")),
+      description: errorDisplayMessage(error, messages) ?? messages(msg("An error occurred.")),
+    });
   };
 
   const collapsible = items.length > QUEUE_VISIBLE_ROWS;
@@ -299,24 +383,44 @@ export function QueuedRunsControl({
           },
         )}`}
       </span>
-      <ol className="flex flex-col items-end gap-3" id={queueListId}>
+      <ol
+        ref={queueListRef}
+        className={cn(
+          "flex flex-col items-end gap-3",
+          items.length > QUEUE_ROWS_BEFORE_SCROLL &&
+            "max-h-68 overflow-y-auto [scrollbar-width:thin]",
+        )}
+        id={queueListId}
+      >
         {visibleItems.map((item, position) => {
+          const reply = messageReply(item.text, item.context?.records);
           const previewText = isAttachmentOnlyBootstrapPrompt(item.text)
             ? ""
             : trimMessageText(
                 composerFileLinksToPlainText(
-                  replaceComposerContextReferences(item.text, (reference) => reference.label),
+                  replaceComposerContextReferences(
+                    reply?.text ?? item.text,
+                    (reference) => reference.label,
+                  ),
                 ),
               );
           const lastCollapsedRow = collapsible && !showAll && position === visibleItems.length - 1;
           const isEditing = item.runId !== null && item.runId === props.editingRunId;
+          const looksSent = item.looksSent && !isEditing;
+          const isRemoving =
+            item.messageId !== null && props.removingMessageIds.includes(item.messageId);
+          const failure = item.waiting?.failure ?? null;
           // The server decides on the agent's text, and a goal command can stop the turn.
           const sentText = { text: item.message?.text ?? item.text, attachments: item.attachments };
           const movesCommandFirst = isSlashCommand(sentText) && parseGoalCommand(sentText) === null;
           return (
             <li
               key={item.key}
-              aria-label={gt`Queued message ${{ position: position + 1 }} of ${{ total: items.length }}, not sent`}
+              aria-label={
+                looksSent
+                  ? undefined
+                  : gt`Queued message ${{ position: position + 1 }} of ${{ total: items.length }}, not sent`
+              }
               aria-posinset={position + 1}
               aria-setsize={items.length}
               aria-current={isEditing ? "true" : undefined}
@@ -325,9 +429,11 @@ export function QueuedRunsControl({
               <QueuedMessage
                 environmentId={props.environmentId}
                 message={item.message}
+                reply={reply}
                 previewText={previewText}
                 thumbnails={item.thumbnails}
                 isEditing={isEditing}
+                looksSent={looksSent}
                 timestampFormat={props.timestampFormat}
                 onOpenThread={props.onOpenThread}
                 onImageExpand={props.onImageExpand}
@@ -365,7 +471,35 @@ export function QueuedRunsControl({
                     )}
                   </span>
                 ) : null}
-                {canSendRun(item.startsOwnTurn, item.stopBlocksPromotion) && !isEditing ? (
+                {isRemoving ? (
+                  <WaitingStatus>
+                    {props.connected ? <T>Removing</T> : <T>Removed once reconnected</T>}
+                  </WaitingStatus>
+                ) : failure !== null ? (
+                  <>
+                    <span role="alert" className="px-1 text-destructive-foreground">
+                      {gt`Not sent: ${{ reason: failure.reason }}`}
+                    </span>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => {
+                        if (item.waiting !== null) void sendOutbox.retry(item.waiting.id);
+                      }}
+                    >
+                      <RotateCwIcon />
+                      <T>Try again</T>
+                    </Button>
+                  </>
+                ) : item.waiting !== null ? (
+                  <WaitingStatus>
+                    {props.connected ? <T>Sending</T> : <T>Sends once reconnected</T>}
+                  </WaitingStatus>
+                ) : null}
+                {item.waiting === null &&
+                !isRemoving &&
+                canSendRun(item.startsOwnTurn, item.stopBlocksPromotion) &&
+                !isEditing ? (
                   <>
                     <SharedTooltipTrigger
                       render={<span className="flex shrink-0" />}
@@ -417,10 +551,9 @@ export function QueuedRunsControl({
                   </>
                 ) : null}
                 {item.pending ? (
-                  <span className="flex items-center gap-1 px-1">
-                    <Clock3Icon aria-hidden className="size-3" />
+                  <WaitingStatus>
                     <T>Saving</T>
-                  </span>
+                  </WaitingStatus>
                 ) : null}
                 {isEditing ? (
                   <>
@@ -440,50 +573,53 @@ export function QueuedRunsControl({
                 ) : (
                   <>
                     {/* The span keeps the tooltip, and its reason, on a disabled button. */}
-                    <SharedTooltipTrigger
-                      render={<span className="flex shrink-0" />}
-                      label={
-                        props.editBlockedReason ??
-                        (item.serverIndex === queued.length - 1 && props.editShortcutLabel
-                          ? gt`Edit in the composer (${{ shortcut: props.editShortcutLabel }})`
-                          : gt`Edit in the composer`)
-                      }
-                    >
-                      <Button
-                        size="icon-xs"
-                        variant="ghost-muted"
-                        aria-label={gt`Edit queued message`}
-                        disabled={
-                          item.runId === null ||
-                          !item.editable ||
-                          busyRunId !== null ||
-                          props.isSavingEdit === true ||
-                          props.editBlockedReason !== null
+                    {item.waiting === null ? (
+                      <SharedTooltipTrigger
+                        render={<span className="flex shrink-0" />}
+                        label={
+                          props.editBlockedReason ??
+                          (item.serverIndex === queued.length - 1 && props.editShortcutLabel
+                            ? gt`Edit in the composer (${{ shortcut: props.editShortcutLabel }})`
+                            : gt`Edit in the composer`)
                         }
-                        onClick={() => {
-                          if (item.runId !== null && item.messageId !== null) {
-                            props.onEditQueuedRun({
-                              runId: item.runId,
-                              messageId: item.messageId,
-                              text: item.text,
-                              attachments: item.attachments,
-                            });
-                          }
-                        }}
                       >
-                        <PencilIcon />
-                      </Button>
-                    </SharedTooltipTrigger>
+                        <Button
+                          size="icon-xs"
+                          variant="ghost-muted"
+                          aria-label={gt`Edit queued message`}
+                          disabled={
+                            item.runId === null ||
+                            !item.editable ||
+                            busyRunId !== null ||
+                            props.isSavingEdit === true ||
+                            props.editBlockedReason !== null
+                          }
+                          onClick={() => {
+                            if (item.runId !== null) {
+                              props.onEditQueuedRun({
+                                runId: item.runId,
+                                messageId: item.messageId,
+                                text: item.text,
+                                attachments: item.attachments,
+                              });
+                            }
+                          }}
+                        >
+                          <PencilIcon />
+                        </Button>
+                      </SharedTooltipTrigger>
+                    ) : null}
                     <SharedTooltipTrigger
                       render={
                         <Button
                           size="icon-xs"
                           variant="ghost-muted"
                           aria-label={gt`Remove queued message`}
-                          disabled={item.runId === null || busyRunId !== null}
-                          onClick={() => {
-                            if (item.runId !== null) void remove(item.runId);
-                          }}
+                          disabled={
+                            isRemoving ||
+                            (item.waiting === null && (item.runId === null || busyRunId !== null))
+                          }
+                          onClick={() => void remove(item)}
                         />
                       }
                       label={
@@ -501,6 +637,11 @@ export function QueuedRunsControl({
           );
         })}
       </ol>
+      {wait !== null && explainsWait ? (
+        <p role="status" className="self-end pe-2 text-end text-xs text-muted-foreground">
+          {presentQueuedMessageWait(wait.reason, messages).detail}
+        </p>
+      ) : null}
       {collapsible ? (
         <div className="self-end pe-1 text-xs pointer-coarse:[&_[data-slot=inline-button]]:relative pointer-coarse:[&_[data-slot=inline-button]]:after:absolute pointer-coarse:[&_[data-slot=inline-button]]:after:-inset-x-1.5 pointer-coarse:[&_[data-slot=inline-button]]:after:-inset-y-3.5">
           <InlineButton
@@ -531,6 +672,15 @@ export function QueuedRunsControl({
         </div>
       ) : null}
     </section>
+  );
+}
+
+function WaitingStatus(props: { readonly children: ReactNode }) {
+  return (
+    <span className="flex items-center gap-1 px-1">
+      <Clock3Icon aria-hidden className="size-3" />
+      {props.children}
+    </span>
   );
 }
 
@@ -576,13 +726,48 @@ function QueuedMessageText(props: {
   );
 }
 
+function QueuedMessageReply({
+  reply: { citation, label },
+  looksSent,
+}: {
+  readonly reply: MessageReply;
+  readonly looksSent: boolean;
+}) {
+  const gt = useGT();
+  const line = (
+    <span
+      className={cn(
+        "flex min-w-0 items-center gap-1.5 text-xs",
+        // The muted tone is too faint on the filled bubble.
+        looksSent ? "text-foreground/70" : "text-muted-foreground",
+      )}
+    >
+      <ReplyIcon aria-hidden className="size-3.5 shrink-0" />
+      <span className="truncate">
+        <span className="font-medium text-foreground/80">
+          {gt({ context: "banner title; the message being replied to follows" })`Replying to`}
+        </span>
+        {` ${label}`}
+      </span>
+    </span>
+  );
+  return citation === null ? (
+    line
+  ) : (
+    <CitationSourceLink citation={citation}>{line}</CitationSourceLink>
+  );
+}
+
 /** A queued turn wears its sent form's attribution; only the dashed edge and controls differ. */
 function QueuedMessage(props: {
   readonly environmentId: EnvironmentId;
   readonly message: QueuedRunMessage | undefined;
+  readonly reply: MessageReply | null;
   readonly previewText: string;
   readonly thumbnails: ReadonlyArray<ChatImageAttachment>;
   readonly isEditing: boolean;
+  /** Filled and without controls, like any sent message. */
+  readonly looksSent: boolean;
   readonly timestampFormat: TimestampFormat;
   readonly onOpenThread: (threadId: ThreadId, environmentId?: EnvironmentId) => void;
   readonly children: ReactNode;
@@ -635,12 +820,15 @@ function QueuedMessage(props: {
       {/* Dashed and unfilled: a turn that has not been sent yet. */}
       <div
         className={cn(
-          "flex min-w-0 max-w-[80%] flex-col rounded-2xl border border-dashed text-sm",
+          "flex min-w-0 max-w-[80%] flex-col rounded-2xl border text-sm",
+          props.looksSent ? "border-transparent bg-message" : "border-dashed",
           props.isEditing
             ? "border-primary/60 text-foreground"
-            : attribution === "guest"
-              ? "border-guest/50 text-muted-foreground"
-              : "border-muted-foreground/40 text-muted-foreground",
+            : props.looksSent
+              ? "text-message-foreground"
+              : attribution === "guest"
+                ? "border-guest/50 text-muted-foreground"
+                : "border-muted-foreground/40 text-muted-foreground",
           fold === null && "px-3 py-2",
           fold !== null && expanded && "w-full",
         )}
@@ -696,6 +884,9 @@ function QueuedMessage(props: {
                 ))}
               </span>
             ) : null}
+            {props.reply === null ? null : (
+              <QueuedMessageReply reply={props.reply} looksSent={props.looksSent} />
+            )}
             {/* In full, like a sent turn: a queued message is read before it is sent. */}
             {props.previewText ? (
               <QueuedMessageText text={props.previewText} environmentId={props.environmentId} />
@@ -726,7 +917,7 @@ function QueuedMessage(props: {
             />
           </span>
         ) : null}
-        {props.children}
+        {props.looksSent ? null : props.children}
       </div>
     </>
   );

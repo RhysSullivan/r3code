@@ -1,6 +1,6 @@
 /* One scene description, two renderers: inline SVG on screen and a 2D canvas for the PNG. */
 
-import { T3_WORDMARK_PATH } from "../t3WordmarkPath";
+import { LOGO_NAME_PATH } from "@t3tools/shared/logo";
 
 /** A one-colour logo and the box its ink sits in. */
 export interface Mark {
@@ -14,13 +14,13 @@ export interface Mark {
   }>;
 }
 
-/* The T sits on y=93 and is 56 tall; the 3 overshoots that box slightly, as a round glyph should. */
+/* The whole name, "R3Code". */
 export const T3_MARK: Mark = {
-  x: 15.5309,
-  y: 37,
-  w: 94.3941,
-  h: 56,
-  paths: [{ d: T3_WORDMARK_PATH }],
+  x: 0,
+  y: 0,
+  w: 194.935,
+  h: 49,
+  paths: [{ d: LOGO_NAME_PATH }],
 };
 
 export const SANS =

@@ -1332,7 +1332,7 @@ function WorkflowBeatRow({
       : null;
   // A question waits on a person until its step ends, answered or not; the list of open
   // questions drops it a moment before the step reports done.
-  const needsYou = (under && (asks || beat.kind === "ask")) || agentAsks !== null;
+  const waits = (under && (asks || beat.kind === "ask")) || agentAsks !== null;
   const model = modelSlug === null ? null : formatModelSlugName(modelSlug);
   const verb = (() => {
     if (!under) return null;
@@ -1396,7 +1396,7 @@ function WorkflowBeatRow({
       tone={
         failed
           ? "failed"
-          : needsYou
+          : waits
             ? "input"
             : under
               ? beat.kind === "sleep" || beat.kind === "wait" || beat.kind === "queue"
@@ -1422,7 +1422,7 @@ function WorkflowBeatRow({
       note={beat.kind === "agent" && (under || said === null) ? model : null}
       verb={verb}
       verbTone={
-        needsYou
+        waits
           ? "input"
           : beat.kind === "sleep" || beat.kind === "wait" || beat.kind === "queue"
             ? "quiet"
@@ -1972,7 +1972,7 @@ function DecisionLink({
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border px-3 py-2">
       <span className={cn("text-xs font-medium", WORKFLOW_TONE_CLASS.input)}>
-        <T context="the workflow run waits on a person">Needs you</T>
+        <T context="the workflow run waits on a person">Waiting</T>
       </span>
       <span dir="auto" className="min-w-0 flex-1 truncate text-sm">
         {view.title}
@@ -2044,7 +2044,7 @@ function WorkflowQuestionCard({
     <FeedCard tone="ask" label={view.title} reveal>
       <p className="flex items-center gap-2 text-xs text-muted-foreground">
         <span className={cn("font-medium", WORKFLOW_TONE_CLASS.input)}>
-          <T context="the workflow run waits on a person">Needs you</T>
+          <T context="the workflow run waits on a person">Waiting</T>
         </span>
         <span>
           <T>

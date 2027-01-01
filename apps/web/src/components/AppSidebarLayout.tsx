@@ -28,6 +28,7 @@ import {
 import { isEditableFocused } from "../lib/editableFocus";
 import { isKeyForDialog } from "../lib/openModal";
 import { isPreviewFocused } from "../lib/previewFocus";
+import { registerSidebarOpener } from "../lib/sidebarActivity";
 import { isTerminalFocused } from "../lib/terminalFocus";
 import { isModelPickerOpen } from "../modelPickerVisibility";
 import { navigateHistory } from "../navigationHistory";
@@ -333,7 +334,7 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
   // Wrapped fills the window under the dialogs, where this control would sit on top of it.
   const wrappedOpen = useLocation({ select: (location) => location.pathname === "/wrapped" });
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
-  const { toggleSidebar } = useSidebar();
+  const { isMobile, setOpen, setOpenMobile, toggleSidebar } = useSidebar();
   const mobileSidebarSheetMounted = useMobileSidebarSheetMounted();
   const isSidebarVisible = useSidebarVisibility();
   const environmentIdentificationMode = useEnvironmentIdentificationMode();
@@ -389,6 +390,12 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
       unsubscribe?.();
     };
   }, [keybindings, router, showSidebar, toggleSidebar, usagePageOpen]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers how the sidebar opens for commands from outside it, such as those of the command palette
+  useEffect(() => {
+    if (!showSidebar) return undefined;
+    return registerSidebarOpener(() => (isMobile ? setOpenMobile(true) : setOpen(true)));
+  }, [isMobile, setOpen, setOpenMobile, showSidebar]);
 
   // The control lives as long as the shell, so it carries the shell's commands. Created
   // once so re-renders never re-register them.

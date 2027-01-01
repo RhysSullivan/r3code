@@ -5,6 +5,7 @@ import type { ClosedView, ClosedViewEntry } from "./closedViewStore";
 import { openPreviewSession } from "./components/preview/openPreviewSession";
 import {
   openPanelInPlace,
+  isExternalReferenceSurface,
   rightPanelHostRef,
   type RightPanelSurface,
   selectThreadRightPanelState,
@@ -28,6 +29,10 @@ export function planNextReopen(
 ): { drop: ClosedViewEntry[]; restore: ClosedViewEntry | null } {
   const drop: ClosedViewEntry[] = [];
   for (const entry of entries) {
+    if (entry.kind === "panel-tab" && isExternalReferenceSurface(entry.surface)) {
+      drop.push(entry);
+      continue;
+    }
     const owner = ownerState(entry);
     if (!owner.environmentKnown) {
       if (!owner.catalogReady) break;

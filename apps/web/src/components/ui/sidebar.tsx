@@ -119,8 +119,9 @@ function useSidebarMobile() {
 }
 
 function useSidebarVisibility() {
-  const { isMobile, open, openMobile } = useSidebar();
-  return isMobile ? openMobile : open;
+  const context = React.use(SidebarContext);
+  if (!context) return false;
+  return context.isMobile ? context.openMobile : context.open;
 }
 
 /** Whether the mobile sidebar sheet covers the page; false outside a SidebarProvider. */
@@ -855,9 +856,12 @@ function SidebarFooter({ className, ...props }: React.ComponentProps<"div">) {
 function SidebarContent({
   className,
   fixedHeader,
+  fadesAtEnd = true,
   ...props
 }: React.ComponentProps<"div"> & {
   fixedHeader?: React.ReactNode;
+  /** Off where something stays at the lower edge while the rest scrolls behind it. */
+  fadesAtEnd?: boolean;
 }) {
   return (
     <>
@@ -870,7 +874,12 @@ function SidebarContent({
         // interaction boundary.
         viewportTabIndex={-1}
         render={<TooltipScrollDismissArea />}
-        className="h-auto min-h-0 flex-1 [&>[data-slot=scroll-area-viewport]]:[--fade-size:0.75rem]"
+        className={cn(
+          "h-auto min-h-0 flex-1 [&>[data-slot=scroll-area-viewport]]:[--fade-size:0.75rem]",
+          // Room for the titles, so that a row the keyboard gets to is not behind them.
+          !fadesAtEnd &&
+            "[&>[data-slot=scroll-area-viewport]]:scroll-pb-8 [@media(min-height:36rem)]:[&>[data-slot=scroll-area-viewport]]:scroll-pb-24 [&>[data-slot=scroll-area-viewport]]:mask-b-from-100%",
+        )}
       >
         {/* overflow-x-clip: touch hit areas (Button's 44px ::after) at the right edge must not give the list a sideways scroll. */}
         <div

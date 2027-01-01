@@ -1,8 +1,13 @@
-import { isLinkedThreadWorking, linkedThreadFailure } from "@t3tools/client-runtime/linked-thread";
+import {
+  isLinkedThreadWorking,
+  linkedThreadFailure,
+  linkedThreadReport,
+} from "@t3tools/client-runtime/linked-thread";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { T, useGT, useMessages, Var } from "gt-react";
 import { EyeIcon, PlugIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useState, type ReactNode } from "react";
+import ChatMarkdown from "../ChatMarkdown";
 import { SubagentPaneHeader } from "./SideThreadPane";
 
 import { useStableCallback } from "../../hooks/useStableCallback";
@@ -162,6 +167,7 @@ export function LinkedThread(props: {
     </Button>
   );
   const failure = error === null ? null : linkedThreadFailure(error, { via, label }, m);
+  const report = linkedThreadReport(error);
   const retryAction = failure?.retryable ? (
     <AlertAction>
       <Button size="sm" variant="outline" onClick={retry}>
@@ -215,6 +221,19 @@ export function LinkedThread(props: {
                   {retryAction}
                 </Alert>
               )}
+              {report === null ? null : (
+                <section className="mt-4 flex flex-col gap-2">
+                  <h2 className="text-xs text-muted-foreground">
+                    {gt`The report ${{ via }} received`}
+                  </h2>
+                  <ChatMarkdown
+                    text={report}
+                    cwd={undefined}
+                    environmentId={surface.viaEnvironmentId}
+                    threadRef={panelRef ?? undefined}
+                  />
+                </section>
+              )}
             </div>
           </div>
           <LinkedThreadComposer
@@ -233,6 +252,8 @@ export function LinkedThread(props: {
           syncing={syncing}
           historyControls={historyControls}
           turnItemSource={turnItemSource}
+          // Its server is not one this client reads the capabilities of.
+          showCaptainWork={false}
           attachmentUrls={noAttachmentUrls}
           onImageExpand={ignore}
           onFileOpen={ignore}

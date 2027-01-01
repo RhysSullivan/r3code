@@ -71,6 +71,8 @@ import {
   type PullRequestFilterOption,
 } from "~/components/pullRequest/PullRequestListFilters";
 import { type MessageResolver, type Unresolved } from "~/i18n/messages";
+import { cn } from "~/lib/utils";
+import { LoadOnScroll } from "../LoadOnScroll";
 import { resolveFilterOptions } from "../pullRequest/pullRequestListOptions";
 import { IssueFiltersMenu } from "./IssueListFilterPickers";
 import {
@@ -675,11 +677,20 @@ export function IssuesPage() {
           </Button>
         </div>
       ) : null}
-      {groups.map((group) => {
+      {groups.map((group, groupIndex) => {
         const presentation = issueTrackerPresentation(group.tracker.tracker);
         const showScope = new Set(group.rows.map((row) => row.scope.toLowerCase())).size > 1;
         return (
-          <section key={issueTrackerKey(group.tracker)} className="flex flex-col gap-1">
+          <section
+            key={issueTrackerKey(group.tracker)}
+            // A long tracker scrolls by itself, or its next pages would push the ones below out of reach.
+            className={cn(
+              "flex flex-col gap-1",
+              groupIndex < groups.length - 1 &&
+                (group.more.length > 0 || group.rows.length > PAGE_SIZE) &&
+                "max-h-[60vh] overflow-y-auto",
+            )}
+          >
             <h2 className="flex min-w-0 items-center gap-1.5 whitespace-nowrap px-3 text-xs font-medium text-muted-foreground">
               <presentation.Icon aria-hidden className="size-3.5 shrink-0" />
               <span className="shrink-0">{presentation.providerName}</span>
@@ -744,24 +755,28 @@ export function IssuesPage() {
               const moreFailure = page ? issueMoreFailureForHost(page, group.tracker.host) : null;
               return (
                 <Fragment key={environmentId}>
-                  {moreFailure === null ? null : (
-                    <p className="px-3 text-xs text-destructive">{moreFailure}</p>
+                  {moreFailure === null ? (
+                    <LoadOnScroll
+                      page={JSON.stringify(
+                        issueCursorsForHost(page?.nextCursors ?? {}, group.tracker.host),
+                      )}
+                      loading={loadingMore !== null || Boolean(page?.rereading)}
+                      onLoad={() => void loadMore(environmentId, group.tracker.host)}
+                    />
+                  ) : (
+                    <>
+                      <p className="px-3 text-xs text-destructive">{moreFailure}</p>
+                      <Button
+                        size="sm"
+                        variant="ghost-muted"
+                        className="self-start"
+                        disabled={loadingMore !== null}
+                        onClick={() => void loadMore(environmentId, group.tracker.host)}
+                      >
+                        <T>Retry</T>
+                      </Button>
+                    </>
                   )}
-                  <Button
-                    size="sm"
-                    variant="ghost-muted"
-                    className="self-start"
-                    disabled={loadingMore !== null}
-                    onClick={() => void loadMore(environmentId, group.tracker.host)}
-                  >
-                    {loadingMore === `${environmentId} ${group.tracker.host}` ? (
-                      <T>Loading…</T>
-                    ) : moreFailure === null ? (
-                      <T>Load more</T>
-                    ) : (
-                      <T>Retry</T>
-                    )}
-                  </Button>
                 </Fragment>
               );
             })}

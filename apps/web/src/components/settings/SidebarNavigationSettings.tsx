@@ -1,3 +1,4 @@
+import { isElectron } from "~/env";
 import {
   NAVIGATION_ENTRY_LABELS,
   OPTIONAL_NAVIGATION_ENTRIES,
@@ -12,6 +13,10 @@ import { Menu, MenuCheckboxItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { SettingResetButton, SettingsRow } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 
+const entries = isElectron
+  ? OPTIONAL_NAVIGATION_ENTRIES.filter((entry) => entry === "usage")
+  : OPTIONAL_NAVIGATION_ENTRIES;
+
 const NAVIGATION_ENTRY_ICONS = {
   pullRequests: PullRequestGlyph.pullRequest,
   issues: IssueGlyph.issue,
@@ -24,7 +29,7 @@ export function SidebarNavigationSettings() {
   const locale = useLocale();
   const setting = useSearchableSetting();
   const [hidden, setHidden] = useHiddenNavigationEntries();
-  const visible = OPTIONAL_NAVIGATION_ENTRIES.filter((entry) => !hidden.includes(entry));
+  const visible = entries.filter((entry) => !hidden.includes(entry));
   const summary =
     visible.length > 0
       ? new Intl.ListFormat(locale, { type: "conjunction", style: "narrow" }).format(
@@ -42,7 +47,7 @@ export function SidebarNavigationSettings() {
         </T>
       }
       resetAction={
-        hidden.length > 0 ? (
+        visible.length < entries.length ? (
           <SettingResetButton
             ariaLabel={gt`Show all navigation entries`}
             onClick={() => setHidden([])}
@@ -65,7 +70,7 @@ export function SidebarNavigationSettings() {
             <ChevronDownIcon aria-hidden />
           </MenuTrigger>
           <MenuPopup align="end">
-            {OPTIONAL_NAVIGATION_ENTRIES.map((entry) => {
+            {entries.map((entry) => {
               const Icon = NAVIGATION_ENTRY_ICONS[entry];
               const label = m(NAVIGATION_ENTRY_LABELS[entry]);
               return (

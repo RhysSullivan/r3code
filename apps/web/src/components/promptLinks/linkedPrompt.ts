@@ -9,6 +9,7 @@ import {
   useComposerDraftStore,
 } from "~/composerDraftStore";
 import { discardComposerDraftContent } from "~/lib/discardComposerDraft";
+import { closeReply } from "~/lib/placeReply";
 
 import { hasPendingKeys } from "../chat/pendingKeys";
 import { countPreparingComposerImages } from "../chat/preparingComposerImages";
@@ -40,6 +41,8 @@ export function placeLinkedPrompt(
 ): void {
   warnAboutHiddenCharacters(prompt, m);
   const place = () => {
+    // The prompt is the chat's own draft, which has to show for the user to read it.
+    closeReply();
     useComposerDraftStore.getState().setPrompt(target, prompt.text);
     toastManager.add({
       type: "info",

@@ -58,6 +58,8 @@ export function SnoozedThreadStatusLine(props: {
 
 export function SettledThreadStatusLine(props: {
   readonly settledAt: string | null;
+  /** A group chat is closed and reopened, not settled. */
+  readonly isGroupChat: boolean;
   readonly isUnsettling: boolean;
   readonly actionDisabled: boolean;
   readonly onAction: () => void;
@@ -66,6 +68,18 @@ export function SettledThreadStatusLine(props: {
   const messages = useMessages();
   const nowMinute = useNowMinute();
   const nowMs = Date.parse(`${nowMinute}:00.000Z`);
+  if (props.isGroupChat) {
+    return (
+      <ThreadStatusLine
+        icon={<CheckCircle2Icon />}
+        label={gt({ context: "a group chat that is over" })`Closed`}
+        clockMinute={nowMinute}
+        actionLabel={gt`Reopen`}
+        actionDisabled={props.actionDisabled || props.isUnsettling}
+        onAction={props.onAction}
+      />
+    );
+  }
   return (
     <ThreadStatusLine
       icon={<CheckCircle2Icon />}

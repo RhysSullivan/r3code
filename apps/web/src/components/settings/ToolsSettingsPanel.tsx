@@ -846,7 +846,7 @@ function McpGatewayServerRow({
           topRoundedOnNarrow && "@max-[42rem]/tools-table:rounded-t-xl",
         )}
       >
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 items-center gap-x-2 @max-[42rem]/tools-table:flex-wrap">
           <McpServerTitle
             name={server.name}
             icon={server.icon}

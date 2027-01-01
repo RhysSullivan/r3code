@@ -1,3 +1,5 @@
+import { readLocalApi } from "~/localApi";
+import { isElectron } from "~/env";
 import { useMessages, msg } from "gt-react";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
@@ -343,6 +345,10 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   const addPullRequestSurface = () => {
     if (!supportsPullRequests || activeThreadRef === null || pullRequestPanelTarget === null)
       return;
+    if (isElectron) {
+      void readLocalApi()?.shell.openExternal(pullRequestPanelTarget.url).catch(console.error);
+      return;
+    }
     useRightPanelStore
       .getState()
       .openPullRequest(activeThreadRef, withPullRequestUrlHost(pullRequestPanelTarget));

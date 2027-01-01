@@ -1,3 +1,4 @@
+import { desktopWorkflowUrl } from "./WorkflowReferences";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { workflowReferenceThreadId } from "@t3tools/client-runtime/workflows";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -54,7 +55,7 @@ export interface WorkflowsSearch extends WorkflowPaneState {
   /** The list to return to from a file, which always opens on its own server. */
   readonly definitions?: boolean | "all";
   readonly file?: string | undefined;
-  /** Only what needs you, worked through as a queue, instead of every run. */
+  /** Only open questions, worked through as a queue, instead of every run. */
   readonly view?: "queue";
   /** The picked question's run shows in place of the question. */
   readonly detail?: "run";
@@ -226,6 +227,11 @@ export function WorkflowsPage() {
       ...toggleWorkflowPaneTab(runId === search.run ? pane : {}, tab),
     });
   const openReference = (runId: string, reference: WorkflowRunSubject) => {
+    const external = desktopWorkflowUrl(reference);
+    if (external) {
+      void readLocalApi()?.shell.openExternal(external).catch(console.error);
+      return;
+    }
     // A thread opens as an agent's does, as its transcript.
     const threadId = workflowReferenceThreadId(reference);
     togglePane(
@@ -347,7 +353,7 @@ export function WorkflowsPage() {
               >
                 <Toggle value="queue">
                   <T context="workflow runs that wait on the user, worked through one by one">
-                    Needs you
+                    Questions
                   </T>
                 </Toggle>
                 <Toggle value="all">

@@ -8,7 +8,11 @@ import type { UnifiedSettings } from "@t3tools/contracts/settings";
 import { createModelSelection, normalizeSelectionOptions } from "@t3tools/shared/model";
 import { useMessages } from "gt-react";
 import type { Dispatch } from "react";
-import type { ComposerThreadTarget, DraftSessionState } from "../../composerDraftStore";
+import {
+  chatOfTarget,
+  type ComposerThreadTarget,
+  type DraftSessionState,
+} from "../../composerDraftStore";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { useApplyThreadModelPick } from "./useApplyThreadModelPick";
 import type { deriveThreadStructureRuntime } from "@t3tools/client-runtime/state/thread-execution";
@@ -182,7 +186,9 @@ export function useComposerSelection(input: ComposerSelectionInput) {
           activeThread.modelSelection.model === model,
       },
     );
-    const storedDraft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+    const storedDraft = useComposerDraftStore
+      .getState()
+      .getComposerDraft(chatOfTarget(composerDraftTarget));
     const draft = draftModelSelectionApplies(storedDraft, threadHasStarted(activeThread))
       ? storedDraft
       : null;

@@ -1,3 +1,5 @@
+import { readLocalApi } from "~/localApi";
+import { isElectron } from "~/env";
 import { changeRequestTermKind, type ChangeRequestTermKind } from "./pullRequest/changeRequestTerm";
 import {
   scopeProjectRef,
@@ -28,7 +30,7 @@ import type {
   ThreadLinkedPullRequest,
   ThreadPullRequestLink,
 } from "@t3tools/contracts/threadPullRequest";
-import { mSource, msg, T, useGT, useMessages, Var, plural, part, select } from "gt-react";
+import { mSource, msg, T, useGT, useMessages, plural, part, select } from "gt-react";
 import { FolderGit2Icon, TerminalIcon } from "lucide-react";
 import type { MessageResolver } from "../i18n/messages";
 import {
@@ -50,9 +52,9 @@ import { useRender } from "@base-ui/react/use-render";
 import {
   type ComponentType,
   type ReactNode,
-  type AnimationEvent,
   type MouseEvent,
   type ReactElement,
+  useState,
 } from "react";
 import { cn } from "../lib/utils";
 import { textDirection } from "../textDirection";
@@ -60,7 +62,6 @@ import {
   preloadPullRequestDetailPanel,
   preloadThreadPullRequestsPanel,
 } from "./chat/rightPanelSurfacePreload";
-import { Button } from "./ui/button";
 import { revealThreadTerminal } from "../lib/revealThreadTerminal";
 import { threadPopoutWindow } from "../threadPopoutStore";
 import { preloadThreadTerminalDrawer } from "./PersistentThreadTerminals";
@@ -98,6 +99,7 @@ import { resolvePullRequestState } from "./pullRequest/pullRequestPresentation";
 import { ThreadDetailsIssueRows } from "./chat/ThreadDetailsIssueRows";
 import { IssueGlyph, issueStatePresentation } from "./issue/issuePresentation";
 import { useSidebarLinkedIssueState } from "../state/issues";
+import { LoadOnScroll } from "./LoadOnScroll";
 
 export interface PrStatusIndicator {
   label: string;
@@ -655,7 +657,6 @@ function PullRequestBadge({
           projectId={projectId}
           pullRequests={pullRequests}
           onOpenPullRequest={onOpenPullRequest}
-          onShowAll={onOpenList}
         />
       ) : number !== undefined && url !== undefined ? (
         <ul className="flex flex-col gap-1">
@@ -716,47 +717,9 @@ function ThreadLinkBadge({
   );
 }
 
-// Hover previews stay short: rendering hundreds of rows froze the page and
-// filled the screen. The full list lives in the Linked items tab.
-const LINKED_ITEMS_PREVIEW_LIMIT = 8;
-
-function LinkedItemsOverflow({
-  hidden,
-  onShowAll,
-}: {
-  hidden: number;
-  onShowAll?: (() => void) | undefined;
-}) {
-  if (hidden <= 0) return null;
-  if (!onShowAll) {
-    return (
-      <div className="px-1 pt-1 text-muted-foreground">
-        <T>
-          +<Var>{hidden}</Var> more
-        </T>
-      </div>
-    );
-  }
-  return (
-    <Button
-      variant="ghost-muted"
-      size="xs"
-      className="mt-1 w-full justify-start"
-      onPointerEnter={preloadThreadPullRequestsPanel}
-      onFocus={preloadThreadPullRequestsPanel}
-      onPointerDown={(event) => event.stopPropagation()}
-      onClick={(event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        onShowAll();
-      }}
-    >
-      <T>
-        +<Var>{hidden}</Var> more in Linked items
-      </T>
-    </Button>
-  );
-}
+// Rendering hundreds of rows froze the page, and each reads its state from the host, so a hover
+// preview mounts them as it scrolls.
+const LINKED_ITEMS_PAGE = 8;
 
 export function ThreadLinkedIssueBadgeControl({
   render,
@@ -780,6 +743,7 @@ export function ThreadLinkedIssueBadgeControl({
   side?: ThreadLinkBadgeSide | undefined;
 }) {
   const gt = useGT();
+  const [mounted, setMounted] = useState(LINKED_ITEMS_PAGE);
   const firstIssue = issues[0];
   const issueCount = issues.length;
   const issueState = useSidebarLinkedIssueState(environmentId, liveStatus ? issues : undefined);
@@ -806,6 +770,10 @@ export function ThreadLinkedIssueBadgeControl({
       onClick: (event: MouseEvent<HTMLElement>) => {
         event.preventDefault();
         event.stopPropagation();
+        if (isElectron && issueCount === 1 && firstIssue?.tracker === "github") {
+          void readLocalApi()?.shell.openExternal(firstIssue.url).catch(console.error);
+          return;
+        }
         onOpenList();
       },
     },
@@ -821,16 +789,19 @@ export function ThreadLinkedIssueBadgeControl({
       side={side}
     >
       <ThreadDetailsIssueRows
-        links={issues.slice(0, LINKED_ITEMS_PREVIEW_LIMIT)}
+        links={issues.slice(0, mounted)}
         threadRef={threadRef}
         compact={false}
         mountScope="sidebar-tooltip"
         {...(onActivate ? { onOpen: onActivate } : {})}
       />
-      <LinkedItemsOverflow
-        hidden={issueCount - LINKED_ITEMS_PREVIEW_LIMIT}
-        onShowAll={onOpenList}
-      />
+      {issueCount > mounted ? (
+        <LoadOnScroll
+          page={mounted}
+          pagesWithoutScrolling={0}
+          onLoad={() => setMounted(mounted + LINKED_ITEMS_PAGE)}
+        />
+      ) : null}
     </ThreadLinkBadge>
   );
 }
@@ -840,16 +811,18 @@ export function ThreadPullRequestsMiniList({
   projectId,
   pullRequests,
   onOpenPullRequest,
-  onShowAll,
 }: {
   environmentId: EnvironmentId;
   projectId: ProjectId | null;
   pullRequests: ReadonlyArray<ThreadPullRequestLink>;
   onOpenPullRequest?: (event: MouseEvent<HTMLAnchorElement>, url: string) => void;
-  onShowAll?: (() => void) | undefined;
 }) {
   const gt = useGT();
-  const { shown, hiddenCount } = previewChains(openFirstPullRequestListLines(pullRequests));
+  const [mounted, setMounted] = useState(LINKED_ITEMS_PAGE);
+  const { shown, hiddenCount } = previewChains(
+    openFirstPullRequestListLines(pullRequests),
+    mounted,
+  );
   if (shown.length === 0) return null;
   // A thread can link stacks from more than one host, so each stack names its own.
   const stackTerm = (lines: ReadonlyArray<PullRequestListLine>) =>
@@ -912,19 +885,25 @@ export function ThreadPullRequestsMiniList({
           ),
         )}
       </ul>
-      <LinkedItemsOverflow hidden={hiddenCount} onShowAll={onShowAll} />
+      {hiddenCount > 0 ? (
+        <LoadOnScroll
+          page={mounted}
+          pagesWithoutScrolling={0}
+          onLoad={() => setMounted(mounted + LINKED_ITEMS_PAGE)}
+        />
+      ) : null}
     </>
   );
 }
 
-function previewChains(lines: ReadonlyArray<PullRequestListLine>) {
+function previewChains(lines: ReadonlyArray<PullRequestListLine>, mounted: number) {
   const shown: Array<Array<PullRequestListLine>> = [];
-  for (const line of lines.slice(0, LINKED_ITEMS_PREVIEW_LIMIT)) {
+  for (const line of lines.slice(0, mounted)) {
     const last = shown.at(-1);
     if (last !== undefined && last[0]!.chainKey === line.chainKey) last.push(line);
     else shown.push([line]);
   }
-  return { shown, hiddenCount: lines.length - LINKED_ITEMS_PREVIEW_LIMIT };
+  return { shown, hiddenCount: lines.length - mounted };
 }
 
 function LinkedPullRequestMiniListItem({
@@ -1108,16 +1087,6 @@ export function terminalStatusFromRunningIds(
   };
 }
 
-function synchronizeTerminalPulse(event: AnimationEvent<SVGSVGElement>) {
-  if (event.animationName !== "status-pulse") return;
-
-  for (const animation of event.currentTarget.getAnimations()) {
-    if ("animationName" in animation && animation.animationName === "status-pulse") {
-      animation.startTime = 0;
-    }
-  }
-}
-
 export function ThreadTerminalStatusButton({
   threadRef,
   terminalIds,
@@ -1167,10 +1136,7 @@ export function ThreadTerminalStatusButton({
       }
       label={label}
     >
-      <TerminalIcon
-        className="size-3.5 motion-safe:animate-status-pulse"
-        onAnimationStart={synchronizeTerminalPulse}
-      />
+      <TerminalIcon className="size-3.5 motion-safe:animate-status-pulse" />
     </SharedTooltipTrigger>
   );
 }
@@ -1382,7 +1348,6 @@ export function ThreadRowTrailingStatus({ thread }: { thread: SidebarThreadSumma
         >
           <TerminalIcon
             className={`size-3 ${terminalStatus.pulse ? "motion-safe:animate-status-pulse" : ""}`}
-            onAnimationStart={synchronizeTerminalPulse}
           />
         </SharedTooltipTrigger>
       ) : null}

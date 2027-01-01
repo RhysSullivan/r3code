@@ -1,13 +1,62 @@
 import { useGT } from "gt-react";
 import { ChevronDownIcon, ChevronUpIcon } from "lucide-react";
 import { WorkLogBlock } from "./WorkLog";
-import { use } from "react";
+import { use, useState, type ReactNode } from "react";
+import {
+  AGENT_ROWS_BEFORE_SCROLL,
+  AGENT_ROWS_PAGE,
+  orderAgentRows,
+} from "@t3tools/client-runtime/state/subagentRuntime";
+import { observeIntersection } from "../../lib/observeIntersection";
 import { V2LifecycleRow } from "./V2LifecycleRow";
 import { FeedbackRequestCard } from "./FeedbackRequestCard";
 import { HandoffRequestCard } from "./HandoffRequestCard";
 import { LinkRequestCard } from "./LinkRequestCard";
 import { SecretRequestCard } from "./SecretRequestCard";
 import { TimelineRowCtx, type TimelineRow } from "./timelineRowContext";
+
+type AgentRow = Extract<TimelineRow, { kind: "event" }>["projectedItem"];
+
+function AgentRows(props: {
+  readonly agents: ReadonlyArray<AgentRow>;
+  readonly renderAgent: (agent: AgentRow) => ReactNode;
+}) {
+  const gt = useGT();
+  const [mounted, setMounted] = useState(AGENT_ROWS_PAGE);
+  const scrolls = props.agents.length > AGENT_ROWS_BEFORE_SCROLL;
+  return (
+    <div
+      {...(scrolls && {
+        role: "group",
+        "aria-label": gt`Subagents`,
+        // Lets the keyboard scroll it.
+        tabIndex: 0,
+        className:
+          "max-h-60 overflow-y-auto rounded-md [scrollbar-width:thin] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70",
+      })}
+    >
+      {orderAgentRows(props.agents, ({ item }) => item)
+        .slice(0, mounted)
+        .map(props.renderAgent)}
+      {mounted < props.agents.length ? (
+        <div
+          key={mounted}
+          className="h-px"
+          ref={(end) => {
+            if (end === null) return undefined;
+            return observeIntersection(
+              end,
+              (entry) => {
+                if (entry.isIntersecting) setMounted(mounted + AGENT_ROWS_PAGE);
+              },
+              { root: end.parentElement, rootMargin: "240px 0px" },
+            );
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}
 
 export function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "event" }> }) {
   const ctx = use(TimelineRowCtx);
@@ -27,15 +76,18 @@ export function V2EventTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
     const Chevron = disclosure?.expanded ? ChevronUpIcon : ChevronDownIcon;
     return (
       <WorkLogBlock continues={row.continuesWorkLog}>
-        {(row.subagents ?? [row.projectedItem]).map(({ item: child }) => (
-          <V2LifecycleRow
-            key={child.id}
-            environmentId={ctx.activeThreadEnvironmentId}
-            item={child}
-            runs={ctx.runs}
-            onOpenThread={ctx.onOpenThread}
-          />
-        ))}
+        <AgentRows
+          agents={row.subagents ?? [row.projectedItem]}
+          renderAgent={({ item: child }) => (
+            <V2LifecycleRow
+              key={child.id}
+              environmentId={ctx.activeThreadEnvironmentId}
+              item={child}
+              runs={ctx.runs}
+              onOpenThread={ctx.onOpenThread}
+            />
+          )}
+        />
         {disclosure ? (
           <button
             type="button"

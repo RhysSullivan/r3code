@@ -1,3 +1,7 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Build plugins read package files before an Effect runtime exists.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeURL from "node:url";
 import * as NodeZlib from "node:zlib";
 
 import react from "@vitejs/plugin-react";
@@ -14,11 +18,13 @@ import pdfjsPkg from "pdfjs-dist/package.json" with { type: "json" };
 import { DEV_PROXIED_PATH_PREFIXES } from "@t3tools/shared/devProxy";
 
 import { cliTestFiles } from "../../scripts/lib/cli-test-files";
+import { productNameVitePlugins } from "../../scripts/lib/product-name-build";
 import { loadRepoEnv } from "../../scripts/lib/public-config";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version";
 import { testWorkerLimit } from "../../packages/shared/src/testing/workerLimit";
 import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
 import { desktopFrontendPlugin } from "./vite/desktopFrontend";
+import { cacheCompiledMessages } from "./vite/messageCompiler";
 import { tailwindPlugins } from "./vite/tailwind";
 import { warmBundledDevPlugin } from "./vite/warmBundledDev";
 import { formatAppDisplayName, resolveWebAppStageLabel } from "./src/branding.logic";
@@ -127,9 +133,32 @@ function pendingResponsePlugin(): Plugin {
   };
 }
 
+// Vitest gives a page 60 s to connect. On a cold cache the page first waits for Vite to scan every
+// browser test for packages and bundle them, which takes minutes on a busy machine, and a run cut
+// off there never saves its cache. So the server only counts as started once the packages are there.
+function bundledBeforeConnectingPlugin(): Plugin {
+  return {
+    name: "t3code:test-bundled-before-connecting",
+    configureServer(server) {
+      const listen = server.listen;
+      server.listen = async (...args) => {
+        const listening = await listen(...args);
+        const optimizer = server.environments.client.depsOptimizer;
+        await optimizer?.scanProcessing;
+        await Promise.all(
+          Object.values(optimizer?.metadata.discovered ?? {}).map(
+            (dependency) => dependency.processing,
+          ),
+        );
+        return listening;
+      };
+    },
+  };
+}
+
 const browserTestProject = {
   extends: true,
-  plugins: [pendingResponsePlugin()],
+  plugins: [pendingResponsePlugin(), bundledBeforeConnectingPlugin()],
   // Pre-bundle lazy browser and worker dependencies to avoid mid-run reloads.
   optimizeDeps: {
     include: [
@@ -166,8 +195,9 @@ const browserTestProject = {
   test: {
     name: "browser",
     include: ["src/**/*.browser.test.{ts,tsx}"],
-    hookTimeout: 15_000,
-    testTimeout: 15_000,
+    // On a busy machine one click can take over 15 s.
+    hookTimeout: 60_000,
+    testTimeout: 60_000,
     setupFiles: ["./test/browserSetup.ts"],
     api: { port: browserTestApiPort, strictPort: false },
     browser: {
@@ -357,6 +387,38 @@ function dropUnreferencedAssetsPlugin(): Plugin {
 // slices (`<Face>/...`), 27 MB each. Our Office previews hand the engines whole faces through
 // `loadBundledFontBytes` and never a sliced provider, so only the whole files are ever fetched.
 const CJK_SLICE_ENTRY = /^[ \t]*"[^"\n/]+\/[^"\n]*": \(\) => new URL\([^\n]*\),?[ \t]*$/gm;
+// Reading an attached Office file for an agent uses the engines that the web client ships, so they
+// stay when a build leaves the viewer out.
+const officeEngines = () =>
+  [
+    ["@betteroffice/docx", "edit/docx_edit_bg.wasm"],
+    ["@betteroffice/pptx", "pptx_wasm_bg.wasm"],
+    ["@betteroffice/xlsx", "xlsx_wasm_bg.wasm"],
+  ].map(([name, file]) =>
+    NodeURL.fileURLToPath(
+      new URL(`./node_modules/${name}/dist/generated/${file}`, import.meta.url),
+    ),
+  );
+function officeEnginesPlugin(): Plugin {
+  return {
+    name: "t3code:office-engines",
+    apply: (_config, { command }) =>
+      command === "build" && process.env.VITE_WITHOUT_OFFICE_VIEWER === "1",
+    buildStart() {
+      for (const path of officeEngines()) {
+        // Under a name of its own, or the plugin above drops it as unreferenced.
+        const name = `${NodePath.basename(path, ".wasm")}-kept.wasm`;
+        this.emitFile({
+          type: "asset",
+          name,
+          fileName: `assets/${name}`,
+          source: NodeFS.readFileSync(path),
+        });
+      }
+    },
+  };
+}
+
 function wholeCjkFontsOnlyPlugin(): Plugin {
   return {
     name: "t3code:whole-cjk-fonts-only",
@@ -412,6 +474,21 @@ const configuredAllowedHosts = (process.env.T3CODE_DEV_ALLOWED_HOSTS ?? "")
   .filter((entry) => entry.length > 0);
 const allowedHosts = [".ts.net", ...configuredAllowedHosts];
 
+/** Lets an open page find out that a newer interface replaced the one it runs. */
+function interfaceVersionPlugin(version: string): Plugin {
+  return {
+    name: "t3code:interface-version",
+    apply: "build",
+    generateBundle() {
+      this.emitFile({
+        type: "asset",
+        fileName: "version.json",
+        source: JSON.stringify({ version }),
+      });
+    },
+  };
+}
+
 export default defineConfig(({ command, mode }) => {
   // `vp dev` and `--built` dev pair this client with a server run from source, which reports the
   // manifest version. Only a production build is paired with a packed server.
@@ -445,7 +522,9 @@ export default defineConfig(({ command, mode }) => {
       desktopFrontendPlugin(),
       chunkCycleGuardPlugin(),
       dropUnreferencedAssetsPlugin(),
+      interfaceVersionPlugin(configuredAppVersion),
       wholeCjkFontsOnlyPlugin(),
+      officeEnginesPlugin(),
       builtDev
         ? undefined
         : thirdPartyLicensesPlugin({
@@ -460,12 +539,20 @@ export default defineConfig(({ command, mode }) => {
       tanstackRouter({ autoCodeSplitting: true }),
       // Precompute before React Compiler, without loading GT's compiler in dev or tests (generaltranslation/gt#3093).
       command === "build"
-        ? import("@generaltranslation/compiler").then(({ vite }) => vite())
+        ? import("@generaltranslation/compiler").then(({ vite }) =>
+            cacheCompiledMessages(
+              vite(),
+              NodePath.resolve(import.meta.dirname, "../.."),
+              process.env.T3CODE_WEB_MESSAGE_CACHE,
+            ),
+          )
         : undefined,
       react({ compiler: true }),
       tailwindPlugins(bundledDev),
       warmBundledDevPlugin(),
       bundledDev ? bundledDevStableNamesPlugin() : undefined,
+      // Last, so that GT has hashed each English text by then.
+      productNameVitePlugins(),
     ],
     optimizeDeps: {
       include: [

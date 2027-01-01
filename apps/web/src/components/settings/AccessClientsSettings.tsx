@@ -310,7 +310,7 @@ function ClientsTable(props: {
   ].filter(({ rows }) => rows.length > 0);
   return (
     <div
-      className="overflow-hidden rounded-[inherit] [--table-min-width:calc(10rem+var(--environments)*8rem)] sm:[--table-min-width:calc(18rem+var(--environments)*8rem)]"
+      className="overflow-hidden rounded-[inherit] [--table-min-width:calc(9.5rem+var(--environments)*8rem)] sm:[--table-min-width:calc(18rem+var(--environments)*8rem)]"
       style={{ "--environments": environments.length } as CSSProperties}
     >
       <Table layout="fixed" aria-label={gt`Clients`}>
@@ -327,7 +327,7 @@ function ClientsTable(props: {
               <TableHead key={environment.environmentId} scope="col">
                 <SharedTooltipTrigger
                   render={
-                    <span className="flex min-w-0 items-center gap-1.5">
+                    <span className="flex min-w-0 items-center gap-1 sm:gap-1.5">
                       <EnvironmentMachineIcon
                         aria-hidden
                         kind={environment.machine}

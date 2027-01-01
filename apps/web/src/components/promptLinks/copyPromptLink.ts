@@ -15,7 +15,11 @@ import {
   sanitizeLinkedPrompt,
 } from "@t3tools/shared/promptLinks";
 
-import { type ComposerThreadTarget, useComposerDraftStore } from "~/composerDraftStore";
+import {
+  type ComposerThreadTarget,
+  useComposerDraftStore,
+  chatOfTarget,
+} from "~/composerDraftStore";
 import { writeTextToClipboard } from "~/hooks/useCopyToClipboard";
 import { configuredHostedAppUrl } from "~/hostedPairing";
 import { draftModelSelectionApplies } from "~/lib/chatThreadActions";
@@ -46,14 +50,16 @@ export function composerPromptLink(input: {
   readonly threadStarted: boolean;
   readonly withContext: boolean;
 }): string | null {
-  const draft = useComposerDraftStore.getState().getComposerDraft(input.target);
+  const drafts = useComposerDraftStore.getState();
+  const draft = drafts.getComposerDraft(input.target);
   if (!draft) return null;
+  const settings = drafts.getComposerDraft(chatOfTarget(input.target));
   // A link carries plain text, so context chips become their labels, as on a sent message.
   const prompt = replaceComposerContextReferences(draft.prompt, (reference) => reference.label);
   if (!input.withContext) return promptLinkFor(prompt);
   const selection =
-    (draft.activeProvider && draftModelSelectionApplies(draft, input.threadStarted)
-      ? draft.modelSelectionByProvider[draft.activeProvider]
+    (settings?.activeProvider && draftModelSelectionApplies(settings, input.threadStarted)
+      ? settings.modelSelectionByProvider[settings.activeProvider]
       : undefined) ?? input.threadModelSelection;
   const provider = selection
     ? (input.providers.find((candidate) => candidate.instanceId === selection.instanceId)?.driver ??

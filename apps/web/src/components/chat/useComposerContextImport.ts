@@ -454,7 +454,9 @@ export function useComposerContextImport(input: {
                     ? existing.record.id
                     : undefined,
                 })
-              : existing?.kind === "thread" || existing?.kind === "environment"
+              : existing?.kind === "thread" ||
+                  existing?.kind === "environment" ||
+                  existing?.kind === "project"
                 ? existing.record
                 : existing
                   ? (uploadedContextRecordFromDraft(existing) ?? undefined)
@@ -537,9 +539,10 @@ export function useComposerContextImport(input: {
           rewritten.set(record.contextId, imported.contextId);
           break;
         }
-        case "environment": {
-          // A machine means the same machine from any thread, so a pasted one is kept,
-          // but not in an answer to an agent's question, which carries no machines.
+        case "environment":
+        case "project": {
+          // A machine or project means the same one from any thread, so a pasted one is kept,
+          // but not in an answer to an agent's question, which carries neither.
           if (questionAttachmentTarget !== null) break;
           addComposerDraftEnvironmentContexts(composerDraftTarget, [record], {
             appendReference: false,

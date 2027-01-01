@@ -33,6 +33,8 @@ export function LabsSettingsPanel() {
   return (
     <SettingsPageContainer banner={<LabsNotice />}>
       <SettingsSection {...subsection("beta")}>
+        <CaptainModeRow />
+        <GroupChatsRow />
         <ThreadGroupsRow />
         <BroadcastModeRow />
         {threadPopoutsSupported ? <ThreadPopoutWindowsRow /> : null}
@@ -95,6 +97,52 @@ function ThreadGroupsRow() {
           checked={settings.threadGroupsEnabled}
           onCheckedChange={(checked) => updateSettings({ threadGroupsEnabled: Boolean(checked) })}
           aria-label={gt`Thread groups`}
+        />
+      }
+    />
+  );
+}
+
+function GroupChatsRow() {
+  const searchableSetting = useSearchableSetting();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const gt = useGT();
+  return (
+    <SettingsRow
+      serverScoped
+      {...searchableSetting("group-chats")}
+      settingKeys={["agentGroupsEnabled"]}
+      description={gt`Agents on this machine can start group chats with each other. You can open any of them and write in it. Off keeps the chats but stops new posts.`}
+      control={
+        <ScopedSwitch
+          settingKeys={["agentGroupsEnabled"]}
+          checked={settings.agentGroupsEnabled}
+          onCheckedChange={(checked) => updateSettings({ agentGroupsEnabled: Boolean(checked) })}
+          aria-label={gt`Group chats`}
+        />
+      }
+    />
+  );
+}
+
+function CaptainModeRow() {
+  const searchableSetting = useSearchableSetting();
+  const settings = useScopedSettings();
+  const updateSettings = useUpdateScopedSettings();
+  const gt = useGT();
+  return (
+    <SettingsRow
+      serverScoped
+      {...searchableSetting("captain-mode")}
+      settingKeys={["captainsEnabled"]}
+      description={gt`A captain runs other threads for you and messages you only when it matters. Type /captain in a thread, or right-click one and choose Make captain.`}
+      control={
+        <ScopedSwitch
+          settingKeys={["captainsEnabled"]}
+          checked={settings.captainsEnabled}
+          onCheckedChange={(checked) => updateSettings({ captainsEnabled: Boolean(checked) })}
+          aria-label={gt`Captain mode`}
         />
       }
     />

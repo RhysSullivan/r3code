@@ -1,4 +1,5 @@
 import { workspaceAreaProps } from "../lib/workspaceFocus";
+import { followNewThreadMachine } from "../lib/followNewThreadMachine";
 import { readNewThreadProjectRef } from "../lib/newThreadProject";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import { deadlineAfter } from "@t3tools/client-runtime/clock";
@@ -94,12 +95,17 @@ function IndexDraftLanding() {
       .then((opened) => {
         if (opened === null) {
           setStartState((state) => ({ ...state, retryRequest: state.retryRequest + 1 }));
+          return;
         }
+        followNewThreadMachine(
+          opened.draftId,
+          () => router.state.location.pathname === `/draft/${opened.draftId}`,
+        );
       })
       .catch(() => {
         setStartState((state) => ({ ...state, failed: true }));
       });
-  }, [attempt, handleNewThread, mostRecentProject]);
+  }, [attempt, handleNewThread, mostRecentProject, router]);
 
   if (mostRecentProject !== null) {
     return startState.failed ? (

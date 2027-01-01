@@ -1,3 +1,6 @@
+import { desktopReferenceUrl } from "~/lib/desktopReferences";
+import { isElectron } from "~/env";
+import { readLocalApi } from "~/localApi";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { parsePullRequestAnchor } from "@t3tools/shared/pullRequestAnchor";
@@ -67,6 +70,7 @@ export function pullRequestLinkPanelTarget(input: {
   readonly primaryEnvironmentId: EnvironmentId | null;
   readonly lendHostProject: boolean;
 }) {
+  if (isElectron) return null;
   // Read at click time: every provider status push replaces the config map, and
   // subscribing would hand every rendered link a new handler. Projects likewise, so a
   // link can resolve against a snapshot that arrived after this handler was built.
@@ -117,7 +121,8 @@ export function useOpenChangeRequestLink(
   });
   const openLink = useOpenLink(threadRef);
   return (event, targetUrl, targetThreadRef, targetEnvironmentId, onCommitUnavailable) => {
-    if (!openInApp || shouldOpenPullRequestExternally(event)) return false;
+    if (!openInApp || shouldOpenPullRequestExternally(event) || desktopReferenceUrl(targetUrl))
+      return false;
     const clickedThreadRef = targetThreadRef ?? threadRef;
     const resolvedThreadRef = clickedThreadRef ? rightPanelHostRef(clickedThreadRef) : undefined;
     const resolvedPanelRef = panelRef ?? resolvedThreadRef;
@@ -345,9 +350,13 @@ export function useOpenPrLink(threadRef?: ScopedThreadRef) {
     if (openInBrowser && isAnchor) return false;
 
     event.preventDefault();
-    if (!openInBrowser && openChangeRequest(event, prUrl, targetThreadRef)) return true;
+    if (!isElectron && !openInBrowser && openChangeRequest(event, prUrl, targetThreadRef))
+      return true;
 
-    void openLink(prUrl, { event, threadRef: targetThreadRef }).catch((error: unknown) => {
+    const pending = isElectron
+      ? readLocalApi()?.shell.openExternal(prUrl)
+      : openLink(prUrl, { event, threadRef: targetThreadRef });
+    void pending?.catch((error: unknown) => {
       console.error(error);
       toastManager.add(
         stackedThreadToast({

@@ -1,3 +1,4 @@
+import type { AnswerLink } from "@t3tools/client-runtime/message-reply";
 import type { ProviderMentionSkill } from "@t3tools/client-runtime/providerSkills";
 import type { ToolCallDiffTarget } from "../../diffPanelStore";
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
@@ -48,6 +49,7 @@ export interface TurnItemSource {
 }
 
 export interface TimelineRowSharedState {
+  replyOrigins?: ReadonlyMap<string, readonly AnswerLink[]>;
   pendingApprovals: ReadonlyMap<RuntimeRequestId, PendingApproval>;
   respondingRequestIds: ReadonlyArray<RuntimeRequestId>;
   canOperateThread: boolean;

@@ -15,7 +15,9 @@ import {
 import { msg, useGT, useMessages } from "gt-react";
 import { TriangleAlertIcon } from "lucide-react";
 import {
+  Children,
   createContext,
+  isValidElement,
   memo,
   use,
   useState,
@@ -23,6 +25,8 @@ import {
   type CSSProperties,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+  type SyntheticEvent,
 } from "react";
 
 import {
@@ -251,10 +255,15 @@ export function ChatMarkdownImage(props: {
     | undefined;
   readonly actionsSource: MediaActionSource;
   readonly originalUrl?: string | undefined;
+  /** Names the file, to know its shape by when it is drawn again. */
+  readonly sizeKey?: string | undefined;
+  /** Known to be taller than wide, which lets more of them stand side by side. */
+  readonly isPortrait?: boolean | undefined;
   readonly onImageExpand?: ((preview: ExpandedImagePreview) => void) | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
+  const portrait = props.isPortrait ? "" : undefined;
   const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const src = props.src ?? loadedSrc;
@@ -263,7 +272,10 @@ export function ChatMarkdownImage(props: {
   // Cached images are complete before `onLoad` can fire.
   const markLoadedIfComplete = (image: HTMLImageElement | null) => {
     if (!image) return;
-    if (image.complete && image.naturalWidth > 0) setLoadedSrc(image.currentSrc || image.src);
+    if (image.complete && image.naturalWidth > 0) {
+      rememberSize(props.sizeKey, { width: image.naturalWidth, height: image.naturalHeight });
+      setLoadedSrc(image.currentSrc || image.src);
+    }
     markdownImageItems.set(image, {
       src,
       name: props.alt.trim() || "image",
@@ -273,7 +285,11 @@ export function ChatMarkdownImage(props: {
     return cancelDetachedImage(image);
   };
   const imageEvents = (loadingSrc: string) => ({
-    onLoad: () => {
+    onLoad: ({ currentTarget }: SyntheticEvent<HTMLImageElement>) => {
+      rememberSize(props.sizeKey, {
+        width: currentTarget.naturalWidth,
+        height: currentTarget.naturalHeight,
+      });
       setLoadedSrc(loadingSrc);
       setFailedSrc(null);
     },
@@ -292,6 +308,7 @@ export function ChatMarkdownImage(props: {
           src={src}
           alt={props.alt}
           data-markdown-copy={props.copyMarkdown}
+          data-portrait={portrait}
           decoding="async"
           loading="lazy"
           className={cn(
@@ -329,6 +346,7 @@ export function ChatMarkdownImage(props: {
       <span
         id={props.imageProps?.id}
         data-markdown-copy={props.copyMarkdown}
+        data-portrait={portrait}
         className={cn(
           CHAT_MARKDOWN_MEDIA_LAYOUT_CLASS_NAME,
           CHAT_MARKDOWN_IMAGE_FRAME_CLASS_NAME,
@@ -360,6 +378,71 @@ export function ChatMarkdownImage(props: {
   );
 }
 
+const REMEMBERED_SIZES = 1_000;
+const shownSizes = new Map<string, AssetImageDimensions>();
+/** Media that a list draws again takes its own shape at once, so nothing around it moves. */
+function rememberSize(key: string | undefined, { width, height }: AssetImageDimensions) {
+  if (key === undefined || width === 0 || height === 0) return;
+  shownSizes.delete(key);
+  shownSizes.set(key, { width, height });
+  if (shownSizes.size > REMEMBERED_SIZES) {
+    const [oldest] = shownSizes.keys();
+    if (oldest !== undefined) shownSizes.delete(oldest);
+  }
+}
+
+interface MediaRowNode {
+  readonly type: string;
+  readonly tagName?: string;
+  readonly value?: string;
+  readonly properties?: Readonly<Record<string, unknown>>;
+  readonly children?: ReadonlyArray<MediaRowNode>;
+}
+
+/** The captions of a paragraph that holds nothing but two or more pictures, or null for others. */
+export function mediaRowCaptions(node: MediaRowNode | undefined): ReadonlyArray<string> | null {
+  const captions: string[] = [];
+  for (const child of node?.children ?? []) {
+    if (child.type === "text" ? child.value?.trim() === "" : child.tagName === "br") continue;
+    if (child.tagName !== "img") return null;
+    const { alt } = child.properties ?? {};
+    captions.push(typeof alt === "string" ? alt.trim() : "");
+  }
+  return captions.length > 1 ? captions : null;
+}
+
+/**
+ * Pictures written on one line, such as a before and an after, stand side by side where they are
+ * still large enough to compare, each with its alt text under it.
+ */
+export function ChatMarkdownMediaRow(props: {
+  readonly captions: ReadonlyArray<string>;
+  readonly children: ReactNode;
+}) {
+  const pictures = Children.toArray(props.children).filter(
+    (child) => isValidElement(child) && child.type !== "br",
+  );
+  return (
+    <p className="chat-markdown-media-row">
+      {pictures.map((picture, index) => (
+        <span key={isValidElement(picture) ? picture.key : index}>
+          {picture}
+          {props.captions[index] ? (
+            <span
+              // The picture's own alt text says it to a screen reader.
+              aria-hidden
+              data-thread-find-ignore
+              className="text-xs text-muted-foreground"
+            >
+              {props.captions[index]}
+            </span>
+          ) : null}
+        </span>
+      ))}
+    </p>
+  );
+}
+
 export function ChatMarkdownVideo(props: {
   readonly src: string | null;
   readonly alt: string;
@@ -372,15 +455,26 @@ export function ChatMarkdownVideo(props: {
   readonly actionsSource?: MediaActionSource | undefined;
   readonly onRetry?: (() => Promise<unknown>) | undefined;
 }) {
+  const { mediaIdentity } = props;
+  const [size, setSize] = useState(
+    () => (mediaIdentity === undefined ? undefined : shownSizes.get(mediaIdentity)) ?? null,
+  );
   return (
     <MediaVideoPlayer
+      playsClips
+      onNaturalDimensions={(natural) => {
+        rememberSize(mediaIdentity, natural);
+        setSize(natural);
+      }}
       key={props.mediaIdentity ?? props.copyMarkdown ?? props.src}
       src={props.src}
       sourceFailed={props.sourceFailed}
       unavailableDetail={props.unavailableDetail}
       label={props.alt}
       originalUrl={props.originalUrl}
-      style={props.style}
+      style={
+        props.style ?? (size === null ? undefined : authoredImageSizeStyle(size.width, size.height))
+      }
       copyMarkdown={props.copyMarkdown}
       className={cn(
         CHAT_MARKDOWN_MEDIA_LAYOUT_CLASS_NAME,
@@ -410,7 +504,7 @@ type ChatMarkdownAssetResource = Extract<
   }
 >;
 
-export function threadPanelRoot(ref: ScopedThreadRef): string | undefined {
+function threadPanelRoot(ref: ScopedThreadRef): string | undefined {
   const shell = readThreadShell(ref);
   if (!shell) return undefined;
   return (
@@ -546,8 +640,12 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
       : fallbackSrc === undefined
         ? null
         : fallbackSrc + (props.srcFragment ?? "");
+  const sizeKey = JSON.stringify([props.environmentId, resource, props.srcFragment]);
+  const [rememberedSize] = useState(() => shownSizes.get(sizeKey));
   const knownSize =
-    (assetUrl._tag === "Success" ? assetUrl.imageDimensions : undefined) ?? props.knownSize;
+    (assetUrl._tag === "Success" ? assetUrl.imageDimensions : undefined) ??
+    props.knownSize ??
+    rememberedSize;
   const maxHeightRem = props.maxHeightRem ?? 30;
   const unavailable = assetUrl._tag === "Failure" && fallbackSrc === undefined;
   const style =
@@ -581,7 +679,7 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
         copyMarkdown={props.copyMarkdown}
         originalUrl={props.originalUrl}
         style={props.style}
-        mediaIdentity={JSON.stringify([props.environmentId, props.resource, props.srcFragment])}
+        mediaIdentity={sizeKey}
         // Re-signing cannot grant the file access this connection lacks.
         onRetry={missingFileAccess ? undefined : refreshAssetUrl}
         actionsSource={actionsSource}
@@ -591,7 +689,8 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
 
   return (
     <ChatMarkdownImage
-      key={JSON.stringify([props.environmentId, props.resource, props.srcFragment])}
+      key={sizeKey}
+      sizeKey={sizeKey}
       src={src}
       sourceFailed={unavailable}
       unavailableDetail={unavailableDetail}
@@ -607,6 +706,7 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
       imageProps={props.imageProps}
       actionsSource={actionsSource}
       originalUrl={props.originalUrl}
+      isPortrait={knownSize !== undefined && knownSize.height > knownSize.width}
       onImageExpand={props.onImageExpand}
     />
   );

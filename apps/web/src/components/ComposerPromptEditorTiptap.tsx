@@ -588,6 +588,14 @@ function ComposerSkillNodeView({ node }: NodeViewProps) {
   );
 }
 
+function citationsIn(doc: ProseMirrorNode) {
+  const found: { readonly node: ProseMirrorNode; readonly pos: number }[] = [];
+  doc.descendants((node, pos) => {
+    if (node.type.name === "composer-citation") found.push({ node, pos });
+  });
+  return found;
+}
+
 const ComposerCitationExtension = Node.create({
   name: "composer-citation",
   group: "inline",
@@ -613,6 +621,30 @@ const ComposerCitationExtension = Node.create({
   addProseMirrorPlugins() {
     return [
       new Plugin({
+        // Pasted text can bring quotes of its own, and a draft keeps one. As part of the paste, so
+        // that one undo takes back both.
+        appendTransaction(transactions, before, state) {
+          if (!transactions.some((tr) => tr.docChanged)) return null;
+          const quotes = citationsIn(state.doc);
+          if (quotes.length < 2) return null;
+          const known = new Set(citationsIn(before.doc).map(({ node }) => node));
+          const kept = quotes.findLast(({ node }) => !known.has(node)) ?? quotes.at(-1);
+          const { tr } = state;
+          for (const quote of quotes.toReversed()) {
+            if (quote === kept) continue;
+            const end = quote.pos + quote.node.nodeSize;
+            const { comment } = quote.node.attrs.citation as AssistantCitation;
+            if (comment) tr.replaceWith(quote.pos, end, state.schema.text(comment));
+            else
+              tr.delete(
+                quote.pos,
+                state.doc.textBetween(end, Math.min(end + 1, state.doc.content.size)) === " "
+                  ? end + 1
+                  : end,
+              );
+          }
+          return tr;
+        },
         props: {
           handleDOMEvents: {
             // Tiptap hands a mousedown on the source link to ProseMirror, which would select the

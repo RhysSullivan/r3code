@@ -488,6 +488,8 @@ function GuestThread({
             projection={projection}
             historyControls={historyControls}
             turnItemSource={turnItemSource}
+            // A new page can reach a server before the server's own update, so it may not filter yet.
+            showCaptainWork={false}
             attachmentUrls={attachmentUrls}
             onImageExpand={openExpandedImage}
             onFileOpen={openFile}

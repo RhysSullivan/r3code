@@ -1,3 +1,4 @@
+import { isElectron } from "~/env";
 import { useGT } from "gt-react";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { EditorId } from "@t3tools/contracts/editor";
@@ -21,6 +22,7 @@ import { trackRequiredChunkLoad } from "../../lib/chunkReloadGuard";
 import { lazyPanel } from "../../lib/lazyPanel";
 import type { SideChatParentPanel } from "../../lib/sideChatPane";
 import {
+  isExternalReferenceSurface,
   type FileTabMode,
   type RightPanelSurface,
   useRightPanelStore,
@@ -252,6 +254,7 @@ function SelectedSurface(props: RightPanelSurfaceContentProps) {
   const { surface, threadRef, visible, onCloseSurface } = props;
   const gt = useGT();
   if (surface === null) return null;
+  if (isExternalReferenceSurface(surface)) return null;
   switch (surface.kind) {
     case "preview":
       return (
@@ -378,17 +381,21 @@ function SelectedSurface(props: RightPanelSurfaceContentProps) {
             }}
             url={surface.url}
             threadRef={threadRef}
-            onSelectPullRequest={(reference) => {
-              useRightPanelStore.getState().openPullRequest(threadRef, {
-                ...(surface.environmentId === undefined
-                  ? {}
-                  : { environmentId: surface.environmentId }),
-                projectId: reference.projectId,
-                repository: reference.repository,
-                number: reference.number,
-                ...(reference.host ? { host: reference.host } : {}),
-              });
-            }}
+            onSelectPullRequest={
+              isElectron
+                ? undefined
+                : (reference) => {
+                    useRightPanelStore.getState().openPullRequest(threadRef, {
+                      ...(surface.environmentId === undefined
+                        ? {}
+                        : { environmentId: surface.environmentId }),
+                      projectId: reference.projectId,
+                      repository: reference.repository,
+                      number: reference.number,
+                      ...(reference.host ? { host: reference.host } : {}),
+                    });
+                  }
+            }
             onSelectIssue={({ host, ...reference }) => {
               useRightPanelStore.getState().openIssue(threadRef, {
                 ...(surface.environmentId === undefined

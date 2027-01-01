@@ -24,7 +24,14 @@ import {
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
 import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
-import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  EnvironmentId,
+  MessageId,
+  ProjectId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@t3tools/contracts/chatAttachment";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { PreviewAnnotationPayload } from "@t3tools/contracts/ipc";
@@ -40,6 +47,7 @@ import {
   ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import { serializeAssistantCitation } from "@t3tools/shared/assistantCitations";
 import { createModelSelection } from "@t3tools/shared/model";
 
 const CODEX_INSTANCE = ProviderInstanceId.make("codex");
@@ -64,6 +72,7 @@ import {
   clearAllComposerDraftHistory,
   getOrCreateComposerDraftPayloads,
 } from "@t3tools/client-runtime/composer-editor/draft-history-cache";
+import { responseContextRecord } from "./lib/composerContextRecords";
 import { createMemoryStorage } from "./lib/storage";
 
 import {
@@ -98,11 +107,14 @@ import { insertInlineContextReference } from "@t3tools/client-runtime/composer-e
 import { buildMessageContext, terminalContextReference } from "./lib/composerContextRecords";
 import {
   environmentContextRecord,
+  projectContextRecord,
   threadContextRecord,
 } from "@t3tools/shared/composerContextReferences";
 import { formatTerminalContextReference, type TerminalContextDraft } from "./lib/terminalContext";
 import { createDeferredStorage } from "./lib/storage";
 import { questionAttachmentDraftId } from "./questionAttachments";
+import { recallComposerMessage } from "./components/chat/composerPromptHistory";
+import { hydrateQueuedEditContext } from "./components/chat/queuedMessageEdit";
 
 function makeImage(input: {
   id: string;
@@ -886,6 +898,79 @@ describe("composerDraftStore context persistence", () => {
       expect(sharedStorage.getItem(pictureKey)).toBeNull();
     });
 
+    it("opens a reply as another tab left it, and not over it", async () => {
+      const quote = responseContextRecord({
+        citation: {
+          version: 1,
+          ...threadRef,
+          messageId: MessageId.make("asked"),
+          text: "May I order the hoses?",
+          start: 0,
+          end: 22,
+          prefix: "",
+          suffix: "",
+        },
+        itemId: TurnItemId.make("asked"),
+        subagents: [],
+      });
+      const reply = { ...threadRef, replyMessageId: quote.citation.messageId };
+      const replyKey = composerTargetKey(reply);
+      // Begun before replies had drafts of their own, so both tabs have it as the chat's.
+      const { uploader, editor } = await openTabs((tab) => {
+        tab.setPrompt(threadRef, "Yes");
+        tab.setReplyTo(threadRef, quote);
+      });
+      const { placeReply } = await import("./lib/placeReply");
+      uploader.moveComposerContent(threadRef, reply);
+      uploader.setPrompt(reply, "Yes, the green ones, by Friday");
+      await vi.advanceTimersByTimeAsync(300);
+
+      placeReply(threadRef, quote);
+      expect(editor.getComposerDraft(reply)?.prompt).toBe("Yes, the green ones, by Friday");
+      await vi.advanceTimersByTimeAsync(300);
+      expect(readSavedDrafts(sharedStorage)[replyKey]?.prompt).toBe(
+        "Yes, the green ones, by Friday",
+      );
+      editor.clearComposerContent(reply);
+      placeReply(threadRef, quote);
+      expect(editor.getComposerDraft(reply)?.prompt).toBe("");
+      await vi.advanceTimersByTimeAsync(300);
+      expect(readSavedDrafts(sharedStorage)[replyKey]).toBeUndefined();
+    });
+
+    it("does not move a reply over the one another tab began to the same message", async () => {
+      const quoteOf = (id: string) =>
+        responseContextRecord({
+          citation: {
+            version: 1,
+            ...threadRef,
+            messageId: MessageId.make(id),
+            text: "Which one?",
+            start: 0,
+            end: 10,
+            prefix: "",
+            suffix: "",
+          },
+          itemId: TurnItemId.make(id),
+          subagents: [],
+        });
+      const beds = { ...threadRef, replyMessageId: MessageId.make("beds") };
+      const { uploader, editor } = await openTabs(seedText);
+      const { placeReply, replyInstead } = await import("./lib/placeReply");
+      uploader.setPrompt(beds, "The sunny one");
+      uploader.setReplyTo(beds, quoteOf("beds"));
+      await vi.advanceTimersByTimeAsync(300);
+
+      const hoses = { ...threadRef, replyMessageId: MessageId.make("hoses") };
+      placeReply(threadRef, quoteOf("hoses"));
+      editor.setPrompt(hoses, "Yes");
+      replyInstead(hoses, quoteOf("beds"));
+      await vi.advanceTimersByTimeAsync(300);
+      const saved = readSavedDrafts(sharedStorage);
+      expect(saved[composerTargetKey(beds)]?.prompt).toBe("The sunny one");
+      expect(saved[composerTargetKey(hoses)]?.prompt).toBe("Yes");
+    });
+
     it("leaves the other tab's draft alone after a send with no follow-up", async () => {
       const editor = await openEditorBeforeUpload(seedSettings);
       editor.setPrompt(threadRef, "sent message");
@@ -1013,6 +1098,69 @@ describe("composerDraftStore context persistence", () => {
   });
 });
 
+describe("composerDraftStore replies", () => {
+  const threadRef = scopeThreadRef(TEST_ENVIRONMENT_ID, ThreadId.make("replies"));
+  const cite = (text: string, comment?: string) => ({
+    version: 1 as const,
+    ...threadRef,
+    messageId: MessageId.make(text),
+    text,
+    start: 0,
+    end: text.length,
+    prefix: "",
+    suffix: "",
+    ...(comment === undefined ? {} : { comment }),
+  });
+  const reply = (text: string) =>
+    responseContextRecord({
+      citation: cite(text),
+      itemId: TurnItemId.make(text),
+      subagents: [],
+    });
+  const [hoses, barrel] = [cite("hoses"), cite("barrel")].map(serializeAssistantCitation);
+  const read = () => {
+    const draft = useComposerDraftStore.getState().getComposerDraft(threadRef);
+    return [draft?.replyTo?.citation.text ?? null, draft?.prompt];
+  };
+  beforeEach(resetComposerDraftStore);
+
+  it("keeps one of them, the newest, and what the user wrote", () => {
+    const store = useComposerDraftStore.getState();
+    store.setPrompt(threadRef, "Yes please");
+    store.setReplyTo(threadRef, reply("beds"));
+    store.setReplyTo(threadRef, reply("timer"));
+    expect(read()).toEqual(["timer", "Yes please"]);
+    store.setPrompt(threadRef, `Yes ${hoses} please`);
+    expect(read()).toEqual([null, `Yes ${hoses} please`]);
+    store.setPrompt(threadRef, `${barrel} Yes ${hoses} please`);
+    expect(read()).toEqual([null, `${barrel} Yes please`]);
+
+    const noted = serializeAssistantCitation(cite("barrel", "Full by noon"));
+    store.setPrompt(threadRef, `Yes ${noted} please`);
+    store.setReplyTo(threadRef, reply("beds"));
+    expect(read()).toEqual(["beds", "Yes Full by noon please"]);
+    store.setReplyTo(threadRef, null);
+    expect(read()).toEqual([null, "Yes Full by noon please"]);
+  });
+
+  it("keeps the last one of a draft from before", () => {
+    const { merge } = useComposerDraftStore.persist.getOptions();
+    const store = useComposerDraftStore.getState();
+    const loaded = (prompt: string, replyTo: ReturnType<typeof reply> | null) => {
+      store.setPrompt(threadRef, "Draft");
+      const saved = JSON.parse(
+        JSON.stringify(partializeComposerDraftStoreState(useComposerDraftStore.getState())),
+      );
+      const key = scopedThreadKey(threadRef);
+      Object.assign(saved.draftsByThreadKey[key], { prompt, ...(replyTo ? { replyTo } : {}) });
+      const draft = merge!(saved, useComposerDraftStore.getInitialState()).draftsByThreadKey[key];
+      return [draft?.replyTo?.citation.text ?? null, draft?.prompt];
+    };
+    expect(loaded(`${hoses} Yes ${barrel} please`, null)).toEqual([null, `Yes ${barrel} please`]);
+    expect(loaded(`${hoses} Yes`, reply("beds"))).toEqual(["beds", "Yes"]);
+  });
+});
+
 describe("composerDraftStore thread contexts", () => {
   const threadId = ThreadId.make("thread-with-context");
   const threadRef = scopeThreadRef(TEST_ENVIRONMENT_ID, threadId);
@@ -1096,6 +1244,39 @@ describe("composerDraftStore environment contexts", () => {
         label: "Hetzner vps",
         environmentId: "environment-vps",
       },
+    ]);
+  });
+
+  it("keeps a mentioned project through persistence, a queued edit and prompt history", () => {
+    const store = useComposerDraftStore.getState();
+    const project = projectContextRecord({
+      environmentId: TEST_ENVIRONMENT_ID,
+      slug: "evergreen",
+      name: "Evergreen",
+      mainThreadId: ThreadId.make("evergreen-main"),
+    });
+    store.setPrompt(threadRef, "Move this to");
+    store.addEnvironmentContexts(threadRef, [project, vps]);
+    const text = draftFor(threadId, TEST_ENVIRONMENT_ID)!.prompt;
+    expect(text).toContain(`[Evergreen](t3-context://v1/project/${project.contextId})`);
+
+    const hydrated = useComposerDraftStore.persist.getOptions().merge!(
+      JSON.parse(
+        JSON.stringify(partializeComposerDraftStoreState(useComposerDraftStore.getState())),
+      ),
+      useComposerDraftStore.getInitialState(),
+    );
+    const restored = hydrated.draftsByThreadKey[scopedThreadKey(threadRef)]!;
+    expect(restored.environmentContexts).toEqual([project, vps]);
+    expect(restored.prompt).toBe(text);
+
+    const context = { version: 1 as const, records: [project, vps] };
+    expect(hydrateQueuedEditContext({ threadId, sentText: text, context })).toMatchObject({
+      environmentContexts: [project, vps],
+    });
+    expect(recallComposerMessage({ text, context }).mentions.environmentContexts).toEqual([
+      project,
+      vps,
     ]);
   });
 });

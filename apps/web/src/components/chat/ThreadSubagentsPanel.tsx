@@ -58,6 +58,7 @@ import { selectThreadRightPanelState, useRightPanelStore } from "~/rightPanelSto
 import {
   readThreadShell,
   useDescendantSubagentShells,
+  useTakenOverThere,
   useHiddenThreadKeys,
   useProjects,
   useQuietThreadProjection,
@@ -153,7 +154,7 @@ function formatCompactPreview(raw: string | null | undefined): string | null {
   return subagentCardDetail(cleaned.length > 0 ? cleaned : raw);
 }
 
-function focusOpenedPanelThread(parentRef: ScopedThreadRef, childThreadId: ThreadId) {
+export function focusOpenedPanelThread(parentRef: ScopedThreadRef, childThreadId: ThreadId) {
   const kind = sideThreadKindOf(
     readThreadShell(scopeThreadRef(parentRef.environmentId, childThreadId))?.source ?? null,
   );
@@ -872,6 +873,7 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
   const hiddenKeys = useHiddenThreadKeys();
   const allProjects = useProjects();
   const reopenedRemoteTasks = useReopenedRemoteTasks(threadRef);
+  const takenOverThere = useTakenOverThere(threadRef);
   const openSurfaces = useRightPanelStore(
     (state) => selectThreadRightPanelState(state.byThreadKey, threadRef).surfaces,
   );
@@ -897,6 +899,7 @@ export function ThreadSubagentsPanel({ threadRef }: { readonly threadRef: Scoped
     projection,
     shells: descendantShells,
     reopenedRemoteTaskIds: reopenedRemoteTasks,
+    takenOverThere,
     isThreadHidden: (targetId) => hiddenKeys.has(threadKey({ environmentId, threadId: targetId })),
     excludedChildIds: useAtomValue(environmentThreadShells.excludedSubagentIdsAtom(threadRef)),
     resolve: m,

@@ -9,6 +9,9 @@ interface ImportMetaEnv {
   readonly VITE_HOSTED_APP_URL: string;
   readonly VITE_HOSTED_APP_CHANNEL: string;
   readonly VITE_RELEASE_CHANNEL: string;
+  readonly VITE_AUTOMATIC_DEPLOYS?: string;
+  readonly VITE_ENGLISH_ONLY?: string;
+  readonly VITE_WITHOUT_OFFICE_VIEWER?: string;
   readonly VITE_CLERK_PUBLISHABLE_KEY: string;
   readonly VITE_CLERK_JWT_TEMPLATE: string;
   readonly VITE_CLERK_CLI_OAUTH_CLIENT_ID: string;

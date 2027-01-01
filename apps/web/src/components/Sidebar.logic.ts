@@ -1045,40 +1045,10 @@ export function isSidebarNestedLinkClick(target: EventTarget | null): boolean {
 
 /** An environment filter restricts automatic targets to the visible groups. */
 export function shouldCreateNewThreadInCurrentProject(
-  hasEnvironmentFilter: boolean,
   openProjectGroupCount: number,
   projectGroupCount: number,
 ): boolean {
-  return !hasEnvironmentFilter && (openProjectGroupCount === 1 || projectGroupCount === 0);
-}
-
-/**
- * A sidebar filtered to one project already says where the next thread belongs,
- * so New skips the picker there. A project grouped across environments keeps the
- * viewed thread's environment when that thread belongs to the group.
- */
-export function resolveScopedNewThreadProjectRef<
-  TRef extends { readonly environmentId: string; readonly projectId: string },
->(input: {
-  shiftKey: boolean;
-  scopedProjectGroups: readonly {
-    readonly environmentId: string;
-    readonly id: string;
-    readonly memberProjectRefs: readonly TRef[];
-  }[];
-  viewed: { readonly environmentId: string; readonly projectId: string } | null | undefined;
-}): TRef | null {
-  const [group, ...otherGroups] = input.scopedProjectGroups;
-  if (input.shiftKey || !group || otherGroups.length > 0) return null;
-  const memberAt = (environmentId: string, projectId: string) =>
-    group.memberProjectRefs.find(
-      (ref) => ref.environmentId === environmentId && ref.projectId === projectId,
-    );
-  return (
-    (input.viewed && memberAt(input.viewed.environmentId, input.viewed.projectId)) ??
-    memberAt(group.environmentId, group.id) ??
-    null
-  );
+  return openProjectGroupCount === 1 || projectGroupCount === 0;
 }
 
 export function orderItemsByPreferredIds<TItem, TId>(input: {
@@ -1235,32 +1205,6 @@ export function pullRequestMatchesSearchQuery(
   return normalizedQuery.split(" ").every((token) => haystack.includes(token));
 }
 
-export const ADD_PROJECT_SCOPE_ITEM_VALUE = "add-project";
-
-interface SidebarProjectScopeMenuState {
-  readonly open: boolean;
-  readonly query: string;
-}
-
-type SidebarProjectScopeMenuAction =
-  | { readonly type: "query-changed"; readonly query: string }
-  | { readonly type: "open-changed"; readonly open: boolean }
-  | { readonly type: "project-settings-opened" };
-
-export function reduceSidebarProjectScopeMenuState(
-  state: SidebarProjectScopeMenuState,
-  action: SidebarProjectScopeMenuAction,
-): SidebarProjectScopeMenuState {
-  switch (action.type) {
-    case "query-changed":
-      return { ...state, query: action.query };
-    case "open-changed":
-      return { open: action.open, query: "" };
-    case "project-settings-opened":
-      return { open: false, query: "" };
-  }
-}
-
 export function resolveWorkingStartedAt(
   thread: Pick<SidebarThreadSummary, "goal" | "latestRun" | "runtime">,
 ): string | null {
@@ -1282,14 +1226,16 @@ export function resolveThreadStatusPill(input: {
     };
   }
 
-  const needsYou = {
-    label: msg("Needs you"),
+  const waitsForStep = {
+    label: msg({ context: "thread status: the user has to do something outside of it" })`Waiting`,
     colorClass: "text-indigo-600 dark:text-indigo-300/90",
     dotClass: "bg-indigo-500 dark:bg-indigo-300/90",
     pulse: false,
   };
   if (thread.hasPendingUserInput || thread.pendingSubagentRequest === "user_input") {
-    return waitsOnlyOnUserAction(thread) ? needsYou : { ...needsYou, label: msg("Awaiting Input") };
+    return waitsOnlyOnUserAction(thread)
+      ? waitsForStep
+      : { ...waitsForStep, label: msg("Awaiting Input") };
   }
 
   if ((thread.pendingGuestMessageCount ?? 0) > 0) {
@@ -1357,7 +1303,7 @@ export function resolveThreadStatusPill(input: {
     };
   }
 
-  if (hasUnseenPermissionDenial(thread)) return needsYou;
+  if (hasUnseenPermissionDenial(thread)) return waitsForStep;
 
   if (backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])) return waiting;
 

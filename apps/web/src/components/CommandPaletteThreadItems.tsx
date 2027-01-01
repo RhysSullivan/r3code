@@ -1,3 +1,9 @@
+import {
+  projectCoordinatorThreadKeys,
+  topicProjectIcon,
+} from "@t3tools/client-runtime/topic-projects";
+import { showProjectChatEnd } from "~/lib/showProjectChatEnd";
+import { useMergedTopicProjects } from "~/lib/topicProjects";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { findForMessageMatch, openThreadFindOnQuery } from "./chat/threadFindStore";
 import {
@@ -41,6 +47,7 @@ import type { SidebarThreadSummary } from "../types";
 import { buildThreadActionItems, ITEM_ICON_CLASS } from "./CommandPalette.logic";
 import { useEnvironmentLookups, useProjectLookups } from "./CommandPaletteLookups";
 import { ThreadCommandSubtitle } from "./ThreadCommandSubtitle";
+import { TopicProjectIcon } from "./topicProjects/TopicProjectIcon";
 import {
   ThreadRowLeadingStatus,
   ThreadRowTrailingStatus,
@@ -234,6 +241,8 @@ export function useCommandPaletteThreadItems(input: {
   const [now] = useState(() => Date.now());
   // Rows already shown keep their places when a slower environment answers.
   const [shownOrder, setShownOrder] = useState<ShownOrder | null>(null);
+  const topicProjects = useMergedTopicProjects();
+  const projectChatKeys = projectCoordinatorThreadKeys(topicProjects);
   // Reads the query when picked, so the rows need not be rebuilt on every keystroke.
   const runThread = useStableCallback(async (thread: SidebarThreadSummary) => {
     // A pick sends its open with the query, always, so the server records
@@ -262,12 +271,27 @@ export function useCommandPaletteThreadItems(input: {
         },
       });
     }
+    const threadRef = scopeThreadRef(thread.environmentId, thread.id);
+    if (projectChatKeys.has(scopedThreadKey(threadRef))) showProjectChatEnd(threadRef);
     await navigate({
       to: "/$environmentId/$threadId",
-      params: buildThreadRouteParams(scopeThreadRef(thread.environmentId, thread.id)),
+      params: buildThreadRouteParams(threadRef),
     });
   });
-  const threadItems = useThreadActionItems({ activeThread, runThread });
+  // A project's main chat is the project, so it has the same icon here as in the sidebar.
+  const projectIcons = new Map(
+    topicProjects.flatMap((project) =>
+      [...projectCoordinatorThreadKeys([project])].map(
+        (key) => [key, topicProjectIcon(project)] as const,
+      ),
+    ),
+  );
+  const threadItems = useThreadActionItems({ activeThread, runThread }).map((item) => {
+    const icon = item.threadRef && projectIcons.get(scopedThreadKey(item.threadRef));
+    return icon === undefined
+      ? item
+      : { ...item, icon: <TopicProjectIcon icon={icon} className={ITEM_ICON_CLASS} /> };
+  });
 
   const itemByValue = new Map(threadItems.map((item) => [item.value, item]));
   const itemForMatch = (match: EnvironmentThreadSearchMatch) =>

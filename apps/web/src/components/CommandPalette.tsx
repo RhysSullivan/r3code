@@ -1,3 +1,4 @@
+import { isElectron } from "~/env";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { type MessageResolver } from "../i18n/messages";
@@ -68,10 +69,11 @@ import { useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 import {
   AppWindowIcon,
   ArrowLeftIcon,
+  BellIcon,
+  HistoryIcon,
   BotIcon,
   BugIcon,
   ChartNoAxesColumnIcon,
-  GiftIcon,
   CheckIcon,
   ChevronRightIcon,
   CornerLeftUpIcon,
@@ -79,19 +81,22 @@ import {
   FolderGit2Icon,
   FolderIcon,
   FolderPlusIcon,
-  MessageSquareDashedIcon,
+  GiftIcon,
   LinkIcon,
+  MessageSquareDashedIcon,
   MessageSquareIcon,
-  PaletteIcon,
-  RotateCcwIcon,
-  SettingsIcon,
   MonitorIcon,
+  PaletteIcon,
   PinIcon,
   PinOffIcon,
   PlugIcon,
+  RotateCcwIcon,
+  SettingsIcon,
+  ShipWheelIcon,
   SquarePenIcon,
   TextSearchIcon,
   UserPlusIcon,
+  MessagesSquareIcon,
   WorkflowIcon,
 } from "lucide-react";
 import { openThreadFind } from "./chat/threadFindStore";
@@ -127,9 +132,18 @@ import {
 } from "../lib/copyThreadReference";
 import { moveDraftToProject } from "../lib/moveDraftToProject";
 import {
+  ACTIVITY_FOCUS,
+  GROUP_CHATS_FOCUS,
+  hasSidebar,
+  showActivity,
+  showGroupChats,
+} from "../lib/sidebarActivity";
+import {
   queueWorkspaceFocusFromPalette,
   restoreWorkspaceFocusFromPalette,
+  type WorkspaceFocusTarget,
 } from "../lib/workspaceFocus";
+import { isAppModalPage, useCloseAppModal } from "./sidebar/mainAppLocation";
 import { composerPromptLink, copyPromptLink } from "./promptLinks/copyPromptLink";
 import { updateClientSettings, useClientSettings } from "../hooks/useSettings";
 import { useStableCallback } from "../hooks/useStableCallback";
@@ -147,6 +161,7 @@ import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
 import { useScratchProject } from "../hooks/useScratchProject";
 import { useWorkflowEnvironmentIds } from "./workflows/useWorkflowEnvironmentIds";
+import { useHasAgentGroups } from "../lib/agentGroups";
 import { useStartTriage } from "../hooks/useStartTriage";
 import { pickTriageEnvironment } from "@t3tools/client-runtime/state/triage-target";
 import { useNewProject } from "../hooks/useNewProject";
@@ -176,7 +191,7 @@ import {
   startNewThreadFromContext,
   threadHasStarted,
 } from "../lib/chatThreadActions";
-import { readNewThreadProjectRef } from "../lib/newThreadProject";
+import { readNewThreadProjectRef, readPickedMachine } from "../lib/newThreadProject";
 import {
   appendBrowsePathSegment,
   findProjectByPath,
@@ -308,7 +323,10 @@ import { stackedThreadToast, toastManager } from "./ui/toast";
 import { suggestAppAccessForRemote } from "./sourceControlAppAccessToast";
 import { useComposerHandleContext } from "../composerHandleContext";
 import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
-import { projectHasReadyProvider } from "@t3tools/client-runtime/state/new-thread-project";
+import {
+  environmentsForNewThreads,
+  projectHasReadyProvider,
+} from "@t3tools/client-runtime/state/new-thread-project";
 import { buildSidebarProjectPickerEntries } from "../sidebarProjectGrouping";
 import { PullRequestGlyph } from "~/components/pullRequest/pullRequestIcons";
 import { readPullRequestListPreferences } from "~/components/pullRequest/pullRequestListPreferences";
@@ -439,6 +457,7 @@ function OpenCommandPaletteDialog(props: {
   const router = useRouter();
   const navigate = useNavigate();
   const pathname = useLocation({ select: (location) => location.pathname });
+  const closeAppModal = useCloseAppModal();
   const { openChildSearch, setOpen } = props;
   const { environments } = useEnvironments();
   const setEnvironmentPinned = useSetEnvironmentPinned();
@@ -567,6 +586,7 @@ function OpenCommandPaletteDialog(props: {
       )
     : undefined;
   const workflowsReachable = useWorkflowEnvironmentIds().length > 0;
+  const hasGroupChats = useHasAgentGroups();
   const serverConfigs = useServerConfigs();
   const activeThreadServerConfig = serverConfigs.get(
     activeThread?.environmentId ?? ("" as EnvironmentId),
@@ -743,6 +763,10 @@ function OpenCommandPaletteDialog(props: {
   const projectPickerEntries = buildSidebarProjectPickerEntries({
     groups: pickableProjectGroups(projectGroups),
     preferredProjectRef: contextualProjectRef,
+    startOn: environmentsForNewThreads([...connectedEnvironmentIds], serverConfigs, (id) =>
+      readEnvironmentScope(id, AuthOrchestrationOperateScope),
+    ),
+    pickedMachine: readPickedMachine,
     hasReadyProvider: ({ environmentId, id }) => {
       const providers = providersByEnvironment.get(environmentId);
       return projectHasReadyProvider(
@@ -1572,6 +1596,31 @@ function OpenCommandPaletteDialog(props: {
       });
     }
 
+    if (
+      activeProjectTitle &&
+      contextualProjectRef !== null &&
+      serverConfigs.get(contextualProjectRef.environmentId)?.settings.captainsEnabled
+    ) {
+      actionItems.push({
+        kind: "action",
+        value: "action:new-captain",
+        searchTerms: ["new captain", "orchestrate", "delegate", "agents", "threads"],
+        title: (
+          <T>
+            New captain in{" "}
+            <bdi className="font-semibold">
+              <Var>{activeProjectTitle}</Var>
+            </bdi>
+          </T>
+        ),
+        searchTitle: gt`New captain in ${{ project: activeProjectTitle }}`,
+        icon: <ShipWheelIcon className={ITEM_ICON_CLASS} />,
+        run: async () => {
+          await handleNewThread(readNewThreadProjectRef(contextualProjectRef), { captain: true });
+        },
+      });
+    }
+
     actionItems.push({
       kind: "submenu",
       value: "action:new-thread-in",
@@ -1998,6 +2047,7 @@ function OpenCommandPaletteDialog(props: {
   }
 
   if (
+    !isElectron &&
     environments.some(
       (environment) => environment.serverConfig?.environment.capabilities.issues === true,
     )
@@ -2077,6 +2127,45 @@ function OpenCommandPaletteDialog(props: {
       await navigate({ to: "/wrapped" });
     },
   });
+
+  if (hasSidebar()) {
+    const goTo = (show: () => void, focus: WorkspaceFocusTarget) => async () => {
+      show();
+      queueWorkspaceFocusFromPalette(focus);
+      // The sidebar is behind Settings and Usage.
+      if (isAppModalPage(pathname)) await closeAppModal();
+    };
+    const notifications = gt`Go to Notifications`;
+    actionItems.push({
+      kind: "action",
+      value: "action:sidebar-activity",
+      title: notifications,
+      formerTitle: gt`Go to Activity`,
+      searchTerms: [notifications, "notifications", "feed", "work done", "news", "sidebar"],
+      icon: <BellIcon className={ITEM_ICON_CLASS} />,
+      run: goTo(() => showActivity(), ACTIVITY_FOCUS),
+    });
+    const putAway = gt`Go to snoozed and settled notifications`;
+    actionItems.push({
+      kind: "action",
+      value: "action:sidebar-put-away",
+      title: putAway,
+      searchTerms: [putAway, "resolved", "done", "earlier", "history", "sidebar"],
+      icon: <HistoryIcon className={ITEM_ICON_CLASS} />,
+      run: goTo(() => showActivity(true), ACTIVITY_FOCUS),
+    });
+    if (hasGroupChats) {
+      const groupChats = gt`Go to Group chats`;
+      actionItems.push({
+        kind: "action",
+        value: "action:sidebar-group-chats",
+        title: groupChats,
+        searchTerms: [groupChats, "group chats", "groups", "agents", "talk", "mentions", "sidebar"],
+        icon: <MessagesSquareIcon className={ITEM_ICON_CLASS} />,
+        run: goTo(showGroupChats, GROUP_CHATS_FOCUS),
+      });
+    }
+  }
 
   for (const direction of [1, -1] as const) {
     const title =

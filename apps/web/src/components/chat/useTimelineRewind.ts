@@ -20,7 +20,7 @@ import { findRevertCheckpoint } from "@t3tools/client-runtime/state/thread-check
 import { type ChatMessage } from "../../types";
 import { newThreadId } from "~/lib/utils";
 import { buildThreadRouteParams } from "../../threadRoutes";
-import { useComposerDraftStore } from "../../composerDraftStore";
+import { composerTargetKey, useComposerDraftStore } from "../../composerDraftStore";
 import { threadEnvironment } from "../../state/threads";
 import { waitForThreadShell } from "../../state/entities";
 import { openRevertConfirm } from "./ChatOverlayHosts";
@@ -93,7 +93,7 @@ export function useTimelineRewind(input: TimelineRewindInput) {
   const onRevertToTurnCount = async (
     turnCount: number,
     messageId: MessageId,
-    restoreFiles?: boolean,
+    confirmed = false,
   ) => {
     const localApi = readLocalApi();
     if (
@@ -121,19 +121,16 @@ export function useTimelineRewind(input: TimelineRewindInput) {
       setThreadError(
         activeThread.id,
         m(
-          msg`Reconnect ${{ environment: activeEnvironmentUnavailableLabel }} before reverting checkpoints.`,
+          msg`Reconnect ${{ environment: activeEnvironmentUnavailableLabel }} before rewinding the chat.`,
         ),
       );
       return;
     }
     if (phase === "running" || isSendBusy) {
-      setThreadError(
-        activeThread.id,
-        m(msg("Interrupt the current turn before reverting checkpoints.")),
-      );
+      setThreadError(activeThread.id, m(msg("Stop the current turn before rewinding the chat.")));
       return;
     }
-    if (restoreFiles === undefined) {
+    if (!confirmed) {
       openRevertConfirm(routeThreadKey, { turnCount, messageId });
       return;
     }
@@ -148,7 +145,6 @@ export function useTimelineRewind(input: TimelineRewindInput) {
       routeThreadRef,
       threadId: activeThread.id,
       turnCount,
-      restoreFiles,
       // Keep the live checkpoint identity when command context refetches a bounded window.
       checkpoint: findRevertCheckpoint(serverProjection, turnCount),
       draftTarget: composerDraftTarget,
@@ -165,7 +161,11 @@ export function useTimelineRewind(input: TimelineRewindInput) {
       setThreadError(activeThread.id, rewind.error);
       return;
     }
-    if (currentRouteThreadKeyRef.current === routeThreadKey) {
+    // The user can have opened another message to answer meanwhile.
+    if (
+      currentRouteThreadKeyRef.current === routeThreadKey &&
+      composerRef.current?.getAttachmentTargetKey() === composerTargetKey(composerDraftTarget)
+    ) {
       const nextPrompt = rewind.prompt;
       promptRef.current = nextPrompt;
       composerRef.current?.resetCursorState({ prompt: nextPrompt, cursor: nextPrompt.length });
@@ -175,8 +175,8 @@ export function useTimelineRewind(input: TimelineRewindInput) {
     }
   };
   const onRevertToTurnCountStable = useStableCallback(onRevertToTurnCount);
-  const onConfirmRevert = (turnCount: number, messageId: MessageId, restoreFiles: boolean) => {
-    void onRevertToTurnCount(turnCount, messageId, restoreFiles);
+  const onConfirmRevert = (turnCount: number, messageId: MessageId) => {
+    void onRevertToTurnCount(turnCount, messageId, true);
   };
   const onConfirmRevertStable = useStableCallback(onConfirmRevert);
 

@@ -1511,10 +1511,17 @@ export function VoiceSettingsPanel() {
 
   const order = microphoneOrder(settings);
   const selectedMicrophone = preferredMicrophoneId(order, microphones);
-  const environmentChoices = environments.map((environment) => ({
-    environment,
-    value: JSON.stringify(["environment", environment.environmentId]),
-  }));
+  const environmentChoices = environments
+    .filter(
+      (environment) =>
+        environment.serverConfig?.environment.capabilities.voiceTranscription === true ||
+        // The chosen one stays listed while it is out of reach.
+        (!destination.cloudProvider && environment.environmentId === destination.environmentId),
+    )
+    .map((environment) => ({
+      environment,
+      value: JSON.stringify(["environment", environment.environmentId]),
+    }));
   const cloudGroups = environments
     .filter(
       (environment) => environment.serverConfig?.environment.capabilities.cloudVoiceTranscription,
@@ -1544,10 +1551,6 @@ export function VoiceSettingsPanel() {
   const chosenEnvironment = environments.find(
     (environment) => environment.environmentId === destination.environmentId,
   );
-  const chosenUnsupported =
-    !destination.cloudProvider &&
-    chosenEnvironment?.serverConfig != null &&
-    chosenEnvironment.serverConfig.environment.capabilities.voiceTranscription !== true;
   const localDefaultEnvironment = environments.find(
     (environment) => environment.environmentId === destination.localDefaultEnvironmentId,
   );
@@ -1604,10 +1607,10 @@ export function VoiceSettingsPanel() {
           devicePreference
           title={gt`Transcribe with`}
           description={
-            destination.environmentId && chosenUnsupported
-              ? gt`${{ label: chosenEnvironment.label }} can’t transcribe audio locally. Choose another destination.`
-              : destinationValue === UNSET && localDefaultEnvironment
-                ? gt`Your first dictation uses ${{ label: localDefaultEnvironment.label }}, so audio stays on this computer.`
+            destinationValue === UNSET && localDefaultEnvironment
+              ? gt`Your first dictation uses ${{ label: localDefaultEnvironment.label }}, so audio stays on this computer.`
+              : destination.unsupportedLabel !== undefined
+                ? gt`${{ label: destination.unsupportedLabel }} can’t transcribe audio locally. Choose another destination.`
                 : gt`Where your speech is turned into text.`
           }
           control={

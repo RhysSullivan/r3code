@@ -4,6 +4,7 @@ import type { MessageId, RunId } from "@t3tools/contracts/baseSchemas";
 import { CHAT_LIST_ANCHOR_OFFSET } from "@t3tools/shared/chatList";
 import { Debouncer } from "@tanstack/react-pacer";
 import {
+  useEffect,
   type SetStateAction,
   useLayoutEffect,
   useRef,
@@ -43,6 +44,7 @@ import {
 } from "../ChatView.logic";
 import type { Dispatch, RefObject } from "react";
 import type { ThreadStructureVisibleTurnItem } from "@t3tools/client-runtime/state/shell";
+import { onShowThreadEnd } from "@t3tools/client-runtime/thread-message-jump";
 import type { deriveThreadActivityRun } from "@t3tools/client-runtime/state/thread-execution";
 import type { EnvironmentThreadStatus } from "@t3tools/client-runtime/state/threads";
 import type { TimelineEntry } from "../../session-logic";
@@ -168,6 +170,8 @@ interface TimelineFollowInput {
   readonly timelineEntries: ReadonlyArray<TimelineEntry>;
   readonly timelineAnchorMessageId: MessageId | null;
   readonly setTimelineAnchor: Dispatch<SetStateAction<TimelineAnchor>>;
+  /** The user came back to the end of the chat from somewhere else in it. */
+  readonly onReachEnd?: () => void;
   /** Find in thread is open: the list holds its position instead of chasing the live end. */
   readonly liveFollowPaused?: boolean;
 }
@@ -232,6 +236,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     timelineEntries,
     timelineAnchorMessageId,
     setTimelineAnchor,
+    onReachEnd,
     liveFollowPaused = false,
   } = input;
   const view = useOwnerWindow();
@@ -360,10 +365,11 @@ export function useTimelineFollow(input: TimelineFollowInput) {
   const followEnd = () => {
     // Stops a running position restore; follow itself is re-armed below.
     viewportRef.current?.navigate({ releasesFollow: false });
-    followStore.dispatch(visit, { type: "followEnd" });
+    const { before } = followStore.dispatch(visit, { type: "followEnd" });
     visitScroll().showScrollDebouncer.cancel();
     setShowScrollToBottom(false);
     setTimelineAnchor(releaseChatTimelineAnchor);
+    if (before.mode !== "following") onReachEnd?.();
   };
   const scrollToEnd = (animated: boolean = false) => {
     followEnd();
@@ -388,6 +394,15 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     });
   };
   const scrollToEndStable = useStableCallback(scrollToEnd);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the sidebar and the palette open projects from outside the chat
+  useEffect(
+    () =>
+      onShowThreadEnd((threadKey) => {
+        if (threadKey === routeThreadKey) scrollToEndStable();
+      }),
+    [routeThreadKey, scrollToEndStable],
+  );
 
   const boundaryScrollRef = useRef<{
     key: "Home" | "End";
@@ -609,6 +624,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
       if (after !== before) setTimelineAnchor(releaseChatTimelineAnchor);
       scroll.showScrollDebouncer.cancel();
       setShowScrollToBottom(false);
+      onReachEnd?.();
     } else if (after !== before) {
       scroll.showScrollDebouncer.maybeExecute();
     }

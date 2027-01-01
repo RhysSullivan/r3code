@@ -22,6 +22,11 @@ export function hasDesktopNotifications(mode: NotificationMode) {
   return mode === "notifications" || mode === "notifications-and-sound";
 }
 
+/** A browser shows its own icon without this. The desktop app's notifications already carry ours. */
+export const NOTIFICATION_ICON: NotificationOptions = isElectron
+  ? {}
+  : { icon: "/icon-192x192.png" };
+
 const TAG_HASH_OFFSET_BASIS = 0xcbf29ce484222325n;
 const TAG_HASH_PRIME = 0x100000001b3n;
 const TAG_HASH_MASK = 0xffffffffffffffffn;

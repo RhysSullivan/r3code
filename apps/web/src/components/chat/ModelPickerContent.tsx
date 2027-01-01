@@ -76,6 +76,7 @@ import {
 } from "../../providerInstances";
 import { providerModelKey, sortProviderModelItems } from "@t3tools/client-runtime/model-ordering";
 import { hasRuntimeModelCatalog } from "../../providerModels";
+import { SHOWS_OLDER_MODELS } from "@t3tools/client-runtime/provider-models";
 
 type ModelPickerItem = {
   slug: string;
@@ -771,7 +772,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
       key: modelPickerLegacySectionKey(selectedInstanceId),
       currentModels,
       legacyModels,
-      isExpanded: expandedLegacyInstances.has(selectedInstanceId),
+      isExpanded: SHOWS_OLDER_MODELS || expandedLegacyInstances.has(selectedInstanceId),
     };
   })();
 
@@ -891,7 +892,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     }
     const modelKeys = visibleModels.map(keyOf);
     // The toggle trails the list, so expanding it reveals older models above it.
-    return legacySection ? [...modelKeys, legacySection.key] : modelKeys;
+    return legacySection && !SHOWS_OLDER_MODELS ? [...modelKeys, legacySection.key] : modelKeys;
   })();
   const filteredModelByKey = ((): ReadonlyMap<string, ModelPickerItem> =>
     new Map(

@@ -189,7 +189,12 @@ export function ThreadDetailsCard({
             : details.reason === "outside-press"
               ? details.event.target
               : null;
-        if (!open && target instanceof Element && target.closest("[data-thread-find-bar]")) {
+        if (
+          !open &&
+          target instanceof Element &&
+          // A switch changes what the open card shows, or closes it, by itself.
+          target.closest("[data-thread-find-bar], [data-thread-panel-switch]")
+        ) {
           details.cancel();
           return;
         }

@@ -1,3 +1,4 @@
+import { isElectron } from "~/env";
 import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
 
 import { ThreadRouteView } from "../components/ThreadRouteView";
@@ -37,6 +38,9 @@ export const Route = createFileRoute("/_chat")({
       context.authGateState.status !== "hosted-static"
     ) {
       throw redirect({ to: "/pair", replace: true });
+    }
+    if (isElectron && /^\/(pull-requests|issues)\/?$/.test(location.pathname)) {
+      throw redirect({ to: "/", replace: true });
     }
     return { appModalPage: isAppModalPage(location.pathname) };
   },

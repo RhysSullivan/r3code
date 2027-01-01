@@ -105,6 +105,12 @@ export function installSidebarTree(root: HTMLElement) {
     )
       return;
     if (!(row instanceof HTMLElement) || !row.matches(ROW)) return;
+    // A click opens such a row, so it folds by these keys itself.
+    if (
+      row.hasAttribute("data-sidebar-row-folds") &&
+      (event.key === "ArrowLeft" || event.key === "ArrowRight")
+    )
+      return;
     const rows = visibleRows();
     const index = rows.indexOf(row);
     if (index < 0) return;

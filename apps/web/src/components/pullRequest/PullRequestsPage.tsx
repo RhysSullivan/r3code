@@ -19,7 +19,6 @@ import {
 } from "@t3tools/client-runtime/pull-request-query";
 import { parsePullRequestReference } from "@t3tools/client-runtime/pull-request-link-input";
 import { parsePullRequestAnchor } from "@t3tools/shared/pullRequestAnchor";
-import { Spinner } from "~/components/ui/spinner";
 import type { PullRequestSpeedActionResult } from "~/components/pullRequest/PullRequestSpeedActions";
 import { usePullRequestCloseBatch } from "~/components/pullRequest/usePullRequestActions";
 import { SidebarPointerSensor } from "~/components/Sidebar.pointer";
@@ -43,6 +42,7 @@ import { T, useGT, useMessages } from "gt-react";
 
 import { useEffect, useEffectEvent, useRef, useState, type ComponentProps } from "react";
 
+import { LoadOnScroll } from "../LoadOnScroll";
 import {
   collectPullRequestListFacets,
   narrowPullRequestsToFilters,
@@ -703,6 +703,7 @@ export function PullRequestsPage() {
     (environmentId) => nextCursors[environmentId] === undefined,
   );
   const canContinue = !showingCarried && Object.keys(nextCursors).length > 0;
+  const nextPage = JSON.stringify([filterKey, pageSize, nextCursors]);
   const loadMore = () => {
     if (
       canContinue &&
@@ -1401,7 +1402,8 @@ export function PullRequestsPage() {
           searching={typedQuery.length > 0 && (!querySettled || showingCarried)}
           listErrors={answered?.errors ?? []}
           canLoadMore={answered?.truncated === true && (canContinue || pageSize < MAX_PAGE_SIZE)}
-          loadingMore={loadingMore}
+          loadingMore={loadingMore || listQuery.isPending}
+          nextPage={nextPage}
           onClearQuery={() => updateListScope({ q: undefined })}
           onLoadMore={loadMore}
         />
@@ -1446,20 +1448,12 @@ export function PullRequestsPage() {
       ) : null}
       {listData?.truncated && shownCount > 0 ? (
         <div className="flex justify-center py-3 text-xs text-muted-foreground">
-          {loadingMore ? (
-            <span className="flex items-center gap-2">
-              <Spinner aria-hidden size="sm" />
-              {sentCursors === null ? gt`Updating pull requests` : gt`Loading more`}
-            </span>
-          ) : canContinue || pageSize < MAX_PAGE_SIZE ? (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={loadMore}
-              disabled={listQuery.isPending || showingCarried}
-            >
-              <T>Load more pull requests</T>
-            </Button>
+          {canContinue || pageSize < MAX_PAGE_SIZE ? (
+            <LoadOnScroll
+              page={nextPage}
+              loading={loadingMore || listQuery.isPending || showingCarried}
+              onLoad={loadMore}
+            />
           ) : (
             <span>
               <T>Narrow your search to find more pull requests.</T>

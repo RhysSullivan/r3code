@@ -217,9 +217,10 @@ describe("SidebarUpdatePill install", () => {
 });
 
 describe("SidebarChromeFooter at the narrowest sidebar", () => {
+  // Without Pull requests and Issues, which this fork leaves out of the desktop app.
   it.each([
-    ["one update button", "up-to-date", 6],
-    ["the manual update notice and Update everything", "manual", 7],
+    ["one update button", "up-to-date", 4],
+    ["the manual update notice and Update everything", "manual", 5],
   ] as const)("keeps every button inside with %s", async (_, status, count) => {
     await page.viewport(1280, 800);
     setup({ ...nightlyUpdate([]), status }, { hasUpdates: true });

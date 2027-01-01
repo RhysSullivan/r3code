@@ -7,7 +7,10 @@ import { expect, it, vi } from "vite-plus/test";
 
 import { act, render, stubGlobal } from "../../../test/render";
 
+vi.mock("../../env", () => ({ isElectron: true }));
+
 const state = vi.hoisted(() => ({
+  openExternal: vi.fn(async (_url: string) => true),
   projects: [] as EnvironmentProject[],
   routeParams: {} as Record<string, string>,
   preview: vi.fn(),
@@ -126,19 +129,6 @@ const project = {
   },
 } as EnvironmentProject;
 const pullRequestUrl = "https://github.com/Effect-TS/effect/pull/9339";
-const pullRequestView = {
-  to: "/pull-requests",
-  search: {
-    involvement: "all",
-    state: "all",
-    repository: "effect-ts/effect",
-    number: 9339,
-    selectedHost: "github.com",
-    selectedProjectId: projectId,
-    selectedEnvironmentId: environmentId,
-  },
-};
-
 const pairingUrl = "https://vps.example.com/pair#token=ABC123";
 const pairLink = `t3code://pair?pairingUrl=${encodeURIComponent(pairingUrl)}`;
 
@@ -162,6 +152,7 @@ async function mount(...urls: string[]) {
   await using stack = new AsyncDisposableStack();
   stack.use(
     stubGlobal("desktopBridge", {
+      openExternal: state.openExternal,
       getClientSettings: async () => null,
       webLinks: {
         onOpen: (listener: (url: string) => void) => {
@@ -184,28 +175,23 @@ async function mount(...urls: string[]) {
   return stack.move();
 }
 
-it("holds a launch PR link until project discovery settles, then opens the PR view", async () => {
+it("hands GitHub links to the system before project discovery, preserving the exact destination", async () => {
   setup();
-  await using _coordinator = await mount(pullRequestUrl);
+  const comment = `${pullRequestUrl}/files/abc?diff=split&start=10#discussion_r42`;
+  const commit = `${pullRequestUrl}/commits/${sha}`;
+  await using _coordinator = await mount(pullRequestUrl, comment, commit);
+  await vi.waitFor(() =>
+    expect(state.openExternal.mock.calls.flat()).toEqual([pullRequestUrl, comment, commit]),
+  );
   expect(state.navigate).not.toHaveBeenCalled();
   expect(state.openScratchProject).not.toHaveBeenCalled();
-
-  state.projects = [project];
-  const navigated = new Promise<void>((resolve) => {
-    state.navigate.mockImplementationOnce(async () => resolve());
-  });
-  await act(async () => {
-    appAtomRegistry.set(discoverySettled, true);
-    await navigated;
-  });
-  expect(state.navigate).toHaveBeenCalledExactlyOnceWith(pullRequestView);
-  expect(state.openScratchProject).not.toHaveBeenCalled();
+  expect(state.preview).not.toHaveBeenCalled();
 });
 
 const sha = "a".repeat(40);
 const threadRef = scopeThreadRef(environmentId, ThreadId.make("thread"));
 
-it.each([["github.com", "pull/9339/commits"]])(
+it.each([["gitlab.com", "-/commit"]])(
   "opens a %s/%s commit in the active thread's Diff pane after discovery",
   async (host, path) => {
     setup();
@@ -218,6 +204,7 @@ it.each([["github.com", "pull/9339/commits"]])(
         ...project,
         repositoryIdentity: {
           ...project.repositoryIdentity,
+          provider: "gitlab",
           canonicalKey: `${host}/effect-ts/effect`,
           locator: {
             ...project.repositoryIdentity?.locator,

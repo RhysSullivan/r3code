@@ -370,14 +370,18 @@ export function ProjectIconPicker({
           <PickerSectionLabel>
             <T>Color</T>
           </PickerSectionLabel>
-          <div className="flex flex-wrap" role="group" aria-label={gt`Icon color`}>
+          <div
+            className="flex flex-wrap pointer-coarse:grid pointer-coarse:grid-cols-9"
+            role="group"
+            aria-label={gt`Icon color`}
+          >
             {PROJECT_ICON_COLORS.map((option) => (
               <button
                 key={option.value}
                 type="button"
                 aria-label={m(option.label)}
                 aria-pressed={draft.color === option.value}
-                className="flex size-6 items-center justify-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                className="flex size-6 items-center justify-center rounded-full outline-none pointer-coarse:h-10 pointer-coarse:w-full focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 onClick={() => onDraftChange({ ...draft, color: option.value })}
               >
                 <span

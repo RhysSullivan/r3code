@@ -23,7 +23,7 @@ import { ArrowLeftIcon, ArrowUpRightIcon, SquareIcon, Trash2Icon, XIcon } from "
 import { useEffect, useState, type ReactNode } from "react";
 
 import { useClosedViewStore } from "../../closedViewStore";
-import { useComposerDraftStore } from "../../composerDraftStore";
+import { useComposerDraftStore, shownDraftTarget } from "../../composerDraftStore";
 import { ComposerHandleContext } from "../../composerHandleContext";
 import { useClientSettings } from "../../hooks/useSettings";
 import { releaseComposerDraftUploads } from "../../lib/composerDraftUploads";
@@ -231,9 +231,13 @@ export default function SideThreadPane(props: {
     if (!canAddToChat) return;
     useComposerDraftStore
       .getState()
-      .addThreadContexts(parentRef, [threadContextRecord(threadRef, shell.title)], {
-        insertAtCaret: false,
-      });
+      .addThreadContexts(
+        shownDraftTarget(parentRef),
+        [threadContextRecord(threadRef, shell.title)],
+        {
+          insertAtCaret: false,
+        },
+      );
   };
 
   const deleteSideChat = async () => {

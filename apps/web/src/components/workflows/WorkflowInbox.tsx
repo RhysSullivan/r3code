@@ -181,7 +181,7 @@ const KEY_AREAS: ReadonlySet<FocusArea> = new Set<FocusArea>(["list", "viewer", 
 const rowId = (key: string) => `workflow-inbox-${encodeURIComponent(key)}`;
 
 interface Answered {
-  /** The question's row as Needs you lists it, so it keeps its place there once answered. */
+  /** The question's row as Questions lists it, so it keeps its place there once answered. */
   readonly row: WorkflowInboxRow;
   readonly choice: string;
 }
@@ -201,7 +201,7 @@ const showsReference = (tab: WorkflowPaneTab | null, reference: WorkflowRunSubje
 /**
  * Workflows as one workspace: a dense list to scan and filter, and the picked row beside it. A
  * row with a question open is decided right there, in either scope; one without shows its run.
- * Needs you lists the open questions and moves on once one is answered; All runs lists every
+ * Questions lists the open questions and moves on once one is answered; All runs lists every
  * piece of work, with the same rows, keys and detail.
  */
 export function WorkflowInbox({
@@ -373,7 +373,7 @@ export function WorkflowInbox({
         filter,
       );
   const queueByKey = new Map(queue.map((row) => [row.key, row]));
-  // Under Needs you the list moves over answered rows; under All runs every run is a stop.
+  // Under Questions the list moves over answered rows; under All runs every run is a stop.
   const stops = (key: string) => allRuns || askOpen(queueByKey.get(key)?.ask ?? null);
   const names = (row: WorkflowInboxRow, runId: string | null) =>
     runId !== null &&
@@ -643,7 +643,7 @@ export function WorkflowInbox({
   };
 
   // Called after an answer lands: moves on only if the person picked nothing else meanwhile and is
-  // still in Needs you. Not by the row's key: the subscription can drop the question before the
+  // still in Questions. Not by the row's key: the subscription can drop the question before the
   // answer's reply arrives.
   const advance = useStableCallback((from: string, picksAtAnswer: number) => {
     if (allRuns || picks.current !== picksAtAnswer) return;
@@ -708,11 +708,11 @@ export function WorkflowInbox({
       setErrors((current) => setIn(current, question.key, failureText(result)));
       return;
     }
-    // Kept as Needs you lists it, whichever scope it was answered in.
+    // Kept as Questions lists it, whichever scope it was answered in.
     const listed = open.find((candidate) => candidate.key === question.key) ?? row;
     setAnswered((current) => setIn(current, question.key, { row: listed, choice: choice.value }));
     setReasons((current) => setIn(current, question.key, undefined));
-    // Needs you is worked through, so it moves on; All runs stays on the run, which goes on.
+    // Questions is worked through, so it moves on; All runs stays on the run, which goes on.
     if (!allRuns) advance(question.key, picksAtAnswer);
   };
 

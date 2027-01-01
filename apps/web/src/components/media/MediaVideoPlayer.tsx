@@ -5,6 +5,7 @@ import { PlayIcon, RotateCwIcon, TriangleAlertIcon } from "lucide-react";
 import { useGT } from "gt-react";
 import { useState, type CSSProperties } from "react";
 
+import { playClipInView } from "../../lib/clipPlayback";
 import { observeIntersection } from "../../lib/observeIntersection";
 import { cn } from "../../lib/utils";
 import { prepareVideoFirstFrame } from "../../lib/videoFirstFrame";
@@ -22,6 +23,8 @@ interface MediaVideoPlayerProps {
   readonly revision?: string | null | undefined;
   readonly preload?: "visible" | "metadata" | undefined;
   readonly autoPlay?: boolean | undefined;
+  /** Short videos play by themselves, muted and in a loop, while they are in view. */
+  readonly playsClips?: boolean | undefined;
   readonly onOpen?: (() => void) | undefined;
   readonly className?: string | undefined;
   readonly videoClassName?: string | undefined;
@@ -44,6 +47,7 @@ export function MediaVideoPlayer({
   revision = null,
   preload = "visible",
   autoPlay = false,
+  playsClips = false,
   onOpen,
   className,
   videoClassName,
@@ -113,7 +117,9 @@ export function MediaVideoPlayer({
     document.addEventListener("fullscreenchange", onFullscreenChange);
     video.addEventListener("webkitendfullscreen", pauseWhenHidden);
     video.addEventListener("leavepictureinpicture", pauseIfStillHidden);
+    const stopClip = playsClips ? playClipInView(video) : undefined;
     return () => {
+      stopClip?.();
       document.removeEventListener("visibilitychange", pauseWhenHidden);
       document.removeEventListener("fullscreenchange", onFullscreenChange);
       video.removeEventListener("webkitendfullscreen", pauseWhenHidden);

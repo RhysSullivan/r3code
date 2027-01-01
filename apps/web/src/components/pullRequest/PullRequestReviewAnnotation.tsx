@@ -29,6 +29,7 @@ import {
   TextFieldSpeechControls,
 } from "~/speech/useTextFieldSpeech";
 
+import { LoadOnScroll } from "../LoadOnScroll";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 import { PullRequestEditButton } from "./PullRequestEditButton";
@@ -492,16 +493,11 @@ export function ReviewThreadCard({
             ))}
           </div>
           {nextCommentsCursor !== null ? (
-            <div className="mt-2">
-              <Button
-                size="xs"
-                variant="ghost"
-                disabled={loadingMore}
-                onClick={() => void loadMore()}
-              >
-                {loadingMore ? gt`Loading...` : gt`Load more comments`}
-              </Button>
-            </div>
+            <LoadOnScroll
+              page={nextCommentsCursor}
+              loading={loadingMore}
+              onLoad={() => void loadMore()}
+            />
           ) : null}
 
           {canReply ? (

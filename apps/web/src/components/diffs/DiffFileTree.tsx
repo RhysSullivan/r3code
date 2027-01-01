@@ -2,7 +2,14 @@ import type { GitStatusEntry } from "@pierre/trees";
 import { FileTree, useFileTree } from "@pierre/trees/react";
 import { T, useGT } from "gt-react";
 import { ChevronsDownUpIcon, ChevronsUpDownIcon } from "lucide-react";
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+  type SyntheticEvent,
+} from "react";
 
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { useTheme } from "~/hooks/useTheme";
@@ -60,6 +67,8 @@ interface DiffFileTreeProps {
   readonly ariaLabel: string;
   readonly headerAccessory?: ReactNode;
   readonly footer?: ReactNode;
+  /** The reader scrolled near the last row, or the rows do not fill the tree. */
+  readonly onEndNear?: (() => void) | undefined;
   readonly className?: string;
 }
 
@@ -72,6 +81,7 @@ export function DiffFileTree({
   ariaLabel,
   headerAccessory,
   footer,
+  onEndNear,
   className,
 }: DiffFileTreeProps) {
   const gt = useGT();
@@ -272,6 +282,18 @@ export function DiffFileTree({
     });
   }, [expansionKey, model, presented, revealRequestId, selectedPath]);
 
+  // The tree scrolls inside its shadow root, whose scroll events stay there; its input events do not.
+  const checkEnd = (event: SyntheticEvent) => {
+    const scroller = event.nativeEvent
+      .composedPath()
+      .find(
+        (node): node is HTMLElement =>
+          node instanceof HTMLElement && node.hasAttribute("data-file-tree-virtualized-scroll"),
+      );
+    if (scroller && scroller.scrollHeight - scroller.scrollTop < 2 * scroller.clientHeight)
+      onEndNear?.();
+  };
+
   return (
     <div className={cn("flex min-h-0 flex-1 flex-col bg-background", className)}>
       <div
@@ -311,6 +333,9 @@ export function DiffFileTree({
       <FileTree
         model={model}
         aria-label={ariaLabel}
+        onWheel={checkEnd}
+        onTouchMove={checkEnd}
+        onKeyUp={checkEnd}
         onClickCapture={(event) => {
           if (
             event.defaultPrevented ||

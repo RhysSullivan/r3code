@@ -20,7 +20,7 @@ import {
 } from "../../composer-logic";
 import { promptSuggestionToAccept } from "./usePromptSuggestion";
 import type {
-  EnvironmentContextRecord,
+  DestinationContextRecord,
   ThreadContextRecord,
 } from "@t3tools/contracts/composerContext";
 import { composerTargetKey } from "../../composerDraftStore";
@@ -74,7 +74,7 @@ export function composerCommandKeyHandler(input: {
   ) => void;
   readonly setComposerDraftEnvironmentContexts: (
     target: ChatComposerProps["composerDraftTarget"],
-    records: ReadonlyArray<EnvironmentContextRecord>,
+    records: ReadonlyArray<DestinationContextRecord>,
   ) => void;
   readonly setComposerCursor: Dispatch<SetStateAction<number>>;
   readonly setComposerTrigger: (trigger: ComposerTrigger | null) => void;

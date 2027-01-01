@@ -1,6 +1,9 @@
 import type { AssetCreateUrlResult, AssetResource } from "@t3tools/contracts/assets";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { SnapShotSource } from "@t3tools/contracts/chatAttachment";
+import {
+  PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+  type SnapShotSource,
+} from "@t3tools/contracts/chatAttachment";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 
 import type { ComposerFileAttachment } from "../../composerDraftStore";
@@ -172,15 +175,24 @@ export function buildExpandedImagePreview(
   selectedImageId: string,
   onCopySnapshot?: (id: string) => Promise<void>,
   onSaveImageEdit?: (id: string, file: File) => Promise<EditedImage | null>,
+  /** Where sent pictures are kept. The chat may show a scaled copy, but saving takes the original. */
+  environmentId?: EnvironmentId,
 ): ExpandedImagePreview | null {
   const selected = images.find((image) => image.id === selectedImageId);
-  if (selected?.type === "file" && selected.file && isVideoAttachment(selected)) {
+  const isVideo = selected?.type === "file" && isVideoAttachment(selected);
+  if (
+    selected &&
+    "file" in selected &&
+    selected.type === "file" &&
+    selected.file &&
+    (isVideo || imageMimeType(selected) !== null)
+  ) {
     return {
       images: [
         {
           src: URL.createObjectURL(selected.file),
           name: selected.name,
-          type: "video",
+          ...(isVideo ? { type: "video" as const } : {}),
           ownsSrc: true,
         },
       ],
@@ -198,6 +210,20 @@ export function buildExpandedImagePreview(
             name: image.name,
             mimeType,
             source: "source" in image ? image.source : undefined,
+            original:
+              environmentId !== undefined &&
+              image.sizeBytes > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES &&
+              !image.previewUrl.startsWith("blob:")
+                ? {
+                    environmentId,
+                    resource: {
+                      _tag: "attachment" as const,
+                      attachmentId: image.id,
+                      fileName: image.name,
+                      mimeType,
+                    },
+                  }
+                : undefined,
             file:
               "file" in image &&
               image.file instanceof File &&
@@ -220,6 +246,16 @@ export function buildExpandedImagePreview(
       src: image.src,
       name: image.name,
       mimeType: image.mimeType,
+      ...(image.original
+        ? {
+            actionsSource: {
+              kind: "image" as const,
+              name: image.name,
+              src: image.src,
+              asset: image.original,
+            },
+          }
+        : {}),
       ...(onSaveImageEdit && image.file
         ? {
             edit: {

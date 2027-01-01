@@ -1,6 +1,5 @@
 import { deriveRevertTurnCountByUserMessageId } from "../session-logic";
 import { findRevertCheckpoint } from "@t3tools/client-runtime/state/thread-checkpoints";
-import { rewindFileRestore } from "@t3tools/client-runtime/state/thread-repositories";
 import { rewindToMessage } from "./chat/chatViewSend";
 import * as session from "../state/session";
 import {
@@ -25,7 +24,6 @@ import {
   hasThreadStartCheckpoint,
   snapshotComposerSend,
   resolveProactiveSubagentsOfferRevision,
-  resolveProactiveTurnDiffRevision,
 } from "./ChatView.logic";
 import {
   deriveProactiveSubagentsKey,
@@ -581,7 +579,6 @@ describe("waitForRevertedMessage", () => {
       routeThreadRef: threadRef,
       threadId: threadRef.threadId,
       turnCount: 1,
-      restoreFiles: false,
       checkpoint: undefined,
       draftTarget: threadRef,
       composerHasPendingAttachments: false,
@@ -994,7 +991,6 @@ describe("deriveAvailableRevertTurnCounts", () => {
             },
           };
         }),
-        checkpoints: [],
         availableRevertTurnCounts: deriveAvailableRevertTurnCounts(state),
         threadStartCheckpointAvailable: true,
       });
@@ -1003,13 +999,18 @@ describe("deriveAvailableRevertTurnCounts", () => {
       expect(targets.get(MessageId.make(c.id))).toBe(2);
       const checkpoint = findRevertCheckpoint(state, 1);
       expect(checkpoint?.id).toBe("before-b");
-      expect(
-        rewindFileRestore({
-          projection: state,
-          checkpoint,
-          taskFolder: { projectIsWorktree: false },
-        }),
-      ).toBeNull();
+    },
+  );
+
+  it.each(["missing", "error", "stale"] as const)(
+    "uses a %s checkpoint for conversation rewind only if it is still current",
+    (status) => {
+      const state = projection({ providerSessionId: ProviderSessionId.make("session") });
+      const available = deriveAvailableRevertTurnCounts({
+        ...state,
+        checkpoints: state.checkpoints.map((checkpoint) => ({ ...checkpoint, status })),
+      });
+      expect([...available.values()].toSorted()).toEqual(status === "stale" ? [0] : [0, 1, 3]);
     },
   );
 
@@ -1018,6 +1019,16 @@ describe("deriveAvailableRevertTurnCounts", () => {
       projection({ providerSessionId: ProviderSessionId.make("session") }),
     );
     expect([...available.values()].toSorted()).toEqual([0, 1, 3]);
+  });
+
+  it("leaves out runs a provider rewound itself, whose missing checkpoints never turn stale", () => {
+    const state = projection({ providerSessionId: ProviderSessionId.make("session") });
+    const available = deriveAvailableRevertTurnCounts({
+      ...state,
+      runs: state.runs.map((run) => (run.ordinal === 3 ? { ...run, status: "rolled_back" } : run)),
+      checkpoints: state.checkpoints.map((checkpoint) => ({ ...checkpoint, status: "missing" })),
+    });
+    expect([...available.values()].toSorted()).toEqual([0, 1]);
   });
 });
 
@@ -1135,36 +1146,6 @@ describe("resolveProactiveSubagentsOfferRevision", () => {
         activeSubagentsKey: "a1,a2",
       }),
     ).toBe(2);
-  });
-});
-
-describe("resolveProactiveTurnDiffRevision", () => {
-  const turn = RunId.make("turn-1");
-
-  it.each([
-    {
-      name: "opens with the deferred revision once the checkpoint lands",
-      deferral: { turnId: turn, revision: 1 },
-      completedTurnId: turn,
-      diffAction: "open",
-      expected: { revision: 1, deferral: undefined },
-    },
-    {
-      name: "starts the next turn from the current revision",
-      deferral: { turnId: turn, revision: 1 },
-      completedTurnId: RunId.make("turn-2"),
-      diffAction: "open",
-      expected: { revision: 2, deferral: undefined },
-    },
-  ] as const)("$name", ({ deferral, completedTurnId, diffAction, expected }) => {
-    expect(
-      resolveProactiveTurnDiffRevision({
-        deferral,
-        completedTurnId,
-        diffAction,
-        userActionRevision: 2,
-      }),
-    ).toEqual(expected);
   });
 });
 

@@ -5,12 +5,10 @@ import {
   buildProjectGroups,
   derivePhysicalProjectKey,
   isPickableProjectMember,
-  pickableProjectGroups,
-  resolveScratchProjectScopeKey,
   selectGroupDefaultProject,
   type ProjectGroupingSettings,
 } from "@t3tools/client-runtime/state/project-grouping";
-import { selectProjectWithProvider } from "@t3tools/client-runtime/state/new-thread-project";
+import { selectNewThreadProject } from "@t3tools/client-runtime/state/new-thread-project";
 import { msg, mSource, type Msg } from "gt-react";
 
 import type { MessageResolver } from "./i18n/messages";
@@ -94,79 +92,6 @@ export function getSidebarProjectSettingsKey(
   );
 }
 
-export function resolveSidebarProjectScopeKey(input: {
-  readonly groups: ReadonlyArray<SidebarProjectSnapshot>;
-  readonly key: string | null;
-  readonly settings?: ProjectGroupingSettings;
-  readonly canClearMissingScope?: boolean;
-}): string | null {
-  if (input.key === null) return null;
-  const group =
-    input.groups.find((candidate) => candidate.projectKey === input.key) ??
-    input.groups.find(
-      (candidate) =>
-        candidate.isScratch &&
-        resolveScratchProjectScopeKey(input.key, candidate.memberProjects, input.settings) ===
-          candidate.projectKey,
-    );
-  return group?.projectKey ?? (input.canClearMissingScope ? null : input.key);
-}
-
-export function resolveSidebarProjectScopeKeys(input: {
-  readonly groups: ReadonlyArray<SidebarProjectSnapshot>;
-  readonly keys: ReadonlyArray<string>;
-  readonly settings?: ProjectGroupingSettings;
-  readonly canClearMissingScope?: boolean;
-}): string[] {
-  return [
-    ...new Set(input.keys.flatMap((key) => resolveSidebarProjectScopeKey({ ...input, key }) ?? [])),
-  ];
-}
-
-export function filterSidebarProjectScopeKeysByEnvironment(input: {
-  readonly groups: readonly SidebarProjectSnapshot[];
-  readonly environmentIds: readonly EnvironmentId[];
-  readonly keys: readonly string[];
-  readonly settings: ProjectGroupingSettings;
-  readonly excludedEnvironmentIds: ReadonlySet<EnvironmentId>;
-}): readonly string[] {
-  if (input.environmentIds.every((id) => input.excludedEnvironmentIds.has(id))) return input.keys;
-  // Only an explicit deselection drops a project. Already hidden and unloaded groups keep their keys.
-  const hidden = new Set(
-    input.groups
-      .filter((group) =>
-        group.memberProjectRefs.every((ref) => input.excludedEnvironmentIds.has(ref.environmentId)),
-      )
-      .map((group) => group.projectKey),
-  );
-  return input.keys.filter(
-    (key) => !hidden.has(resolveSidebarProjectScopeKey({ ...input, key }) ?? key),
-  );
-}
-
-export function resolveSidebarProjectScope(
-  input: Parameters<typeof resolveSidebarProjectScopeKeys>[0],
-) {
-  const projectScopeKeys = resolveSidebarProjectScopeKeys(input).filter(
-    (key) => !input.groups.some((group) => group.projectKey === key && group.archived),
-  );
-  const projectGroups =
-    projectScopeKeys.length === 0
-      ? []
-      : pickableProjectGroups(input.groups).filter((group) =>
-          projectScopeKeys.includes(group.projectKey),
-        );
-  const scopedProjectKeys =
-    projectGroups.length === 0
-      ? null
-      : new Set(
-          projectGroups.flatMap((group) =>
-            group.memberProjectRefs.map((ref) => `${ref.environmentId}:${ref.projectId}`),
-          ),
-        );
-  return { projectScopeKeys, projectGroups, scopedProjectKeys };
-}
-
 // Browser history, thread menus and pull-request actions can all ask for the same
 // grouping. Keep only the latest settings per immutable project snapshot.
 const projectKeyMaps = new WeakMap<
@@ -215,7 +140,6 @@ export function buildSidebarProjectSnapshots(
   input: {
     projects: ReadonlyArray<Project>;
     settings: ProjectGroupingSettings;
-    excludedEnvironmentIds?: ReadonlySet<EnvironmentId> | undefined;
     groupScratchProjects?: boolean;
     primaryEnvironmentId: EnvironmentId | null;
     resolveEnvironmentLabel: (environmentId: EnvironmentId) => string | null;
@@ -224,12 +148,9 @@ export function buildSidebarProjectSnapshots(
   },
   resolve: MessageResolver = mSource,
 ): SidebarProjectSnapshot[] {
-  const excluded = input.excludedEnvironmentIds;
   return buildProjectGroups(
     {
-      projects: excluded?.size
-        ? input.projects.filter((project) => !excluded.has(project.environmentId))
-        : input.projects,
+      projects: input.projects,
       groupScratchProjects: input.groupScratchProjects ?? false,
       settings: input.settings,
       preferredEnvironmentId: input.primaryEnvironmentId,
@@ -295,6 +216,10 @@ export function buildSidebarProjectPickerEntries(input: {
   preferredProjectRef: ScopedProjectRef | null;
   /** Moves an entry off a machine that has no provider when another of its machines has one. */
   hasReadyProvider?: (project: SidebarProjectGroupMember) => boolean | null;
+  /** Machines that ask for new threads, from `environmentsForNewThreads`. */
+  startOn?: ReadonlyArray<EnvironmentId>;
+  /** The machine the user picked by hand for the draft that a new thread takes over. */
+  pickedMachine?: (project: SidebarProjectGroupMember) => EnvironmentId | null;
 }) {
   const preferredProjectRef = input.preferredProjectRef;
   const entries = input.groups.flatMap((group): SidebarProjectPickerEntry[] => {
@@ -324,7 +249,13 @@ export function buildSidebarProjectPickerEntries(input: {
       members[0];
     if (!defaultProject) return [];
     const targetProject = input.hasReadyProvider
-      ? selectProjectWithProvider(defaultProject, members, input.hasReadyProvider)
+      ? selectNewThreadProject(
+          defaultProject,
+          members,
+          input.hasReadyProvider,
+          input.startOn ?? [],
+          input.pickedMachine?.(defaultProject),
+        )
       : defaultProject;
 
     return [{ group, targetProject, isPreferred }];

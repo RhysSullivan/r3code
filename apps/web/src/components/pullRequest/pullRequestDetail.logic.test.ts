@@ -28,7 +28,6 @@ import {
   buildFixFindingsHandoff,
   groupPullRequestTimelineConversations,
   filterPullRequestConversationItems,
-  pagePullRequestConversationItems,
   pullRequestConversationItemComments,
   pullRequestConversationItems,
   appendHandoff,
@@ -306,7 +305,7 @@ describe("review thread conversations", () => {
     expect(events[0]).toEqual(buildPullRequestTimeline(TIMELINE_SOURCE)[0]);
   });
 
-  it("orders and pages whole Summary conversations while retaining editable comment copies", () => {
+  it("orders whole Summary conversations while retaining editable comment copies", () => {
     const earlier = { ...loose, id: "earlier", createdAt: "2026-07-01T00:00:00Z" };
     const items = pullRequestConversationItems([earlier, ...comments], [thread]);
     expect(orderPullRequestComments(items, "oldest").map((item) => item.id)).toEqual([
@@ -319,14 +318,11 @@ describe("review thread conversations", () => {
       "thread",
       "earlier",
     ]);
-    const page = pagePullRequestConversationItems(items, 2);
-    expect(page.hidden).toBe(1);
-    const grouped = page.shown[0]!;
+    const grouped = items[1]!;
     expect(grouped.createdAt).toBe(finding.createdAt);
     expect(pullRequestConversationItemComments(grouped)).toEqual([finding, reply, lastReply]);
     expect(pullRequestConversationItemComments(grouped)[0]).toBe(finding);
     expect(pullRequestConversationItemComments(grouped)[1]).toBe(reply);
-    expect(pagePullRequestConversationItems(items, 1)).toEqual({ shown: [items[2]], hidden: 2 });
     expect(pullRequestConversationItemComments(items[2]!)).toEqual([loose]);
     expect(pullRequestConversationItems(comments, []).map((item) => item.id)).toEqual(
       comments.map((entry) => entry.id),

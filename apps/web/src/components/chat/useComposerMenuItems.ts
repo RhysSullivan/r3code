@@ -7,6 +7,7 @@ import {
 import {
   matchComposerEnvironmentItems,
   matchComposerProjectItems,
+  matchComposerProjectAndThreadItems,
   matchComposerThreadItems,
 } from "@t3tools/client-runtime/composerThreadItems";
 import {
@@ -15,6 +16,8 @@ import {
 } from "@t3tools/client-runtime/composer-editor/trigger-continuation";
 import { useAtomValue } from "@effect/atom-react";
 import { useState } from "react";
+import { matchAgentGroupMembers } from "@t3tools/client-runtime/agent-groups";
+import type { AgentGroupMember } from "@t3tools/contracts/agentGroups";
 import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { PullRequestListInput } from "@t3tools/contracts/pullRequest";
@@ -37,8 +40,10 @@ import {
   getProviderSlashCommandsForSlashMenu,
 } from "@t3tools/client-runtime/providerSkills";
 import { searchProviderSkills } from "../../providerSkillSearch";
-import { useProjects, useVisibleThreadShells } from "~/state/entities";
+import { readThreadShell, useProjects, useVisibleThreadShells } from "~/state/entities";
 import { useEnvironmentIdentities, useEnvironmentMachines } from "~/state/environments";
+import { useMergedTopicProjects } from "~/lib/topicProjects";
+import { environmentServerConfigsAtom } from "~/state/server";
 import { offersLinkedEnvironmentsAtom } from "~/state/peerLinks";
 import {
   pullRequestEnvironment,
@@ -67,9 +72,12 @@ const SIDE_COMMAND_DESCRIPTION = msg("Ask a side question in a new side chat");
 const BTW_COMMAND_DESCRIPTION = msg("Same as /side");
 const FORK_COMMAND_DESCRIPTION = msg("Fork from the last response");
 const CLEAR_COMMAND_DESCRIPTION = msg("Start a fresh session; earlier messages stay visible");
+const CAPTAIN_COMMAND_DESCRIPTION = msg("Make this thread a captain that runs other threads");
 const WRAPPED_COMMAND_DESCRIPTION = msg("Open your T3 Code Wrapped 2026");
 const EMPTY_PULL_REQUEST_LIST_TARGETS: ReadonlyArray<EnvironmentQueryTarget<PullRequestListInput>> =
   [];
+
+const NO_LINKED_ENVIRONMENTS: ReadonlyMap<EnvironmentId, string> = new Map();
 
 /** Builds the @, /, $ and # suggestion lists, running the searches each trigger needs. */
 export function useComposerMenuItems({
@@ -84,6 +92,7 @@ export function useComposerMenuItems({
   sideChatAvailable,
   sideChatDisabledReason,
   freshSessionAvailable,
+  captainAvailable,
   forkAvailable,
   secretAvailable,
   compactSlashCommandAvailable,
@@ -95,6 +104,7 @@ export function useComposerMenuItems({
   workspaceSkillsScanning,
   questionAttachmentTarget,
   modelMentions,
+  groupMembers,
 }: {
   readonly composerTrigger: ComposerTrigger | null;
   readonly environmentId: EnvironmentId;
@@ -107,6 +117,7 @@ export function useComposerMenuItems({
   readonly sideChatAvailable: boolean;
   readonly sideChatDisabledReason: string | null;
   readonly freshSessionAvailable: boolean;
+  readonly captainAvailable: boolean;
   readonly forkAvailable: boolean;
   readonly secretAvailable: boolean;
   readonly compactSlashCommandAvailable: boolean;
@@ -121,6 +132,8 @@ export function useComposerMenuItems({
     readonly instanceEntries: ReadonlyArray<ProviderInstanceEntry>;
     readonly modelOptionsByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<ModelEsque>>;
   };
+  /** The agents of an open group chat, or null in any other chat. */
+  readonly groupMembers: ReadonlyArray<AgentGroupMember> | null;
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -153,6 +166,11 @@ export function useComposerMenuItems({
   // The user's machines feed `@` machine matches; the catalog summary is cheap and stable.
   const environmentIdentities = useEnvironmentIdentities();
   const environmentMachines = useEnvironmentMachines();
+  const topicProjects = useMergedTopicProjects();
+  const supportsProjectMentions = useAtomValue(
+    environmentServerConfigsAtom,
+    (configs) => configs.get(environmentId)?.environment.capabilities.topicProjectMentions === true,
+  );
   const offersMachines = useAtomValue(offersLinkedEnvironmentsAtom(environmentId));
   const workspaceEntries = useComposerPathSearch(
     {
@@ -228,9 +246,41 @@ export function useComposerMenuItems({
 
   const results = ((): ComposerCommandItem[] => {
     if (!composerTrigger) return [];
+    if (groupMembers !== null) {
+      // Nothing runs in a group chat: what it takes is words, files and agents to mention.
+      if (composerTrigger.kind !== "path") return [];
+      const members = matchAgentGroupMembers(
+        groupMembers,
+        environmentId,
+        pathTriggerQuery,
+        (member) =>
+          readThreadShell({
+            environmentId: member.environmentId ?? environmentId,
+            threadId: member.threadId,
+          })?.title,
+      );
+      const listed = new Set(members.map(({ id }) => id));
+      return [
+        ...members,
+        ...matchComposerThreadItems(
+          {
+            shells: environmentThreadShells,
+            environmentId,
+            // Only an agent on the group's own machine can be in it.
+            linkedEnvironments: NO_LINKED_ENVIRONMENTS,
+            excludeThreadId: activeThreadId,
+            query: pathTriggerQuery,
+            now,
+            threadOpens,
+            workspaces: projects,
+          },
+          messages,
+        ).filter(({ id }) => !listed.has(id)),
+      ];
+    }
     if (composerTrigger.kind === "path") {
       return [
-        ...matchComposerThreadItems(
+        ...matchComposerProjectAndThreadItems(
           {
             shells: environmentThreadShells,
             environmentId,
@@ -239,10 +289,13 @@ export function useComposerMenuItems({
             query: pathTriggerQuery,
             now,
             threadOpens,
+            workspaces: projects,
+            // An answer to an agent's question carries thread links, not projects or machines.
+            projects:
+              questionAttachmentTarget === null && supportsProjectMentions ? topicProjects : [],
           },
           messages,
         ),
-        // An answer to an agent's question carries thread links, not machines.
         ...(questionAttachmentTarget === null && offersMachines
           ? matchComposerEnvironmentItems(
               {
@@ -259,11 +312,10 @@ export function useComposerMenuItems({
           modelOptionsByInstance: modelMentions.modelOptionsByInstance,
           query: pathTriggerQuery,
         }),
-        ...matchComposerProjectItems({
-          projects,
-          environmentId,
-          query: pathTriggerQuery,
-        }).map((item) => ({
+        ...matchComposerProjectItems(
+          { projects, environmentId, query: pathTriggerQuery },
+          messages,
+        ).map((item) => ({
           ...item,
           pathKind: "directory" as const,
           searchTarget: { environmentId, cwd: gitCwd, query: pathTriggerQuery.trim() },
@@ -345,6 +397,17 @@ export function useComposerMenuItems({
                 command: "clear",
                 label: "/clear",
                 description: messages(CLEAR_COMMAND_DESCRIPTION),
+              },
+            ] as const)
+          : []),
+        ...(captainAvailable
+          ? ([
+              {
+                id: "slash:captain",
+                type: "slash-command",
+                command: "captain",
+                label: "/captain",
+                description: messages(CAPTAIN_COMMAND_DESCRIPTION),
               },
             ] as const)
           : []),

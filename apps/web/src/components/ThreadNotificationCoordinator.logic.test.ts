@@ -5,6 +5,7 @@ import {
   isSnoozedForNotification,
   RELEASED_COMPLETION_GRACE_MS,
   type ThreadNotificationObservation,
+  waitingNotificationId,
 } from "./ThreadNotificationCoordinator.logic";
 
 const working: ThreadNotificationObservation = {
@@ -165,4 +166,29 @@ describe("isSnoozedForNotification", () => {
   ])("a completion %s is suppressed: %s", (_name, shell, completedAt, now, expected) => {
     expect(isSnoozedForNotification(shell, completedAt, now)).toBe(expected);
   });
+});
+
+it("alerts once for a question and for each result after it, and for none again", () => {
+  const requestId = waitingNotificationId({
+    userNotification: { id: "w1", at: "1", waits: true },
+    pendingRuntimeRequest: null,
+  });
+  const seen = (newsAt?: string): ThreadNotificationObservation => ({
+    ...working,
+    requestId,
+    attention: `input:${requestId}`,
+    newsAt,
+  });
+  const countsOf = (steps: ReadonlyArray<ThreadNotificationObservation | undefined>) => {
+    const notify = vi.fn();
+    const gate = createThreadNotificationGate<string>(notify);
+    return steps.slice(1).map((next, index) => {
+      gate.observe("chat", steps[index], next!, visible);
+      return notify.mock.calls.length;
+    });
+  };
+  const turns = [working, seen(), seen(), seen("2"), seen("2"), seen("3"), seen("2"), seen()];
+  expect(countsOf(turns)).toEqual([1, 1, 2, 2, 3, 3, 3]);
+  // After a reload only what comes from then on is new, also once the user settles some of it.
+  expect(countsOf([undefined, seen("3"), seen("2"), seen(), seen("4")])).toEqual([0, 0, 0, 1]);
 });

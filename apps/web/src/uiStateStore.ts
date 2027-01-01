@@ -1,13 +1,10 @@
 import { Debouncer } from "@tanstack/react-pacer";
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { PullRequestMergeMethod } from "@t3tools/contracts/pullRequest";
 import * as Schema from "effect/Schema";
 import { create } from "zustand";
 import { normalizeProjectPathForComparison } from "@t3tools/client-runtime/state/projects";
 
 export const PERSISTED_STATE_KEY = "t3code:ui-state:v1";
-const TAB_PROJECT_SCOPE_KEY = "t3code:sidebar-project-scope:v1";
-const isEnvironmentId = Schema.is(EnvironmentId);
 const LEGACY_PERSISTED_STATE_KEYS = [
   "t3code:renderer-state:v8",
   "t3code:renderer-state:v7",
@@ -29,17 +26,25 @@ export interface PersistedUiState {
   expandedProjectCwds?: string[];
   projectOrderCwds?: string[];
   defaultAdvertisedEndpointKey?: string | null;
-  sidebarProjectScopeKey?: string | null;
-  sidebarProjectScopeKeys?: string[];
-  sidebarExcludedEnvironmentIds?: string[];
+  sidebarActivityCollapsed?: boolean;
+  sidebarGroupsCollapsed?: boolean;
+  sidebarThreadsCollapsed?: boolean;
   pullRequestMergeMethod?: string;
 }
 
 export interface UiProjectState {
   projectExpandedById: Record<string, boolean>;
   projectOrder: string[];
-  sidebarProjectScopeKeys: string[];
-  sidebarExcludedEnvironmentIds: EnvironmentId[];
+}
+
+export interface UiSidebarState {
+  sidebarActivityCollapsed: boolean;
+  /** What is snoozed or settled stands in place of the notifications. Not kept for the next start. */
+  sidebarShowsPutAway: boolean;
+  sidebarGroupsCollapsed: boolean;
+  sidebarThreadsCollapsed: boolean;
+  /** The same for the threads. */
+  sidebarThreadsShowPutAway: boolean;
 }
 
 export interface UiThreadState {
@@ -55,13 +60,16 @@ export interface UiPullRequestState {
 }
 
 export interface UiState
-  extends UiProjectState, UiThreadState, UiEndpointState, UiPullRequestState {}
+  extends UiProjectState, UiSidebarState, UiThreadState, UiEndpointState, UiPullRequestState {}
 
 const initialState: UiState = {
   projectExpandedById: {},
   projectOrder: [],
-  sidebarProjectScopeKeys: [],
-  sidebarExcludedEnvironmentIds: [],
+  sidebarActivityCollapsed: false,
+  sidebarShowsPutAway: false,
+  sidebarGroupsCollapsed: false,
+  sidebarThreadsCollapsed: false,
+  sidebarThreadsShowPutAway: false,
   threadLastVisitedAtById: {},
   defaultAdvertisedEndpointKey: null,
   pullRequestMergeMethod: "merge",
@@ -147,12 +155,11 @@ export function parsePersistedState(parsed: PersistedUiState): UiState {
     projectOrder,
     threadLastVisitedAtById: sanitizeTimestampRecord(parsed.threadLastVisitedAtById),
     defaultAdvertisedEndpointKey: sanitizeOptionalKey(parsed.defaultAdvertisedEndpointKey),
-    sidebarExcludedEnvironmentIds: sanitizeStringArray(parsed.sidebarExcludedEnvironmentIds).filter(
-      isEnvironmentId,
-    ),
-    sidebarProjectScopeKeys: sanitizeStringArray(
-      parsed.sidebarProjectScopeKeys ?? [parsed.sidebarProjectScopeKey],
-    ),
+    sidebarActivityCollapsed: parsed.sidebarActivityCollapsed === true,
+    sidebarShowsPutAway: false,
+    sidebarGroupsCollapsed: parsed.sidebarGroupsCollapsed === true,
+    sidebarThreadsCollapsed: parsed.sidebarThreadsCollapsed === true,
+    sidebarThreadsShowPutAway: false,
     pullRequestMergeMethod: isPullRequestMergeMethod(parsed.pullRequestMergeMethod)
       ? parsed.pullRequestMergeMethod
       : initialState.pullRequestMergeMethod,
@@ -189,26 +196,6 @@ function readPersistedState(): UiState | null {
   }
 }
 
-function writeTabProjectScope(projectKeys: readonly string[]): void {
-  try {
-    window.sessionStorage.setItem(TAB_PROJECT_SCOPE_KEY, JSON.stringify(projectKeys));
-  } catch {}
-}
-
-// Each tab keeps its own project filter across reloads. The shared copy seeds
-// new tabs and app launches, where sessionStorage starts empty.
-function readInitialState(): UiState {
-  const shared = readPersistedState() ?? initialState;
-  try {
-    const raw = window.sessionStorage.getItem(TAB_PROJECT_SCOPE_KEY);
-    if (raw !== null) {
-      return { ...shared, sidebarProjectScopeKeys: sanitizeStringArray(JSON.parse(raw)) };
-    }
-  } catch {}
-  writeTabProjectScope(shared.sidebarProjectScopeKeys);
-  return shared;
-}
-
 export function persistState(state: UiState): boolean {
   if (typeof window === "undefined") {
     return false;
@@ -221,13 +208,9 @@ export function persistState(state: UiState): boolean {
         projectOrder: state.projectOrder,
         threadLastVisitedAtById: state.threadLastVisitedAtById,
         defaultAdvertisedEndpointKey: state.defaultAdvertisedEndpointKey,
-        sidebarProjectScopeKeys: state.sidebarProjectScopeKeys,
-        sidebarExcludedEnvironmentIds: state.sidebarExcludedEnvironmentIds,
-        // Older clients read only this field.
-        sidebarProjectScopeKey:
-          state.sidebarProjectScopeKeys.length === 1
-            ? (state.sidebarProjectScopeKeys[0] ?? null)
-            : null,
+        sidebarActivityCollapsed: state.sidebarActivityCollapsed,
+        sidebarGroupsCollapsed: state.sidebarGroupsCollapsed,
+        sidebarThreadsCollapsed: state.sidebarThreadsCollapsed,
         pullRequestMergeMethod: state.pullRequestMergeMethod,
       } satisfies PersistedUiState),
     );
@@ -297,20 +280,6 @@ function setDefaultAdvertisedEndpointKey(state: UiState, key: string | null): Ui
   return {
     ...state,
     defaultAdvertisedEndpointKey: nextKey,
-  };
-}
-
-function setSidebarProjectScopeKeys(state: UiState, projectKeys: readonly string[]): UiState {
-  const nextKeys = sanitizeStringArray(projectKeys);
-  if (
-    nextKeys.length === state.sidebarProjectScopeKeys.length &&
-    nextKeys.every((key, index) => key === state.sidebarProjectScopeKeys[index])
-  ) {
-    return state;
-  }
-  return {
-    ...state,
-    sidebarProjectScopeKeys: nextKeys,
   };
 }
 
@@ -391,7 +360,11 @@ interface UiStateStore extends UiState {
   markThreadVisited: (threadId: string, visitedAt: string) => void;
   markThreadUnread: (threadId: string, latestTurnCompletedAt: string | null | undefined) => void;
   setDefaultAdvertisedEndpointKey: (key: string | null) => void;
-  setSidebarProjectScopeKeys: (projectKeys: readonly string[]) => void;
+  setSidebarActivityCollapsed: (collapsed: boolean) => void;
+  setSidebarShowsPutAway: (shows: boolean) => void;
+  setSidebarGroupsCollapsed: (collapsed: boolean) => void;
+  setSidebarThreadsCollapsed: (collapsed: boolean) => void;
+  setSidebarThreadsShowPutAway: (shows: boolean) => void;
   setPullRequestMergeMethod: (method: PullRequestMergeMethod) => void;
   setProjectExpanded: (projectIds: string | readonly string[], expanded: boolean) => void;
   reorderProjects: (groups: readonly ProjectOrderGroup[], from: number, to: number) => void;
@@ -431,7 +404,7 @@ const debouncedPersistState = new Debouncer(
 );
 
 export const useUiStateStore = create<UiStateStore>((set) => ({
-  ...readInitialState(),
+  ...(readPersistedState() ?? initialState),
   markThreadVisited: (threadId, visitedAt) =>
     set((state) => {
       const next = markThreadVisited(state, threadId, visitedAt);
@@ -446,8 +419,11 @@ export const useUiStateStore = create<UiStateStore>((set) => ({
     }),
   setDefaultAdvertisedEndpointKey: (key) =>
     set((state) => setDefaultAdvertisedEndpointKey(state, key)),
-  setSidebarProjectScopeKeys: (projectKeys) =>
-    set((state) => setSidebarProjectScopeKeys(state, projectKeys)),
+  setSidebarActivityCollapsed: (sidebarActivityCollapsed) => set({ sidebarActivityCollapsed }),
+  setSidebarShowsPutAway: (sidebarShowsPutAway) => set({ sidebarShowsPutAway }),
+  setSidebarGroupsCollapsed: (sidebarGroupsCollapsed) => set({ sidebarGroupsCollapsed }),
+  setSidebarThreadsCollapsed: (sidebarThreadsCollapsed) => set({ sidebarThreadsCollapsed }),
+  setSidebarThreadsShowPutAway: (sidebarThreadsShowPutAway) => set({ sidebarThreadsShowPutAway }),
   setPullRequestMergeMethod: (method) => set((state) => setPullRequestMergeMethod(state, method)),
   setProjectExpanded: (projectIds, expanded) =>
     set((state) => setProjectExpanded(state, projectIds, expanded)),
@@ -464,12 +440,14 @@ useUiStateStore.subscribe((state, previous) => {
   if (state.projectOrder !== previous.projectOrder) {
     pendingPreferences.projectOrder = state.projectOrder;
   }
-  if (state.sidebarExcludedEnvironmentIds !== previous.sidebarExcludedEnvironmentIds) {
-    pendingPreferences.sidebarExcludedEnvironmentIds = state.sidebarExcludedEnvironmentIds;
+  if (state.sidebarActivityCollapsed !== previous.sidebarActivityCollapsed) {
+    pendingPreferences.sidebarActivityCollapsed = state.sidebarActivityCollapsed;
   }
-  if (state.sidebarProjectScopeKeys !== previous.sidebarProjectScopeKeys) {
-    pendingPreferences.sidebarProjectScopeKeys = state.sidebarProjectScopeKeys;
-    writeTabProjectScope(state.sidebarProjectScopeKeys);
+  if (state.sidebarGroupsCollapsed !== previous.sidebarGroupsCollapsed) {
+    pendingPreferences.sidebarGroupsCollapsed = state.sidebarGroupsCollapsed;
+  }
+  if (state.sidebarThreadsCollapsed !== previous.sidebarThreadsCollapsed) {
+    pendingPreferences.sidebarThreadsCollapsed = state.sidebarThreadsCollapsed;
   }
   if (state.defaultAdvertisedEndpointKey !== previous.defaultAdvertisedEndpointKey) {
     pendingPreferences.defaultAdvertisedEndpointKey = state.defaultAdvertisedEndpointKey;

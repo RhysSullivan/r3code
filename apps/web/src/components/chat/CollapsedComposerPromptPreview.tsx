@@ -9,6 +9,7 @@ import { fileDisplayName } from "@t3tools/shared/path";
 import {
   CircleDashedIcon,
   ImageIcon,
+  LayersIcon,
   MessageCircleIcon,
   MessagesSquareIcon,
   MonitorIcon,
@@ -26,6 +27,7 @@ import type {
 } from "../composerContextPresentation";
 import { ContextChip, ContextChipLabel } from "../ContextChip";
 import { ContextChipShell } from "../contextChipParts";
+import { TopicProjectIconOf } from "../topicProjects/TopicProjectIcon";
 import { PierreEntryIcon } from "./PierreEntryIcon";
 import { SavedSecretChip } from "./SavedSecretChip";
 import { SkillChipIcon } from "./SkillInlineText";
@@ -34,7 +36,7 @@ type Theme = "light" | "dark";
 
 // Upload progress and PR state stay with the editor, so the row shows each reference by kind.
 const CONTEXT_REFERENCE_ICONS: Record<
-  ComposerDraftContextRecord["kind"],
+  Exclude<ComposerDraftContextRecord["kind"], "project">,
   (label: string, theme: Theme) => ReactElement
 > = {
   image: () => <ImageIcon />,
@@ -111,7 +113,13 @@ function renderSegments(
           <ContextChipShell
             key={key}
             kind={entry.kind}
-            icon={CONTEXT_REFERENCE_ICONS[entry.kind](segment.label, props.theme)}
+            icon={
+              entry.kind === "project" ? (
+                <TopicProjectIconOf slug={entry.record.slug} fallback={LayersIcon} />
+              ) : (
+                CONTEXT_REFERENCE_ICONS[entry.kind](segment.label, props.theme)
+              )
+            }
             label={
               entry.kind === "file" && voiceMessageDuration(entry.record) !== null
                 ? m(msg("Voice"))

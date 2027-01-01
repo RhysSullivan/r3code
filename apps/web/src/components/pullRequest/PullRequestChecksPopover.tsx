@@ -64,13 +64,10 @@ function ChecksBody({
   checks: ReadonlyArray<PullRequestCheck>;
   threadRef: ScopedThreadRef | null;
 }) {
-  const gt = useGT();
   const resolve = useMessages();
   const openLink = useOpenLink(threadRef);
-  const [showAll, setShowAll] = useState(false);
   const { attention, running, completed } = groupPullRequestChecks(checks);
-  const canCollapse = attention.length + running.length > 0 && completed.length > 0;
-  const visibleChecks = [...attention, ...running, ...(showAll || !canCollapse ? completed : [])];
+  const visibleChecks = [...attention, ...running, ...completed];
   const hasDetails = visibleChecks.some((check) => check.url !== null);
   if (checks.length === 0) {
     return (
@@ -131,16 +128,6 @@ function ChecksBody({
           )}
         </ul>
       </ScrollArea>
-      {canCollapse ? (
-        <Button
-          variant="ghost"
-          size="xs"
-          aria-expanded={showAll}
-          onClick={() => setShowAll(!showAll)}
-        >
-          {showAll ? gt`Show less` : gt`Show all`}
-        </Button>
-      ) : null}
     </>
   );
 }

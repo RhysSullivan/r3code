@@ -11,7 +11,7 @@ import {
 import { isLoopbackHost } from "@t3tools/shared/preview";
 import { useMessages, T, useGT, Var } from "gt-react";
 
-import { CableIcon, GlobeIcon, SquareIcon, ChevronDownIcon, ChevronUpIcon } from "lucide-react";
+import { CableIcon, GlobeIcon, SquareIcon } from "lucide-react";
 import { memo, type MouseEvent, useState } from "react";
 
 import {
@@ -95,12 +95,10 @@ function ThreadServersList(props: ThreadServersPanelProps) {
   });
   const [stoppingKey, setStoppingKey] = useState<string | null>(null);
   const [forwardingPort, setForwardingPort] = useState<number | null>(null);
-  const [visibleCount, setVisibleCount] = useState(SERVER_PAGE_COUNT);
 
   if (servers.length === 0) return null;
   const externalClickLabel = isMacPlatform(navigator.platform) ? "⌘-click" : "Ctrl-click";
   const threadRef = scopeThreadRef(props.environmentId, props.threadId);
-  const hiddenCount = Math.max(0, servers.length - visibleCount);
 
   const reportFailure = (title: string, error: unknown) => {
     toastManager.add(
@@ -188,7 +186,7 @@ function ThreadServersList(props: ThreadServersPanelProps) {
       title={gt({ context: "thread details section: running dev servers" })`Servers`}
     >
       <ul className="m-0 list-none p-0">
-        {servers.slice(0, visibleCount).map((server, index) => {
+        {servers.map((server, index) => {
           const key = serverKey(server);
           const stoppable = canStop && supportsStop && server.pid !== null;
           const forward = findPortForward(forwards, props.environmentId, server.port);
@@ -331,31 +329,6 @@ function ThreadServersList(props: ThreadServersPanelProps) {
           );
         })}
       </ul>
-      {servers.length > SERVER_PAGE_COUNT ? (
-        <ThreadDetailsControl
-          variant="ghost"
-          size="sm"
-          onClick={() =>
-            setVisibleCount(hiddenCount > 0 ? visibleCount + SERVER_PAGE_COUNT : SERVER_PAGE_COUNT)
-          }
-          part="row"
-          tone="muted"
-          className="w-full active:scale-100"
-        >
-          {hiddenCount > 0 ? (
-            <ChevronDownIcon aria-hidden className="size-4 shrink-0" />
-          ) : (
-            <ChevronUpIcon aria-hidden className="size-4 shrink-0" />
-          )}
-          {hiddenCount > 0 ? (
-            <T>
-              Show <Var>{Math.min(hiddenCount, SERVER_PAGE_COUNT)}</Var> more
-            </T>
-          ) : (
-            <T>Show less</T>
-          )}
-        </ThreadDetailsControl>
-      ) : null}
     </ThreadDetailsSection>
   );
 }
