@@ -15,6 +15,7 @@ import {
 import {
   initialWorkspaceTabsState,
   workspaceTabsReducer,
+  workspaceTabOf,
   type WorkspaceTab,
   type WorkspaceTabsState,
 } from "./workspace-tabs-state";
@@ -22,6 +23,11 @@ import {
 describe("workspace root navigation", () => {
   it("retains separate queries and positions across tabs, and cancels only the current search", () => {
     let state = initialWorkspaceTabsState();
+    expect(state.selectedTab).toBe("threads");
+    // A chat can be from any page of Home.
+    expect(workspaceTabOf("Thread")).toBeUndefined();
+    expect(workspaceTabOf("PullRequest")).toBe("pullRequests");
+    expect(workspaceTabOf("Issue")).toBe("issues");
     state = workspaceTabsReducer(state, { type: "scroll", tab: "threads", offset: 640 });
     state = workspaceTabsReducer(state, { type: "search" });
     state = workspaceTabsReducer(state, { type: "query", query: "keyboard" });
@@ -164,7 +170,10 @@ vi.mock("../AdaptiveWorkspaceLayout", () => ({
 }));
 vi.mock("@react-navigation/native", () => ({ useIsFocused: () => true }));
 vi.mock("../adaptive-workspace-context", () => ({
-  useAdaptiveWorkspaceLayout: () => ({ openWorkspaceTab: mocks.openWorkspaceTab }),
+  useAdaptiveWorkspaceLayout: () => ({
+    layout: { usesSplitView: mocks.split },
+    openWorkspaceTab: mocks.openWorkspaceTab,
+  }),
 }));
 vi.mock("./navigation-tabs", () => ({
   useEnabledNavigationTabs: () => ["threads", "pullRequests", "usage"],

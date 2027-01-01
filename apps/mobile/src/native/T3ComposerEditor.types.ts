@@ -1,3 +1,4 @@
+import type { ComposerPickedFile } from "../lib/composerImages";
 import type { SelectableMarkdownModel } from "./SelectableMarkdownText.types";
 import type { OrchestrationMessageContext } from "@t3tools/contracts/composerContext";
 import type { ServerProviderSkill } from "@t3tools/contracts/server";
@@ -79,8 +80,9 @@ export interface ComposerEditorProps {
     }) => { value: string; selection: ComposerEditorSelection } | undefined;
   };
   readonly onSelectionChange?: (selection: ComposerEditorSelection) => void;
+  readonly onDropFiles?: (files: readonly ComposerPickedFile[]) => void;
   readonly onPasteImages?: (uris: ReadonlyArray<string>) => void;
-  /** iOS: change in pasted images still loading natively, +n on paste and -n once they settle. */
+  /** iOS: change in pasted or dropped attachments still loading natively, +n on paste and -n once they settle. */
   readonly onPasteImagesPending?: (delta: number) => void;
   readonly onContextPress?: (reference: {
     readonly source: string;

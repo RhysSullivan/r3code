@@ -13,6 +13,7 @@ import { type M, msg, useMessages } from "gt-react-native";
 import { memo } from "react";
 import { Pressable, ScrollView, StyleSheet, View, type ViewStyle } from "react-native";
 
+import type { ComposerTopicProjectItem } from "@t3tools/client-runtime/composerThreadItems";
 import { SymbolView, type AppSymbolName } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
 import { ENVIRONMENT_MACHINE_SYMBOLS } from "../../components/EnvironmentMachineSymbol";
@@ -24,6 +25,7 @@ import type { MessageResolver } from "../../i18n/messages";
 import { cn } from "../../lib/cn";
 import type { ModelOption } from "../../lib/modelOptions";
 import { pullRequestStatus } from "../pull-requests/pullRequestStatus";
+import { TopicProjectIcon } from "../topicProjects/TopicProjectIcon";
 
 const MAX_LIST_HEIGHT = 180;
 // Mounting every row only gets slow well past this; below it, plain rows cost less than a list.
@@ -53,6 +55,7 @@ export type ComposerCommandItem =
       readonly label: string;
       readonly description: string;
     }
+  | ComposerTopicProjectItem
   | {
       readonly id: string;
       readonly type: "environment";
@@ -138,6 +141,7 @@ function itemIcon(item: ComposerCommandItem, m: M): AppSymbolName | null {
       return SKILL_SOURCE_SYMBOL_BY_KIND[resolveProviderSkillSourceKind(item.skill)];
     case "path":
     case "model":
+    case "project":
       return null;
     case "thread":
       return "text.bubble";
@@ -213,6 +217,13 @@ const CommandRow = memo(function CommandRow(props: {
           provider={props.item.option.providerDriver}
           size={16}
         />
+      ) : props.item.type === "project" ? (
+        <TopicProjectIcon
+          icon={props.item.icon}
+          fallback="square.stack.3d.up"
+          size={14}
+          tintColorClassName="accent-icon-subtle"
+        />
       ) : iconName ? (
         <SymbolView
           name={iconName}
@@ -228,7 +239,7 @@ const CommandRow = memo(function CommandRow(props: {
       <Text
         className={cn(
           "shrink-0 text-base font-t3-medium text-foreground",
-          props.item.type === "thread" && "max-w-[45%]",
+          (props.item.type === "thread" || props.item.type === "project") && "max-w-[45%]",
         )}
         numberOfLines={1}
       >

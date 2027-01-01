@@ -84,7 +84,6 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
   const { themeAppearance } = useAppearancePreferences();
   const openPr = useOpenPullRequest({ replace: true, context: thread ?? undefined });
   const links = useReconciledThreadPullRequests(target.environmentId, thread?.pullRequests ?? []);
-  const [expanded, setExpanded] = useState(true);
   const byTask = new Map(pendingTasks.map((task) => [task.taskId, task]));
   const byWatch = new Map(links.map((link) => [pullRequestWatchTaskId(link), link]));
   const items = presentation?.items ?? [];
@@ -285,20 +284,8 @@ export function ThreadBackgroundWorkSheet({ route }: StaticScreenProps<Backgroun
                 <Text accessibilityRole="header" className="shrink font-t3-bold text-sm">
                   {gt`${plural({ count }, { one: part`Watching ${{ count }} pull request`, other: part`Watching ${{ count }} pull requests` })}`}
                 </Text>
-                {count > 3 ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityState={{ expanded }}
-                    className="min-h-14 justify-center active:opacity-60"
-                    onPress={() => setExpanded(!expanded)}
-                  >
-                    <Text className="text-xs text-foreground-muted">
-                      {expanded ? gt`Show less` : gt`Show ${{ count: count - 3 }} more`}
-                    </Text>
-                  </Pressable>
-                ) : null}
               </View>
-              {(expanded ? watches : watches.slice(0, 3)).map(({ link, item }) =>
+              {watches.map(({ link, item }) =>
                 link ? (
                   <WatchRow
                     key={item.taskId}

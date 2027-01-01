@@ -28,6 +28,7 @@ import { Button } from "../../components/ui/Button";
 import { GlassSurface } from "../../components/ui/GlassSurface";
 import { RelativeTime } from "../../components/RelativeTime";
 import { reviewThreadDiffFocus } from "@t3tools/client-runtime/review-guide-tour";
+import { NearbyEnd, useLoadNearby } from "../../lib/useLoadNearby";
 import { compareTimestamps } from "../../lib/time";
 import { composerPullRequests } from "../../state/pull-requests";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -159,6 +160,7 @@ function Discussion({ params }: { params: PullRequestParams & { readonly discuss
       setCursor(response.value.nextCursor);
       return response;
     });
+  const nearby = useLoadNearby(nextCursor ?? null, () => void more());
   const comments = [
     ...new Map(
       [...extra, ...(thread?.comments ?? [])].map((comment) => [comment.id, comment]),
@@ -208,6 +210,7 @@ function Discussion({ params }: { params: PullRequestParams & { readonly discuss
         <ScrollViewMarker style={{ flex: 1 }}>
           <ScrollView
             ref={scrollRef}
+            {...nearby.scroll}
             onContentSizeChange={() => {
               if (pendingTop.current === null) return;
               scrollRef.current?.scrollTo({ y: pendingTop.current, animated: false });
@@ -298,13 +301,7 @@ function Discussion({ params }: { params: PullRequestParams & { readonly discuss
                 />
               </View>
             ))}
-            {nextCursor ? (
-              <Button
-                label={busy ? gt`Loading…` : gt`Load more replies`}
-                disabled={busy}
-                onPress={() => void more()}
-              />
-            ) : null}
+            {nextCursor ? <NearbyEnd {...nearby.end} loading={busy} /> : null}
             {error || activity.error || draftError ? (
               <Text selectable className="py-4 text-sm text-danger-foreground">
                 {error ?? activity.error ?? draftError}

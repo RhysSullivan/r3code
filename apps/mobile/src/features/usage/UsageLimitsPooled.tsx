@@ -1,3 +1,4 @@
+import { usagePlans } from "@t3tools/client-runtime/state/usage-plans";
 import { usageLimitsShowUsedAtom } from "../../state/preferences";
 import { useAtomValue } from "@effect/atom-react";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
@@ -24,7 +25,7 @@ import { msg, T, useGT, useMessages, Var, plural, part } from "gt-react-native";
 import { type ReactNode, use, useId, useState } from "react";
 import { Pressable, View } from "react-native";
 import { useNowMinuteMs } from "../../lib/clock";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { Defs, Path, Pattern, Rect, Svg } from "react-native-svg";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -580,10 +581,12 @@ export function UsageLimitsSection({
     selectedEnvironmentIds === null
       ? presentations
       : new Map([...presentations].filter(([id]) => selectedEnvironmentIds.has(id)));
-  const pools = collectLimitPools(collectLimitAccounts(selected), now);
+
+  const plans = usagePlans(selected, now, showUsed);
+  const pools = plans.pools;
   const quotaSources = collectHttpQuotaSources(selected);
   const m = useMessages();
-  const notices = collectLimitNotices(selected, m);
+  const notices = [...plans.warnings, ...collectLimitNotices(selected, m)];
   const externalLinks = collectExternalUsageLinks(selected, m);
   const colors = useProviderColors();
   const gt = useGT();
@@ -593,6 +596,7 @@ export function UsageLimitsSection({
       notices.length === 0 &&
       failedLabels.length === 0 &&
       externalLinks.length === 0 &&
+      plans.sections.length === 0 &&
       quotaSources.length === 0 ? (
         <Text className="py-12 text-center text-base text-foreground-muted">
           {selected.size === 0
@@ -600,6 +604,20 @@ export function UsageLimitsSection({
             : gt`No provider on the selected environments reports subscription limits.`}
         </Text>
       ) : null}
+      {plans.sections.map((section) => (
+        <View key={section.title} className="gap-3 rounded-[24px] bg-grouped-card p-4">
+          <Text className="text-base font-t3-medium text-foreground">{section.title}</Text>
+          {section.rows.map((row) => (
+            <View key={row.title + row.detail} className="gap-1">
+              <View className="flex-row justify-between gap-2">
+                <Text className="shrink text-sm font-t3-medium text-foreground">{row.title}</Text>
+                <Text className="text-sm tabular-nums text-foreground">{row.value}</Text>
+              </View>
+              <Text className="text-xs text-foreground-muted">{row.detail}</Text>
+            </View>
+          ))}
+        </View>
+      ))}
       {quotaSources.map((source) => (
         <View key={source.key} className="gap-3 rounded-[24px] bg-grouped-card p-4">
           <Text className="text-base font-t3-medium text-foreground">{source.label}</Text>
@@ -669,6 +687,7 @@ export function UsageLimitsSection({
             className="gap-4 rounded-[24px] border-continuous bg-grouped-card p-4"
           >
             {inlineHeading ? null : heading}
+            <Text className="text-xs text-foreground-muted">{plans.details(pool)}</Text>
             {rows.map(({ window, details }) => (
               <PoolWindowRow
                 key={`${window.kind}:${window.id}`}
@@ -701,7 +720,7 @@ export function UsageLimitsSection({
           <Pressable
             accessibilityRole="link"
             className="min-h-11 justify-center"
-            onPress={() => void tryOpenExternalUrl(link.url)}
+            onPress={() => void openExternalLink(link.url)}
           >
             <Text className="text-sm font-t3-medium text-primary-text">
               <T>Manage usage</T>
@@ -769,7 +788,6 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
   const window = pool?.members.find((member) => member.account.key === accountKey)?.window;
   const evenPace = window ? paceRemainingPercent(window, now) : null;
   const reset = pool?.resets.find((candidate) => candidate.member.account.key === accountKey);
-  const [revealed, setRevealed] = useState(false);
   const gt = useGT();
   return (
     <SettingsScreen title={gt({ context: "screen title" })`Account`}>
@@ -793,18 +811,6 @@ export function UsageLimitAccountScreen({ route }: AccountScreenProps) {
                     account.driver}
                 </Text>
               </View>
-              {account.email ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={revealed ? gt`Hide account email` : gt`Reveal account email`}
-                  onPress={() => setRevealed((value) => !value)}
-                  className="min-h-[44px] justify-center"
-                >
-                  <Text className="text-sm text-foreground-muted">
-                    {revealed ? account.email : "••••••@••••••"}
-                  </Text>
-                </Pressable>
-              ) : null}
               {account.plan ? (
                 <Text selectable className="text-sm text-foreground-muted">
                   {account.plan}

@@ -5,7 +5,8 @@
     "appDelegateSubscribers": [
       "T3WorkspaceOrientationSubscriber",
       "T3MenuDismissTouchGateSubscriber",
-      "T3BackgroundGraceSubscriber"
+      "T3BackgroundGraceSubscriber",
+      "T3AlertDismissSubscriber"
     ]
   },
   "android": {
@@ -15,8 +16,7 @@
       "expo.modules.t3nativecontrols.T3KeyboardCommandsModule",
       "expo.modules.t3nativecontrols.T3FoldPostureModule",
       "expo.modules.t3nativecontrols.T3SecretInputModule",
-      "expo.modules.t3nativecontrols.T3StoreUpdateModule",
-      "expo.modules.t3nativecontrols.T3BackgroundDownloadsModule"
+      "expo.modules.t3nativecontrols.T3StoreUpdateModule"
     ]
   }
 }

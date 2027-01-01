@@ -19,14 +19,12 @@ import {
 } from "@t3tools/contracts/relay";
 import { findErrorTraceId } from "@t3tools/client-runtime/errors";
 import { ManagedRelay } from "@t3tools/client-runtime/relay";
-import { liveActivityEnvironmentId } from "@t3tools/client-runtime/state/thread-alert-kinds";
 import {
   isAtomCommandInterrupted,
   settleAsyncResult,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 
-import { environmentCatalog } from "../../connection/catalog";
 import { whenLaunchQuiet } from "../../lib/launchSettled";
 import { runtime } from "../../lib/runtime";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -122,13 +120,8 @@ export type AgentAwarenessRegistrationStatus = "unknown" | "pending" | "register
 let registrationStatus: AgentAwarenessRegistrationStatus = "unknown";
 const registrationStatusListeners = new Set<() => void>();
 
-function selectedEnvironment(preferences?: Preferences | null) {
-  const current = appAtomRegistry.get(liveActivityEnvironmentAtom);
-  if (current !== undefined) return current;
-  return liveActivityEnvironmentId(
-    preferences?.threadListFilters?.environmentId,
-    appAtomRegistry.get(environmentCatalog.catalogValueAtom),
-  );
+function selectedEnvironment() {
+  return appAtomRegistry.get(liveActivityEnvironmentAtom) ?? null;
 }
 
 function setRegistrationStatus(
@@ -583,21 +576,18 @@ export function armAgentAwarenessLiveActivityForLocalWork(input: {
       if (preferences?.liveActivitiesEnabled === false) {
         return;
       }
-      void armAgentAwarenessLiveActivityForLocalWorkNow(input, preferences);
+      void armAgentAwarenessLiveActivityForLocalWorkNow(input);
     });
 }
 
-async function armAgentAwarenessLiveActivityForLocalWorkNow(
-  input: {
-    readonly environmentId: EnvironmentId;
-    readonly threadTitle: string;
-    readonly projectTitle: string;
-  },
-  preferences: Preferences | null,
-): Promise<void> {
+async function armAgentAwarenessLiveActivityForLocalWorkNow(input: {
+  readonly environmentId: EnvironmentId;
+  readonly threadTitle: string;
+  readonly projectTitle: string;
+}): Promise<void> {
   try {
     const m = await getMessages();
-    const filter = selectedEnvironment(preferences);
+    const filter = selectedEnvironment();
     if ((filter && filter !== input.environmentId) || getAgentLiveActivities().length > 0) {
       return;
     }
@@ -825,9 +815,7 @@ const registerDevice = Effect.fn("remoteRegistration.registerDevice")(function* 
           preferences.liveActivitiesEnabled !== false,
         );
       }
-      const environmentId = canRegisterRemoteLiveActivities()
-        ? selectedEnvironment(preferences)
-        : null;
+      const environmentId = canRegisterRemoteLiveActivities() ? selectedEnvironment() : null;
       // A saved ID can be sent before either atom loads. Reconcile even if it resolves to null.
       if (environmentId && appAtomRegistry.get(liveActivityEnvironmentAtom) === undefined) {
         provisionalFilter = true;
@@ -1256,10 +1244,7 @@ export const refreshActiveLiveActivityRemoteRegistration = Effect.fn(
       return;
     }
     const aggregate = environmentId ? snapshot?.liveActivityAggregate : snapshot?.aggregate;
-    if (
-      preferences?.liveActivitiesEnabled !== false &&
-      selectedEnvironment(preferences) === environmentId
-    ) {
+    if (preferences?.liveActivitiesEnabled !== false && selectedEnvironment() === environmentId) {
       // The snapshot and preference reads yield; an arm-on-send may have
       // created the card in the meantime. Re-check so two cards are never started.
       const armedMeanwhile = yield* Effect.try({

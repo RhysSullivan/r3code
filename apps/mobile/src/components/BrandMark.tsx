@@ -1,10 +1,11 @@
 import Constants from "expo-constants";
 import { Image } from "expo-image";
 import { msg, T, useMessages } from "gt-react-native";
-import { View } from "react-native";
+import { useWindowDimensions, View } from "react-native";
 
 import { AppText as Text } from "./ui/AppText";
 import { T3_CODE_BRAND_MARK_SOURCE } from "./brandAssets";
+import { BrandName } from "./BrandLockup";
 
 const appVariant = Constants.expoConfig?.extra?.appVariant;
 const DEFAULT_STAGE_LABEL =
@@ -16,6 +17,7 @@ const DEFAULT_STAGE_LABEL =
 
 export function BrandMark(props: { readonly compact?: boolean; readonly stageLabel?: string }) {
   const m = useMessages();
+  const { fontScale } = useWindowDimensions();
   const compact = props.compact ?? false;
   const iconSize = compact ? 32 : 44;
   const stageLabel = props.stageLabel ?? (DEFAULT_STAGE_LABEL ? m(DEFAULT_STAGE_LABEL) : null);
@@ -33,7 +35,7 @@ export function BrandMark(props: { readonly compact?: boolean; readonly stageLab
       />
       <View className="gap-1">
         <View className="flex-row items-center gap-2">
-          <Text className="text-lg font-t3-bold tracking-[-0.4px] text-foreground">T3 Code</Text>
+          <BrandName accessibilityLabel="T3 Code" height={18 * fontScale} />
           {stageLabel ? (
             <View className="rounded-full bg-subtle px-2 py-1">
               <Text className="text-3xs font-t3-bold tracking-[1.1px] text-foreground-muted">

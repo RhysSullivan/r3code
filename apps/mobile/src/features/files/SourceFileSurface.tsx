@@ -27,7 +27,7 @@ import {
 } from "../diffs/nativeReviewDiffSurface";
 import { createNativeReviewDiffTheme } from "../review/nativeReviewDiffAdapter";
 import { renderVisibleWhitespace } from "../review/reviewDiffRendering";
-import type { HighlightedToken } from "../../lib/highlights";
+import type { HighlightedToken } from "@t3tools/client-runtime/work-log/code-highlighter";
 import { cn } from "../../lib/cn";
 import type { ResolvedMobileCodeSurface } from "../../lib/appearancePreferences";
 import { useAppearanceCodeSurface } from "../settings/appearance/useAppearanceCodeSurface";

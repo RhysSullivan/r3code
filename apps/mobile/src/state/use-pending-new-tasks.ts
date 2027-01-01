@@ -6,6 +6,7 @@ import { useMessages } from "gt-react-native";
 import { useMemo } from "react";
 import { visibleThreadRefs } from "@t3tools/client-runtime/state/threads";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import { indexTopicProjectThreadsById } from "@t3tools/client-runtime/topic-projects";
 import {
   buildPendingNewTasks,
   isQueuedCreationSending,
@@ -14,6 +15,7 @@ import {
 } from "./pending-new-tasks-model";
 import { pendingThreadCreationOutcomesAtom, withLaunchingThreads } from "./pending-thread-creation";
 import { flattenQueuedThreadMessages } from "./thread-outbox-model";
+import { threadOutboxManager } from "./thread-outbox";
 import { environmentsGranting } from "./launch-fresh";
 import { environmentThreadShells } from "./threads";
 import { newTaskComposerDraftsAtom } from "./use-composer-drafts";
@@ -72,24 +74,42 @@ export function usePendingNewTasks(): ReadonlyArray<PendingNewTask> {
   );
 }
 
+/** The new chats the outbox is sending or has just delivered. */
+const threadLaunchesAtom = Atom.make((get) => {
+  const sendGate = get(threadOutboxSendGateAtom);
+  return [
+    ...flattenQueuedThreadMessages(get(threadOutboxManager.queuedMessagesByThreadKeyAtom)).filter(
+      (message) => isQueuedCreationSending(message, sendGate),
+    ),
+    ...Object.values(get(pendingThreadCreationOutcomesAtom)).flatMap((outcome) =>
+      outcome.kind === "delivered" ? [outcome.message] : [],
+    ),
+  ];
+}).pipe(Atom.withLabel("mobile:thread-launches"));
+
 /** The list's threads, with creations the outbox is sending placed as working. */
 export function useLaunchingThreads(
   threads: ReadonlyArray<EnvironmentThreadShell>,
 ): ReadonlyArray<EnvironmentThreadShell> {
   const resolve = useMessages();
-  const queuedMessagesByThreadKey = useThreadOutboxMessages();
-  const outcomes = useAtomValue(pendingThreadCreationOutcomesAtom);
+  const launches = useAtomValue(threadLaunchesAtom);
   const hiddenThreadKeys = useAtomValue(environmentThreadShells.hiddenThreadKeysAtom);
-  const sendGate = useAtomValue(shownSendGateAtom);
-  return useMemo(() => {
-    const launches = [
-      ...flattenQueuedThreadMessages(queuedMessagesByThreadKey).filter((message) =>
-        isQueuedCreationSending(message, sendGate),
-      ),
-      ...Object.values(outcomes).flatMap((outcome) =>
-        outcome.kind === "delivered" ? [outcome.message] : [],
-      ),
-    ];
-    return withLaunchingThreads({ threads, launches, hiddenThreadKeys }, resolve);
-  }, [threads, queuedMessagesByThreadKey, outcomes, hiddenThreadKeys, sendGate, resolve]);
+  return useMemo(
+    () => withLaunchingThreads({ threads, launches, hiddenThreadKeys }, resolve),
+    [threads, launches, hiddenThreadKeys, resolve],
+  );
 }
+
+/**
+ * Every thread this phone has loaded or is starting, by id, for what only looks them up: one that
+ * is starting can have an untranslated title. Holds still while threads only stream.
+ */
+export const threadsByIdAtom = Atom.make((get) =>
+  indexTopicProjectThreadsById(
+    withLaunchingThreads({
+      threads: get(environmentThreadShells.quietThreadShellsAtom),
+      launches: get(threadLaunchesAtom),
+      hiddenThreadKeys: get(environmentThreadShells.hiddenThreadKeysAtom),
+    }),
+  ),
+).pipe(Atom.withLabel("mobile:threads-by-id"));

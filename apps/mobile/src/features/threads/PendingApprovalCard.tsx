@@ -120,10 +120,7 @@ export function PendingApprovalCard(props: PendingApprovalCardProps) {
       ) : null}
       {!canRespond ? (
         <Text className="font-sans text-sm leading-5 text-foreground-muted">
-          <T>
-            The provider process for this request is no longer available. Interrupt or restart the
-            run to continue.
-          </T>
+          {gt`The provider process for this request is no longer available. Interrupt or restart the run to continue.`}
         </Text>
       ) : null}
       {warning ? (

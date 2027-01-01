@@ -173,6 +173,8 @@ import {
   prepareQueuedMessageAttachments,
   restoreRejectedQueuedMessage,
 } from "./threadOutboxDelivery";
+import { closeReply, shownDraftKey } from "./open-reply";
+import { replyDraftKey } from "./reply-draft-key";
 
 function queuedMessage(input: {
   readonly messageId: string;
@@ -446,6 +448,34 @@ describe("thread outbox recovery rollback", () => {
         ],
       ).toEqual({ kind: "failed", message, reason: "rejected by server" });
     }),
+  );
+
+  it.effect(
+    "gives a rejected answer back to its own draft, and not in place of what is written",
+    () =>
+      Effect.gen(function* () {
+        const answers = MessageId.make("asked");
+        const message = {
+          ...queuedMessage({ messageId: "message-answer", text: "Yes, green" }),
+          answers,
+        };
+        const threadKey = `${message.environmentId}:${message.threadId}`;
+        const draftKey = replyDraftKey(threadKey, answers);
+        yield* Effect.promise(() => harness.manager.enqueue(message));
+        expect(yield* restoreRejectedQueuedMessage(message, "refused")).toBe("restored");
+        expect(shownDraftKey(threadKey)).toBe(draftKey);
+        expect(composerDrafts.getComposerDraftSnapshot(draftKey).text).toBe("Yes, green");
+
+        closeReply();
+        appAtomRegistry.set(composerDrafts.composerDraftsAtom, {
+          [threadKey]: { text: "typed since", attachments: [] },
+        });
+        yield* Effect.promise(() => harness.manager.enqueue(message));
+        expect(yield* restoreRejectedQueuedMessage(message, "refused")).toBe("restored");
+        expect(shownDraftKey(threadKey)).toBe(threadKey);
+        expect(composerDrafts.getComposerDraftSnapshot(threadKey).text).toBe("typed since");
+        expect(composerDrafts.getComposerDraftSnapshot(draftKey).text).toBe("Yes, green");
+      }),
   );
 
   it.effect("rolls a failed recovery merge back so the retry cannot duplicate the text", () =>

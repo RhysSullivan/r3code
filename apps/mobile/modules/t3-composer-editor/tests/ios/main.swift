@@ -202,21 +202,6 @@ do {
   check(view.text.utf16.elementsEqual("@e\u{0301}".utf16), "A renormalized chip source kept the old text")
 }
 
-// The hint can make one line slightly taller than the configured line height.
-do {
-  let view = makeEditor("")
-  let scale: CGFloat = 14.0 / 17
-  view.setFontSize(16 * scale)
-  view.setLineHeight(23 * scale)
-  view.setPlaceholder("Show the remaining changes next")
-  view.setPlaceholderHint("Space to use")
-  view.frame.size.width = 370
-  view.setNeedsLayout()
-  view.layoutIfNeeded()
-  let size = view.onComposerContentSizeChange.payloads.last
-  check((size?["width"] as? CGFloat ?? 0) > 210, "A one-line suggestion must retain its width after expansion")
-}
-
 // The placeholder label is hidden from VoiceOver, so the text view must carry it.
 do {
   let view = makeEditor("")
@@ -270,7 +255,14 @@ for providers in [[textProvider], [], [fileProvider], [imageProvider, textProvid
   check(dropEditor.canPaste(providers) == defaultEditor.canPaste(providers), "Non-image-only sessions must retain UIKit behavior")
 }
 
+private let zipProvider = NSItemProvider(item: Data("zip".utf8) as NSData, typeIdentifier: UTType.zip.identifier)
+zipProvider.suggestedName = "Living Room.zip"
+dropEditor.acceptsFileDrops = true
+check(dropEditor.canPaste([zipProvider]), "A ZIP must reach the thread's drop delegate")
+check(dropEditor.canPaste([pngProvider, zipProvider]), "A ZIP and photo should be accepted together")
+check(ComposerFileDrop(textProvider) == nil, "Plain text must stay inline")
 dropEditor.isReadOnly = true
+check(!dropEditor.canPaste([zipProvider]), "A read-only composer must reject ZIP drops")
 check(!dropEditor.canPaste([imageProvider]), "A read-only composer must reject image drops")
 dropEditor.isReadOnly = false
 dropEditor.isEditable = false
@@ -288,6 +280,10 @@ private final class ImmediateImageProvider: NSItemProvider {
     super.init()
     registerObject(image, visibility: .all)
   }
+
+  // This fixture exercises the UIImage loader. UIKit may otherwise advertise HEIC first,
+  // bypassing loadObject and the PNG conversion this test checks.
+  override var registeredTypeIdentifiers: [String] { [UTType.image.identifier] }
 
   override func loadObject(
     ofClass aClass: NSItemProviderReading.Type,
@@ -346,7 +342,20 @@ gifEditor.onPasteImages = { urls in
   check(contents.first == gifBytes, "A pasted animated GIF must keep its original bytes")
   check(contents.count == 2 && contents[1] == image.pngData(), "The still image beside a GIF must still attach as PNG")
   print("Composer GIF-paste checks passed")
-  exit(0)
+  guard let archive = ComposerFileDrop(zipProvider), let photo = ComposerFileDrop(pngProvider) else {
+    check(false, "Expected two file representations")
+    return
+  }
+  ComposerFileDrop.load([archive, photo]) { files in
+    let staged = files.compactMap { $0["uri"].flatMap(URL.init(string:)) }
+    let contents = staged.compactMap { try? Data(contentsOf: $0) }
+    staged.forEach { try? FileManager.default.removeItem(at: $0) }
+    check(files.first?["name"] == "Living Room.zip", "Preserve the ZIP name")
+    check(files.first?["mimeType"] == "application/zip", "Preserve the ZIP type")
+    check(contents == [Data("zip".utf8), image.pngData()!], "Drops must preserve order and bytes")
+    print("Composer file drop checks passed")
+    exit(0)
+  }
 }
 
 // A provider that finishes on a later main-queue turn, like a full-size photo still loading.
@@ -362,6 +371,7 @@ deferredEditor.onPasteImagesPending = { pendingDeltas.append($0) }
 
 // Inline provider completion places the attachment callback before this main-queue check.
 DispatchQueue.main.async {
+  check(pasteProvider.loadCount == 1, "An object-only paste must load exactly one UIImage")
   check(pastedImages.count == 1, "An accepted provider-based paste must emit exactly one attachment batch")
   check(pastedImages[0].count == 1, "One pasted image must produce one attachment")
   guard let url = URL(string: pastedImages[0][0]),

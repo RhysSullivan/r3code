@@ -1,24 +1,33 @@
-import { RegistryContext, useAtomMount, useAtomValue } from "@effect/atom-react";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
+import { personalClient } from "../../../lib/personalClient";
+import { useAtomMount, useAtomValue } from "@effect/atom-react";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Atom from "effect/reactivity/Atom";
-import { createContext, use, useMemo, useState, type Dispatch, type ReactNode } from "react";
+import {
+  createContext,
+  use,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useState,
+  type Dispatch,
+  type ReactNode,
+} from "react";
 
+import { registerReloadTab } from "../../updates/reload-page";
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../../state/preferences";
 import { useAtomCommand } from "../../../state/use-atom-command";
+import { type HomePage, isSharedSlotTab } from "./navigation-tab-order";
+import { homePageOfThread, registerWorkspaceTabs } from "./homePage";
+import { createWorkspaceTabsModel } from "./workspace-tabs-model";
 import {
-  isSharedSlotTab,
-  effectiveHiddenNavigationTabs,
-  resolveSelectedNavigationTab,
-} from "./navigation-tab-order";
-import {
-  initialWorkspaceTabsState,
-  resolveWorkspaceTabOrder,
   workspaceTabsReducer,
+  type WorkspaceScrollKey,
   type WorkspaceSearchTab,
   type WorkspaceTab,
   type WorkspaceTabsAction,
   type WorkspaceTabsState,
 } from "./workspace-tabs-state";
+import { useSourceRegistry } from "../../../native/useSourceRegistry";
 
 // The context carries no tab state, so its value survives tab switches. Every mounted tab reads it,
 // and a value that changed per switch re-rendered all of them, hidden ones included.
@@ -28,8 +37,8 @@ export const WorkspaceTabsContext = createContext<{
   readonly isTabActive: (tab: WorkspaceTab) => boolean;
   readonly bottomClearance: number;
   readonly settingsOpen: boolean;
-  readonly getScrollOffset: (tab: WorkspaceSearchTab) => number;
-  readonly recordScrollOffset: (tab: WorkspaceSearchTab, offset: number) => void;
+  readonly getScrollOffset: (tab: WorkspaceScrollKey) => number;
+  readonly recordScrollOffset: (tab: WorkspaceScrollKey, offset: number) => void;
   /** Leaves search and returns the list to where it was when search began. */
   readonly cancelSearch: (tab: WorkspaceSearchTab) => void;
 } | null>(null);
@@ -57,65 +66,48 @@ export function useWorkspaceTabs() {
   return useMemo(() => (controls && state ? { ...controls, state } : null), [controls, state]);
 }
 
-type MobilePreferencesResult = Atom.Type<typeof mobilePreferencesAtom>;
-
-/** Moves the selection off a tab the user has hidden or that no longer exists. */
-function resolveWorkspaceTabsSelection(
-  state: WorkspaceTabsState,
-  preferences: MobilePreferencesResult,
-): WorkspaceTabsState {
-  const saved = AsyncResult.isSuccess(preferences) ? preferences.value : undefined;
-  const order = resolveWorkspaceTabOrder(saved?.navigationTabOrder);
-  const hidden = effectiveHiddenNavigationTabs(
-    saved?.hiddenNavigationTabs,
-    state.selectedTab,
-    saved?.sharedSlotTab,
-  );
-  const selected = resolveSelectedNavigationTab(order, hidden, state.selectedTab);
-  return selected && selected !== state.selectedTab
-    ? workspaceTabsReducer(state, { type: "select", tab: selected })
-    : state;
-}
-
-// One model per provider. Handlers on frozen screens keep stale closures, so
-// they read the current selection from the registry at call time.
-function createWorkspaceTabsModel(selectedTab?: WorkspaceTab) {
-  const stored = Atom.make(initialWorkspaceTabsState(selectedTab));
-  const scrollOffsets: Record<WorkspaceSearchTab, number> = {
-    threads: 0,
-    pullRequests: 0,
-    issues: 0,
-    workflows: 0,
-    usage: 0,
-    settings: 0,
-  };
-  return {
-    stored,
-    resolved: Atom.make((get) =>
-      resolveWorkspaceTabsSelection(get(stored), get(mobilePreferencesAtom)),
-    ),
-    getScrollOffset: (tab: WorkspaceSearchTab) => scrollOffsets[tab],
-    recordScrollOffset: (tab: WorkspaceSearchTab, offset: number) => {
-      scrollOffsets[tab] = offset;
-    },
-  };
-}
-
 export function WorkspaceTabsProvider(props: {
   readonly children: ReactNode;
   readonly settingsOpen?: boolean;
   readonly initialTab?: WorkspaceTab;
+  /** The chat a link opened the app with. */
+  readonly initialThread?: ScopedThreadRef | null;
 }) {
-  const registry = use(RegistryContext);
-  const [model] = useState(() => createWorkspaceTabsModel(props.initialTab));
+  const registry = useSourceRegistry();
+  const [model] = useState(() =>
+    createWorkspaceTabsModel({
+      selectedTab: props.initialTab,
+      openedPageAtom: props.initialThread ? homePageOfThread(props.initialThread) : null,
+      preferencesAtom: mobilePreferencesAtom,
+      personal: personalClient,
+    }),
+  );
   // Keeps the tab state alive without re-rendering this provider on each change.
   useAtomMount(model.resolved);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- read the active tab at reload time, including list-only Home
+  useLayoutEffect(
+    () => registerReloadTab(() => registry.get(model.resolved).selectedTab),
+    [registry, model],
+  );
   const savePreferences = useAtomCommand(saveMobilePreferences);
   const dispatch = (action: WorkspaceTabsAction) => {
-    registry.set(model.stored, workspaceTabsReducer(registry.get(model.resolved), action));
-    if (action.type === "select" && isSharedSlotTab(action.tab))
-      void savePreferences({ sharedSlotTab: action.tab });
+    const next = workspaceTabsReducer(registry.get(model.resolved), action);
+    Atom.batch(() => {
+      registry.set(model.stored, next);
+      if (action.type === "select") registry.set(model.opened, { pageAtom: null });
+    });
+    if (action.type !== "select") return;
+    void savePreferences({
+      navigationTab: action.tab,
+      ...(isSharedSlotTab(action.tab) ? { sharedSlotTab: action.tab } : {}),
+    });
   };
+  const showTab = useEffectEvent((tab: WorkspaceTab | Atom.Atom<HomePage>) => {
+    if (typeof tab === "string") dispatch({ type: "select", tab });
+    else registry.set(model.opened, { pageAtom: tab });
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- alerts and links reach the workspace from outside of React
+  useLayoutEffect(() => registerWorkspaceTabs((tab) => showTab(tab)), []);
   const context = {
     stateAtom: model.resolved,
     dispatch,

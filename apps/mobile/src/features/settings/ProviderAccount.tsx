@@ -38,7 +38,7 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import { useAtomValue } from "@effect/atom-react";
 import { useRef, useState } from "react";
 import { Pressable, ScrollView, useWindowDimensions, View } from "react-native";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import type { MenuAction } from "@react-native-menu/menu";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { ProviderIcon } from "../../components/ProviderIcon";
@@ -260,7 +260,7 @@ export function ProviderAccount({
     ]);
   }
   function openDocs(url: string) {
-    void tryOpenExternalUrl(url).then((opened) => {
+    void openExternalLink(url).then((opened) => {
       if (!opened) setError(gt`Could not open the provider docs.`);
     });
   }
@@ -273,7 +273,7 @@ export function ProviderAccount({
     });
     if (!sent) return;
     if (!accepted) setError(gt`The authentication request expired.`);
-    else if (!(await tryOpenExternalUrl(page, "provider-auth"))) {
+    else if (!(await openExternalLink(page, "provider-auth"))) {
       setError(gt`Could not open the sign-in page.`);
     }
   }
@@ -540,7 +540,7 @@ export function ProviderAccount({
                 !(await send({ type: "browser", action: "accept" }))
               )
                 return;
-              if (!(await tryOpenExternalUrl(url, "provider-auth")))
+              if (!(await openExternalLink(url, "provider-auth")))
                 setError(gt`Could not open the sign-in page.`);
             })().catch(() => setError(gt`Could not open the sign-in page.`));
           }}

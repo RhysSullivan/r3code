@@ -4,7 +4,7 @@ import type { ScheduledTask } from "@t3tools/contracts/scheduledTask";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { appAtomRegistry } from "../../state/atom-registry";
-import { createDraft, editDraft } from "./scheduledTaskDraft";
+import { createDraft, editDraft } from "@t3tools/client-runtime/scheduled-task-draft";
 import {
   readScheduledTaskEditor,
   rebaseScheduledTaskEditor,

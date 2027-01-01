@@ -1,4 +1,7 @@
 import type { ParamListBase, StackNavigationState } from "@react-navigation/native";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { act, createContext, type ComponentProps, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import type { Stack as NativeStack } from "react-native-screens";
@@ -16,7 +19,7 @@ vi.mock("react-native-screens", () => ({
     Host: ({ children }: { children?: ReactNode }) => children,
     Screen: (props: ScreenProps) => {
       screens.set(props.screenKey, props);
-      return null;
+      return props.children;
     },
   },
 }));
@@ -27,7 +30,9 @@ vi.mock("@react-navigation/native", () => ({
 }));
 vi.mock("@react-navigation/native-stack", () => ({ NativeStackView: () => null }));
 vi.mock("./V5StackHeader.ios", () => ({ V5StackHeader: () => null }));
-vi.mock("./NativeColumnContent.ios", () => ({ NativeColumnContent: () => null }));
+vi.mock("./NativeColumnContent.ios", () => ({
+  NativeColumnContent: ({ children }: { children?: ReactNode }) => children,
+}));
 vi.mock("./NativeScrollViewMarker", () => ({
   NativeScrollEdgeEffectsContext: createContext(undefined),
 }));
@@ -56,7 +61,12 @@ function fire(
   act(() => handler(key));
 }
 
-function renderThreadStack(tabActive?: boolean, followNativePop?: (key: string | null) => void) {
+function renderThreadStack(
+  tabActive?: boolean,
+  followNativePop?: (key: string | null) => void,
+  page: (route: typeof home) => ReactNode = () => null,
+  registry = AtomRegistry.make(),
+) {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   screens.clear();
   let state: StackNavigationState<ParamListBase> = {
@@ -68,16 +78,37 @@ function renderThreadStack(tabActive?: boolean, followNativePop?: (key: string |
     routes: [home, thread],
     preloadedRoutes: [],
   };
-  const navigation = { getState: () => state, emit: vi.fn(), dispatch: vi.fn() };
+  type Transition = { type: string; target: string; data: { closing: boolean } };
+  const listeners = new Set<{ route: string; type: string; run: (event: Transition) => void }>();
+  const emit = vi.fn((event: Transition) => {
+    for (const { route, type, run } of listeners) {
+      if (route === event.target && type === event.type) run(event);
+    }
+  });
+  const navigation = { getState: () => state, emit, dispatch: vi.fn() };
+  const navigations = new Map<string, object>();
+  const navigationOf = (route: string) => {
+    const known = navigations.get(route) ?? {
+      ...navigation,
+      addListener: (type: string, run: (event: Transition) => void) => {
+        const listener = { route, type, run };
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    navigations.set(route, known);
+    return known;
+  };
   const descriptor = (route: typeof home) => ({
     route,
-    navigation,
+    navigation: navigationOf(route.key),
     options: {},
-    render: () => null,
+    render: () => page(route),
   });
   const onRootVisibilityChange = vi.fn();
   const onNativePopChange = vi.fn(followNativePop);
-  const root = createRoot(document.createElement("div"));
+  const container = document.createElement("div");
+  const root = createRoot(container);
   const render = () => {
     const stack = (
       <V5CardStackView
@@ -95,20 +126,23 @@ function renderThreadStack(tabActive?: boolean, followNativePop?: (key: string |
     );
     act(() =>
       root.render(
-        tabActive === undefined ? (
-          stack
-        ) : (
-          <NativeWorkspaceTabActivityContext
-            value={{ active: tabActive, isActive: () => tabActive }}
-          >
-            {stack}
-          </NativeWorkspaceTabActivityContext>
-        ),
+        <RegistryContext value={registry}>
+          {tabActive === undefined ? (
+            stack
+          ) : (
+            <NativeWorkspaceTabActivityContext
+              value={{ active: tabActive, isActive: () => tabActive }}
+            >
+              {stack}
+            </NativeWorkspaceTabActivityContext>
+          )}
+        </RegistryContext>,
       ),
     );
   };
   render();
   return {
+    container,
     navigation,
     onRootVisibilityChange,
     onNativePopChange,
@@ -182,4 +216,45 @@ it.each<[string, (stack: ReturnType<typeof renderThreadStack>) => void]>([
 
   end(stack);
   expect(stack.onNativePopChange).toHaveBeenLastCalledWith(null);
+});
+
+it("a chat covered by another one draws nothing until it starts to show again", () => {
+  const registry = AtomRegistry.make();
+  const steps = Atom.make(0);
+  const draws: Record<string, number> = {};
+  const Page = ({ name }: { readonly name: string }) => {
+    draws[name] = (draws[name] ?? 0) + 1;
+    return <p>{`${name}:${useAtomValue(steps)} `}</p>;
+  };
+  using stack = renderThreadStack(true, undefined, ({ key }) => <Page name={key} />, registry);
+  const step = (value: number) => act(() => registry.set(steps, value));
+  const shows = () => stack.container.textContent;
+
+  // While the new chat slides in, the one below is still in view.
+  stack.showRoutes([home, thread, other]);
+  fire("thread", "onWillDisappear");
+  step(1);
+  expect(shows()).toBe("home:1 thread:1 other:1 ");
+  fire("thread", "onDidDisappear");
+  fire("other", "onDidAppear");
+  const covered = draws.thread;
+  for (let value = 2; value <= 20; value += 1) step(value);
+  expect(draws.thread).toBe(covered);
+  expect(shows()).toBe("home:20 thread:1 other:20 ");
+
+  // A back swipe shows it before the router moves, and rests it again if the user lets go.
+  fire("thread", "onWillAppear");
+  expect(shows()).toBe("home:20 thread:20 other:20 ");
+  expect(draws.thread).toBe(covered! + 1);
+  fire("thread", "onWillDisappear");
+  fire("thread", "onDidDisappear");
+  step(21);
+  expect(shows()).toBe("home:21 thread:20 other:21 ");
+
+  // The page on top draws, whatever UIKit reported last: a full-screen page hides it as well.
+  stack.showRoutes([home, thread]);
+  expect(shows()).toContain("thread:21 ");
+  fire("thread", "onDidDisappear");
+  step(22);
+  expect(shows()).toContain("thread:22 ");
 });

@@ -27,7 +27,7 @@ beforeEach(async () => {
   await git("config", "user.name", "Branch test");
   await git("config", "user.email", "branch-test@example.com");
   await NodeFSP.writeFile(NodePath.join(cwd, "file.txt"), "main\n");
-  await git("add", ".");
+  await git("add", "--force", "file.txt");
   await git("commit", "-m", "main");
   await git("checkout", "-b", branch.name);
   await NodeFSP.writeFile(NodePath.join(cwd, "file.txt"), "feature\n");
@@ -111,7 +111,9 @@ function selectBranch(switchRef: CheckoutInput["switchRef"]) {
 const switchRef: CheckoutInput["switchRef"] = (request) =>
   settlePromise(async () => {
     expect(request.environmentId).toBe(environmentId);
-    await exec("git", ["-C", request.input.cwd, "checkout", request.input.refName]);
+    await exec("git", ["-C", request.input.cwd, "checkout", request.input.refName], {
+      env: { ...process.env, LC_ALL: "C" },
+    });
     const { stdout } = await exec("git", ["-C", request.input.cwd, "branch", "--show-current"]);
     return { refName: stdout.trim() || null };
   });

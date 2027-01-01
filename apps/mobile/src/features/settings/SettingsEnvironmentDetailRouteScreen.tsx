@@ -36,7 +36,7 @@ import { ListRow } from "../../components/ui/ListRow";
 import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { peerLinkEnvironment } from "../../state/peerLinks";
 import { environmentPresentations } from "../../state/presentation";
@@ -395,7 +395,7 @@ function VersionRow(props: {
           { text: gt`Close`, style: "cancel" },
           ...(link === undefined
             ? []
-            : [{ text: link.title, onPress: () => void tryOpenExternalUrl(link.url) }]),
+            : [{ text: link.title, onPress: () => void openExternalLink(link.url) }]),
           ...(onCheck === undefined ? [] : [{ text: gt`Check again`, onPress: onCheck }]),
         ])
       }

@@ -35,7 +35,9 @@ type UntrustedSection<T> = {
 
 type ExpoExtra =
   | {
-      readonly [Section in keyof CloudPublicConfig]?: UntrustedSection<CloudPublicConfig[Section]>;
+      readonly [Section in keyof CloudPublicConfig]?: UntrustedSection<
+        NonNullable<CloudPublicConfig[Section]>
+      >;
     }
   | undefined;
 

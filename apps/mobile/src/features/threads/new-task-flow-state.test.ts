@@ -106,6 +106,7 @@ describe("resolveRouteDraft", () => {
       flow: {
         ...INITIAL_NEW_TASK_FLOW_STATE,
         environmentId,
+        environmentPicked: true,
         projectKey: "env:project",
         draftKey: "new-task:draft-1",
       },

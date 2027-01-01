@@ -1,4 +1,4 @@
-import { createContext } from "react";
+import { createContext, use } from "react";
 
 import type { InspectorContent } from "../features/layout/inspector-panes";
 import type { NativeLayoutMetrics } from "../lib/reserved-regions";
@@ -35,6 +35,11 @@ export const NativeWorkspaceTabActivityContext = createContext<{
    */
   readonly headerOnly?: boolean;
 } | null>(null);
+/**
+ * False in a page that a tab keeps mounted while another tab shows. Such a copy has the same route
+ * as the one on screen, so navigation focus does not tell them apart.
+ */
+export const useIsTabShown = () => use(NativeWorkspaceTabActivityContext)?.active ?? true;
 /**
  * What the shown workspace tab measured per column. UIKit lays out bars and safe areas only for
  * the selected tab, so a tab that hasn't been shown yet starts from these instead.

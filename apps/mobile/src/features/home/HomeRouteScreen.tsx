@@ -1,16 +1,14 @@
 import { useAtomValue } from "@effect/atom-react";
 import { uuidv4 } from "../../lib/uuid";
-import { use, useEffect } from "react";
-import { NativePrimaryColumnContext } from "../../native/v5-workspace-context";
+import { use, useEffect, useEffectEvent, useRef } from "react";
+import { NativePrimaryColumnContext, useIsTabShown } from "../../native/v5-workspace-context";
 import { useNavigation } from "@react-navigation/native";
-import { useMemo, useState } from "react";
-import { Platform } from "react-native";
+import { useState } from "react";
+import { Platform, View } from "react-native";
 import { useGT, useMessages } from "gt-react-native";
 
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import { pickableProjectGroups } from "@t3tools/client-runtime/state/project-grouping";
 import {
-  enterThreadSelection,
   exitThreadSelection,
   IDLE_THREAD_SELECTION,
   type ThreadSelectionState,
@@ -33,31 +31,38 @@ import {
 } from "../layout/AdaptiveWorkspaceLayout";
 import { reviewPrompt } from "../app-store/reviewPrompt";
 import { HomeScreen } from "./HomeScreen";
-import { useHomeListOptions } from "./home-list-options";
+import { HomeSidebar } from "./HomeSidebar";
+import { readHomePlace } from "@t3tools/client-runtime/home-place";
+import { useShowsHomeSidebar } from "../layout/workspace/useSystemWorkspaceTabBar";
+import { useThreadsBesideProjects } from "../topicProjects/useTopicProjects";
+import type { HomePage } from "../layout/workspace/navigation-tab-order";
+import { HomePageScreen } from "./HomePageScreen";
+import { ProjectGroupingModeContext } from "./home-list-options";
 import {
   runWhenHomeCovered,
   useAtomValueWhileVisible,
   useHomeRouteVisible,
 } from "./home-route-visibility";
-import {
-  buildHomeProjectScopes,
-  resolveHomeProjectFilterScope,
-  sortHomeProjectScopes,
-} from "./homeThreadList";
 import { usePendingTaskListActions } from "./usePendingTaskListActions";
 import { useThreadListActions } from "./useThreadListActions";
 import {
   useWorkspaceTabControls,
   useWorkspaceTabsSelector,
 } from "../layout/workspace/WorkspaceTabsContext";
+import { WORKSPACE_TAB_LABELS } from "../layout/workspace/navigation-tabs";
 import { openSettings } from "../settings/settings-navigation";
 import { useSelectWorkspaceTab } from "../layout/workspace/useSelectWorkspaceTab";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 import { WorkspaceListEmptyDetail } from "../layout/workspace/WorkspaceListEmptyDetail";
 import { WorkspaceListHeader } from "../layout/workspace/WorkspaceListHeader";
-import { buildHomeListFilterMenuItems, homeListFilterEnvironments } from "./home-list-filter-menu";
+import { homeListFilterEnvironments } from "./home-list-filter-menu";
 
-export function HomeRouteScreen() {
+/**
+ * A page of Home, or all of them in the sidebar where there is room for the open chat beside it.
+ * A search takes its place with results, and leaves it where it was.
+ */
+export function HomeRouteScreen(props: { readonly page: HomePage }) {
+  const { page } = props;
   const gt = useGT();
   const m = useMessages();
   const nativePrimaryColumn = use(NativePrimaryColumnContext);
@@ -71,34 +76,60 @@ export function HomeRouteScreen() {
   const listAlone = visible && !layout.usesSplitView;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- asks the store for its rating sheet when a finished thread closes, and drops the ask if the list is covered first
   useEffect(() => (listAlone ? reviewPrompt.threadListShown() : undefined), [listAlone]);
-  const threadsTab = useWorkspaceTabsSelector((state) => state.tabs.threads);
+  const searchTab = useWorkspaceTabsSelector((state) => state.tabs[page]);
   const [localSearchQuery, setLocalSearchQuery] = useState("");
   const [androidSearchActive, setAndroidSearchActive] = useState(false);
   const searchQuery =
-    Platform.OS === "android" ? primarySidebarSearchQuery : (threadsTab?.query ?? localSearchQuery);
+    Platform.OS === "android" ? primarySidebarSearchQuery : (searchTab?.query ?? localSearchQuery);
   const searchActive =
-    Platform.OS === "android" ? androidSearchActive : threadsTab?.searchMode === "active";
+    Platform.OS === "android" ? androidSearchActive : searchTab?.searchMode === "active";
   // From the query, not its setters, which the native search bar and recents bypass. Results
   // read live rows, so the held list is off screen and catches up meanwhile.
   const searching = searchQuery.trim().length > 0;
-  useThreadListOnScreen(
-    visible && !searching && (!layout.usesSplitView || Boolean(nativePrimaryColumn)),
-  );
-  const threads = useLaunchingThreads(
-    useAtomValueWhileVisible(
-      searching ? searchThreadShellsAtom : steadyNavigationThreadShellsAtom,
-      visible,
-    ),
-  );
   const { environments: workspaceEnvironments, state: catalogState } = useWorkspaceState();
+  const isSidebar = useShowsHomeSidebar();
+  // Every page says how to begin while there is nothing to show at all.
+  const showsThreads =
+    isSidebar ||
+    page === "threads" ||
+    searching ||
+    (!catalogState.hasConnections && !catalogState.isLoadingConnections);
+  useThreadListOnScreen(
+    visible &&
+      showsThreads &&
+      !searching &&
+      (!layout.usesSplitView || Boolean(nativePrimaryColumn)),
+  );
+  const threads = useThreadsBesideProjects(
+    useLaunchingThreads(
+      useAtomValueWhileVisible(
+        searching ? searchThreadShellsAtom : steadyNavigationThreadShellsAtom,
+        visible && showsThreads,
+      ),
+    ),
+    searching,
+  );
   const navigation = useNavigation();
   const selectTab = useSelectWorkspaceTab();
   const workspace = useWorkspaceTabControls();
+  const wasSidebar = useRef(isSidebar);
+  const showPlace = useEffectEvent(() => {
+    const place = readHomePlace().page;
+    // Under an open chat the page stays what it was, because another tab would open the chat anew.
+    if (navigation.isFocused() && workspace?.isTabActive(page) === true && place !== page) {
+      workspace.dispatch({ type: "select", tab: place });
+    }
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- folding the phone, which is outside of React, shows the page with what the user was at in the sidebar
+  useEffect(() => {
+    const isFolding = wasSidebar.current && !layout.usesSplitView;
+    wasSidebar.current = isSidebar;
+    if (isFolding) showPlace();
+  }, [isSidebar, layout.usesSplitView]);
   const [selection, setSelection] = useState<ThreadSelectionState>(IDLE_THREAD_SELECTION);
-  const [hasSelectableThreads, setHasSelectableThreads] = useState(false);
   const setSearchQuery = (query: string) => {
     if (Platform.OS === "android") setPrimarySidebarSearchQuery(query);
-    else if (workspace) workspace.dispatch({ type: "query", query, tab: "threads" });
+    else if (workspace) workspace.dispatch({ type: "query", query, tab: page });
     else setLocalSearchQuery(query);
   };
   const rememberQuery = useRememberThreadSearch();
@@ -108,7 +139,7 @@ export function HomeRouteScreen() {
   const selectThreadRoute = (params: ReactNavigation.RootParamList["Thread"]) => {
     rememberQuery(searchQuery);
     if (searchQuery !== "" && clearsSearchOnOpen && workspace)
-      runWhenHomeCovered(() => workspace.cancelSearch("threads"));
+      runWhenHomeCovered(() => workspace.cancelSearch(page));
     selectDetail({ name: "Thread", params });
   };
   const handleSelectThread = (thread: EnvironmentThreadShell) =>
@@ -148,46 +179,8 @@ export function HomeRouteScreen() {
     (state) => state.machineByEnvironmentId,
   );
   const environments = homeListFilterEnvironments(workspaceEnvironments, machines);
-  const availableEnvironmentIds = useMemo(
-    () => new Set(environments.map((environment) => environment.environmentId)),
-    [environments],
-  );
-  const {
-    options: listOptions,
-    setSelectedEnvironmentId,
-    setSelectedProjectKey,
-  } = useHomeListOptions(availableEnvironmentIds);
-  const selectedEnvironmentId = listOptions.selectedEnvironmentId;
-  const projectScopes = useMemo(
-    () =>
-      buildHomeProjectScopes(
-        {
-          projects,
-          environmentId: selectedEnvironmentId,
-          projectGroupingMode: listOptions.projectGroupingMode,
-        },
-        m,
-      ),
-    [listOptions.projectGroupingMode, projects, selectedEnvironmentId, m],
-  );
-  const projectFilterOptions = useMemo(
-    () =>
-      pickableProjectGroups(
-        sortHomeProjectScopes({
-          scopes: projectScopes,
-          threads,
-          pendingTasks: [],
-          projectSortOrder: "updated_at",
-        }),
-      ).map((scope) => ({
-        key: scope.key,
-        label: scope.title,
-      })),
-    [projectScopes, threads],
-  );
-  const selectedProjectKey =
-    resolveHomeProjectFilterScope(projectScopes, projects, listOptions)?.key ?? null;
-  const selectionResetKey = `${selectedEnvironmentId ?? "all"}:${selectedProjectKey ?? "all"}:${searchQuery.trim()}`;
+  const projectGroupingMode = use(ProjectGroupingModeContext);
+  const selectionResetKey = searchQuery.trim();
   const [lastSelectionResetKey, setLastSelectionResetKey] = useState(selectionResetKey);
   const resetSelection = lastSelectionResetKey !== selectionResetKey;
   if (resetSelection) {
@@ -199,6 +192,11 @@ export function HomeRouteScreen() {
     setSelection(effectiveSelection);
   }
 
+  // Every tab of Home has the same sidebar, so only one that is shown needs it.
+  const isTabShown = useIsTabShown();
+  const [hasSidebar, setHasSidebar] = useState(false);
+  if (hasSidebar !== isSidebar && (isTabShown || !isSidebar)) setHasSidebar(isSidebar);
+
   if (layout.usesSplitView && !nativePrimaryColumn) {
     return (
       <WorkspaceListEmptyDetail
@@ -209,10 +207,11 @@ export function HomeRouteScreen() {
     );
   }
 
+  const HomeList = isSidebar ? HomeSidebar : HomeScreen;
   return (
     <>
       <WorkspaceListHeader
-        accessibilityLabel={gt`T3 Code, Threads`}
+        accessibilityLabel={gt`${{ product: "T3 Code" }}, ${{ title: m(WORKSPACE_TAB_LABELS[page]) }}`}
         onOpenEnvironments={() => openSettings(navigation, "SettingsEnvironments")}
         search={{
           value: searchQuery,
@@ -221,88 +220,82 @@ export function HomeRouteScreen() {
           placeholder: gt({ context: "search field placeholder" })`Search`,
           accessibilityLabel: gt`Search threads`,
         }}
-        filter={{
-          customized: selectedEnvironmentId !== null || selectedProjectKey !== null,
-          items: buildHomeListFilterMenuItems(
-            {
-              environments,
-              projects: projectFilterOptions,
-              selectedEnvironmentId,
-              selectedProjectKey,
-              onEnvironmentChange: setSelectedEnvironmentId,
-              onProjectChange: setSelectedProjectKey,
-              ...(hasSelectableThreads && !effectiveSelection.active
-                ? { onSelectThreads: () => setSelection(enterThreadSelection()) }
-                : {}),
-            },
-            m,
-          ),
-        }}
       />
 
-      <HomeScreen
-        bulkActions={threadListActions}
-        catalogState={catalogState}
-        environments={environments}
-        onAddConnection={() => openSettings(navigation, "SettingsEnvironmentNew")}
-        onArchiveThread={archiveThread}
-        onDeleteThread={confirmDeleteThread}
-        onSettleThread={settleThread}
-        onSnoozeThread={snoozeThread}
-        onUnsnoozeThread={unsnoozeThread}
-        onUnsettleThread={unsettleThread}
-        onPinThread={pinThread}
-        onUnpinThread={unpinThread}
-        onSetThreadAutoSettle={setThreadAutoSettle}
-        onMoveThread={moveThread}
-        onRenameThread={renameThread}
-        onRegenerateThreadTitle={regenerateThreadTitle}
-        onEnvironmentChange={setSelectedEnvironmentId}
-        onProjectChange={setSelectedProjectKey}
-        onOpenSettings={() => selectTab("settings")}
-        onOpenThread={selectThreadRoute}
-        onSearchQueryChange={setSearchQuery}
-        onSelectThread={handleSelectThread}
-        onSelectPendingTask={openPendingTask}
-        onDeletePendingTask={confirmDeletePendingTask}
-        onNewThreadOnBranch={handleNewThreadOnBranch}
-        onNewThreadInGroup={(group, projectRef) =>
-          selectThreadRoute({
-            draft: {
-              requestId: uuidv4(),
-              environmentId: String(projectRef.environmentId),
-              projectId: String(projectRef.projectId),
-              group,
-            },
-          })
-        }
-        onNewThreadInProject={(folderProject) => {
-          const project = readNewThreadProject(folderProject);
-          selectThreadRoute({
-            draft: {
-              requestId: uuidv4(),
-              environmentId: String(project.environmentId),
-              projectId: String(project.id),
-              title: project.title,
-            },
-          });
-        }}
-        onSelectionChange={setSelection}
-        onHasSelectableThreadsChange={setHasSelectableThreads}
-        onStartNewTask={startNewTask}
-        pendingTasks={pendingTasks}
-        projectGroupingMode={listOptions.projectGroupingMode}
-        projects={projects}
-        projectScopes={projectScopes}
-        projectSortOrder={listOptions.projectSortOrder}
-        searchActive={searchActive}
-        searchQuery={searchQuery}
-        selectedEnvironmentId={selectedEnvironmentId}
-        selectedProjectKey={selectedProjectKey}
-        selection={effectiveSelection}
-        threads={threads}
-        visible={visible}
-      />
+      <View className="flex-1">
+        {page === "threads" || isSidebar ? null : (
+          <HomePageScreen
+            page={page}
+            isVisible={visible && !showsThreads}
+            isSearchOpen={searchActive}
+            onSearch={setSearchQuery}
+            onOpenThread={selectThreadRoute}
+          />
+        )}
+        {showsThreads && hasSidebar === isSidebar ? (
+          <View className={page === "threads" || isSidebar ? "flex-1" : "absolute inset-0"}>
+            <HomeList
+              // Folding the phone changes what is listed, so each of the two has a list of its own.
+              key={isSidebar ? "sidebar" : "page"}
+              page={page}
+              bulkActions={threadListActions}
+              catalogState={catalogState}
+              environments={environments}
+              onAddConnection={() => openSettings(navigation, "SettingsEnvironmentNew")}
+              onArchiveThread={archiveThread}
+              onDeleteThread={confirmDeleteThread}
+              onSettleThread={settleThread}
+              onSnoozeThread={snoozeThread}
+              onUnsnoozeThread={unsnoozeThread}
+              onUnsettleThread={unsettleThread}
+              onPinThread={pinThread}
+              onUnpinThread={unpinThread}
+              onSetThreadAutoSettle={setThreadAutoSettle}
+              onMoveThread={moveThread}
+              onRenameThread={renameThread}
+              onRegenerateThreadTitle={regenerateThreadTitle}
+              onOpenSettings={() => selectTab("settings")}
+              onOpenThread={selectThreadRoute}
+              onSearchQueryChange={setSearchQuery}
+              onSelectThread={handleSelectThread}
+              onSelectPendingTask={openPendingTask}
+              onDeletePendingTask={confirmDeletePendingTask}
+              onNewThreadOnBranch={handleNewThreadOnBranch}
+              onNewThreadInGroup={(group, projectRef) =>
+                selectThreadRoute({
+                  draft: {
+                    requestId: uuidv4(),
+                    environmentId: String(projectRef.environmentId),
+                    projectId: String(projectRef.projectId),
+                    group,
+                  },
+                })
+              }
+              onNewThreadInProject={(folderProject) => {
+                const project = readNewThreadProject(folderProject);
+                selectThreadRoute({
+                  draft: {
+                    requestId: uuidv4(),
+                    environmentId: String(project.environmentId),
+                    projectId: String(project.id),
+                    title: project.title,
+                  },
+                });
+              }}
+              onSelectionChange={setSelection}
+              onStartNewTask={startNewTask}
+              pendingTasks={pendingTasks}
+              projectGroupingMode={projectGroupingMode}
+              projects={projects}
+              searchActive={searchActive}
+              searchQuery={searchQuery}
+              selection={effectiveSelection}
+              threads={threads}
+              visible={visible}
+            />
+          </View>
+        ) : null}
+      </View>
     </>
   );
 }

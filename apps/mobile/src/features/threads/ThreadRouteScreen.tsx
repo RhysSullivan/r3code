@@ -1,3 +1,14 @@
+import {
+  changeProjectList,
+  isProjectListBeside,
+  isProjectListOpen,
+  isSameThread,
+  openProjectList as openProjectListBeside,
+  projectListOf,
+  projectListOffsets,
+  useProjectList,
+} from "../topicProjects/projectList";
+import { useMainChatProject } from "../topicProjects/useMainChatProject";
 import * as Dialog from "../../components/ui/Dialog";
 import { projectPanelPath } from "@t3tools/client-runtime/project-entry-path";
 import { type EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
@@ -63,7 +74,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { dismissGitActionResult, useGitActionProgress } from "../../state/use-vcs-action-state";
 import { vcsEnvironment } from "../../state/vcs";
 import { LoadingScreen } from "../../components/LoadingScreen";
-import { Platform, Pressable, View } from "react-native";
+import { Keyboard, Platform, Pressable, View } from "react-native";
 import { HeaderHeightContext } from "@react-navigation/elements";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -71,7 +82,7 @@ import { cn } from "../../lib/cn";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useDelayedStatus } from "../../lib/useDelayedStatus";
 import { useStableCallback } from "../../lib/useStableCallback";
-import { connectionRetryLabel } from "./floating-working-status";
+import { connectionRetryLabel } from "@t3tools/client-runtime/state/thread-floating-status";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { useQuietThreadShell } from "../../state/entities";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
@@ -112,7 +123,10 @@ import { draftRouteIdentity } from "./thread-route-state";
 import { NewTaskDraftRouteScreen, type NewTaskDraftRouteParams } from "./NewTaskDraftRouteScreen";
 import { GitOverviewSheet } from "./git/GitOverviewSheet";
 import { ThreadAgentsSheet, useThreadHasSubagents } from "./ThreadAgentsSheet";
+import { dropUntouchedAnswer } from "../../state/open-reply";
 import { useHardwareKeyboardCommand } from "../keyboard/hardwareKeyboardCommands";
+import { fileProjectCoordinator } from "../topicProjects/topicProjectActions";
+import { useIsProjectCoordinator, useThreadTopicProject } from "../topicProjects/useTopicProjects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useSelectedThreadGitActions } from "../../state/use-selected-thread-git-actions";
 import { useSelectedThreadGitState } from "../../state/use-selected-thread-git-state";
@@ -130,10 +144,15 @@ import { resolveProjectDisplayTitle } from "@t3tools/client-runtime/state/projec
 import { scratchProjectDefaultLabel } from "@t3tools/client-runtime/state/scratch-project-title";
 import {
   type EnvironmentProject,
+  type EnvironmentThreadShell,
   SYNCING_SHOW_DELAY_MS,
 } from "@t3tools/client-runtime/state/shell";
 import { resolveLatestMergeBackRun } from "@t3tools/client-runtime/state/thread-workflows";
-import { threadEnvironment, unconfirmedEnvironmentAtom } from "../../state/threads";
+import {
+  runningCaptainAtom,
+  threadEnvironment,
+  unconfirmedEnvironmentAtom,
+} from "../../state/threads";
 import { threadErrorText, type ThreadSyncError } from "@t3tools/client-runtime/state/threads";
 import { workspacePreparationRetryRunIds } from "@t3tools/client-runtime/state/turn-item-presentation";
 import { useProjects, useSideChats } from "../../state/entities";
@@ -161,6 +180,9 @@ import {
   type ThreadUnavailableReason,
 } from "./thread-route-hydration";
 import { ThreadHeader } from "./ThreadHeader";
+import { moveThreadToCaptain } from "./threadCaptainActions";
+import { useOpenLinkedThread } from "./useOpenLinkedThread";
+import { canRemoveFromCaptain } from "@t3tools/client-runtime/state/captain";
 import { resumeThread } from "@t3tools/client-runtime/state/resume-thread";
 import {
   useAndroidWorkspaceBack,
@@ -191,6 +213,7 @@ function firstRouteParam(value: string | string[] | undefined): string | null {
 
 const RECONNECT_ERROR_DELAY_MS = 5_000;
 const NO_ENVIRONMENT_ATOM = Atom.make(false);
+const NO_RUNNING_CAPTAIN_ATOM = Atom.make<EnvironmentThreadShell | null>(null);
 const AVAILABLE_CONNECTION_STATE_ATOM: Atom.Atom<{
   readonly connectionState: EnvironmentConnectionPhase;
 }> = Atom.make({ connectionState: "available" as const });
@@ -744,7 +767,8 @@ function ThreadRouteContent(
 ) {
   const gt = useGT();
   const m = useMessages();
-  const { layout, showInspector, toggleAuxiliaryPane } = useAdaptiveWorkspaceLayout();
+  const { layout, showInspector, toggleAuxiliaryPane, resumeInspectorSheet, startNewTask } =
+    useAdaptiveWorkspaceLayout();
   const onReconnectEnvironment = useRetryEnvironment();
   const {
     selectedThread,
@@ -776,8 +800,10 @@ function ThreadRouteContent(
   const { selectedThreadCwd, selectedThreadWorktreePath } = useSelectedThreadWorktree();
   const startSideChat = useStartSideChat();
   const missingWorkspace = useMissingWorkspace(selectedThread);
+  const isProjectCoordinator = useIsProjectCoordinator(selectedThread);
   const composer = useThreadComposerState({
     startSideChat,
+    isProjectCoordinator,
     workspaceMissing: missingWorkspace !== null,
   });
   const gitState = useSelectedThreadGitState();
@@ -867,6 +893,7 @@ function ThreadRouteContent(
     };
   })();
   const navigation = useNavigation();
+  const { key: routeKey } = useRoute();
   const selectDetail = useSelectWorkspaceDetail();
   const openPullRequest = useOpenPullRequest();
   const mergeBack = useAtomCommand(threadEnvironment.mergeBack, "merge thread back");
@@ -910,16 +937,30 @@ function ThreadRouteContent(
   // supplies an inspector, which is also the default whenever it does.
   const [chosenInspectorMode, setChosenInspectorMode] = useState<ThreadInspectorMode | null>(null);
   const previewTarget = props.inspectorPresentation ? undefined : params.inspector;
+  const projectList = useProjectList();
+  const chatRef =
+    environmentId === null || threadId === null || props.inspectorPresentation
+      ? null
+      : { environmentId, threadId: ThreadId.make(threadId) };
+  const isMainChat = useMainChatProject(chatRef) !== null;
+  const listRef = projectListOf(projectList, chatRef, isMainChat);
+  // Beside a chat the list stays as the user left it; a sheet over it opens only when asked for.
+  const showsList =
+    listRef !== null &&
+    (layout.usesSplitView
+      ? isProjectListBeside(projectList, chatRef)
+      : chosenInspectorMode === "list");
   const inspectorMode = (() => {
     if (previewTarget) return "preview";
+    const chosen = chosenInspectorMode === "list" ? null : chosenInspectorMode;
     const mode =
       props.renderInspector === undefined
-        ? chosenInspectorMode === "route"
-          ? null
-          : chosenInspectorMode
-        : chosenInspectorMode === null || chosenInspectorMode === "route"
-          ? "route"
-          : chosenInspectorMode;
+        ? chosen === null || chosen === "route"
+          ? showsList
+            ? "list"
+            : null
+          : chosen
+        : (chosen ?? "route");
     return mode === "files" && selectedThreadCwd === null ? null : mode;
   })();
   const revealPreview = useEffectEvent(() => showInspector());
@@ -954,7 +995,7 @@ function ThreadRouteContent(
   const delegatedFromThread = useQuietThreadShell(delegatedFromRef);
   // A linked environment's delegated task names its parent; other linked work its origin.
   const headerOriginLabel =
-    delegatedFrom !== null
+    delegatedFrom !== null && delegatedFrom.takenOver !== true
       ? gt`Subagent of ${{ title: delegatedFromThread?.title ?? delegatedFrom.title }}`
       : selectedThread?.linkOrigin
         ? gt`From ${{ origin: selectedThread.linkOrigin.label }}`
@@ -996,6 +1037,23 @@ function ThreadRouteContent(
       : { environmentId: selectedThread.environmentId, threadId: selectedThread.id };
   const gitActionProgress = useGitActionProgress(gitActionProgressTarget, gitActionThreadRef);
 
+  const handleFocus = useEffectEvent(() => {
+    if (!resumeInspectorSheet(routeKey, isProjectListOpen())) return;
+    setChosenInspectorMode("list");
+    if (composer.composerDraftKey !== null) dropUntouchedAnswer(composer.composerDraftKey);
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- back from what the list led to, the sheet with the list shows again
+  useEffect(() => navigation.addListener("focus", () => handleFocus()), [navigation]);
+  const showListAgain = useEffectEvent(() => {
+    if (inspectorMode === "list" && navigation.isFocused()) {
+      showInspector({ readsNarrow: true, waits: true });
+    }
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- unfolding gives an open list its column back, which UIKit dropped when the phone folded
+  useEffect(() => {
+    if (layout.usesSplitView) showListAgain();
+  }, [layout.usesSplitView]);
+
   const handleOpenGitInspector = () => {
     navigation.setParams({ inspector: undefined });
     setChosenInspectorMode("git");
@@ -1009,8 +1067,26 @@ function ThreadRouteContent(
     setChosenInspectorMode(props.renderInspector === undefined ? "files" : "route");
     showInspector();
   };
+  const openProjectList = () => {
+    // A project's main chat opens its own list: another project's gives way to it.
+    const host = isMainChat ? chatRef : listRef;
+    if (host === null || chatRef === null) return;
+    navigation.setParams({ inspector: undefined });
+    setChosenInspectorMode("list");
+    openProjectListBeside(host, chatRef);
+    showInspector({ readsNarrow: true });
+  };
+  const handleToggleProjectList = () => {
+    const isOwn = !isMainChat || isSameThread(listRef ?? undefined, chatRef);
+    if (inspectorMode === "list" && layout.usesSplitView && isOwn) toggleAuxiliaryPane();
+    else openProjectList();
+  };
   const handleOpenAgentsInspector = () => {
     if (selectedThread === null) {
+      return;
+    }
+    if (isMainChat) {
+      openProjectList();
       return;
     }
     navigation.setParams({ inspector: undefined });
@@ -1051,6 +1127,17 @@ function ThreadRouteContent(
         active={inspectorMode === "agents"}
         environmentId={environmentId}
         threadId={ThreadId.make(threadId)}
+      />
+    ) : null;
+  const listKey = listRef === null ? null : `${listRef.environmentId}:${listRef.threadId}`;
+  const renderListInspector = () =>
+    listRef !== null && listKey !== null ? (
+      // The same list for every chat it leads to, so it stays mounted from one to the next.
+      <ThreadAgentsInspectorWhileVisible
+        key={listKey}
+        active={inspectorMode === "list"}
+        environmentId={listRef.environmentId}
+        threadId={listRef.threadId}
       />
     ) : null;
   const renderFilesInspector = () =>
@@ -1102,6 +1189,14 @@ function ThreadRouteContent(
       : {
           active: inspectorMode,
           resetKeys: [routeThreadIdentity, selectedThreadCwd],
+          readsNarrow: inspectorMode === "list",
+          onClose:
+            inspectorMode === "list" && listKey !== null
+              ? () => {
+                  projectListOffsets.delete(listKey);
+                  changeProjectList({ isOpen: false });
+                }
+              : undefined,
           panes: [
             ...(inspectorMode === "preview"
               ? [
@@ -1114,6 +1209,7 @@ function ThreadRouteContent(
             { key: "files", render: renderFilesInspector, prewarm: true },
             { key: "git", render: renderGitInspector, prewarm: true },
             { key: "agents", render: renderAgentsInspector },
+            { key: "list", render: renderListInspector },
             ...(props.renderInspector ? [{ key: "route", render: props.renderInspector }] : []),
           ],
         };
@@ -1412,6 +1508,19 @@ function ThreadRouteContent(
       onConfirm: () => void stopConfirmedRun(stopTarget),
     });
   };
+  const topicProject = useThreadTopicProject(selectedThread);
+  const handleOpenProject = () => {
+    if (!selectedThread || !topicProject) return;
+    Keyboard.dismiss();
+    navigation.navigate("TopicProject", {
+      environmentId: String(topicProject.primary.environmentId),
+      slug: topicProject.slug,
+      from: {
+        environmentId: String(selectedThread.environmentId),
+        threadId: String(selectedThread.id),
+      },
+    });
+  };
   const startLocalThread = useAtomCommand(threadEnvironment.startTurn, "work locally");
   const localResendBusy = useRef(false);
   const setupMessage = selectedThreadDetail?.messages.find((message) => message.role === "user");
@@ -1429,6 +1538,13 @@ function ThreadRouteContent(
     }
     // V2 accepts launch before setup; cancellation cannot reject that delivery, so reuse server-owned prompt and uploads.
     const metadata = makeTurnCommandMetadata();
+    if (topicProject && isProjectCoordinator) {
+      // The new thread takes the place of the one whose setup was cancelled.
+      await fileProjectCoordinator(
+        { environmentId: selectedThread.environmentId, id: ThreadId.make(metadata.threadId) },
+        topicProject.slug,
+      );
+    }
     const launched = await startLocalThread({
       environmentId: selectedThread.environmentId,
       input: buildProjectThreadStartTurnInput(
@@ -1447,6 +1563,9 @@ function ThreadRouteContent(
           branch: null,
           worktreePath: null,
           startFromOrigin: false,
+          ...(selectedThread.captain
+            ? { captain: true, captainForProject: isProjectCoordinator }
+            : {}),
         },
         m,
       ),
@@ -1592,11 +1711,18 @@ function ThreadRouteContent(
   const hasSubagents = useThreadHasSubagents(
     props.inspectorPresentation ? null : selectedThreadDetailRef,
   );
+  const openLinkedThread = useOpenLinkedThread();
+  // An inspector's header has no menu of its own to add to; it shows the thread beside its captain.
+  const runningCaptain = useAtomValue(
+    props.inspectorPresentation || selectedThreadDetailRef === null
+      ? NO_RUNNING_CAPTAIN_ATOM
+      : runningCaptainAtom(selectedThreadDetailRef),
+  );
   const activityItems: AppBarMenuItem[] = [];
-  if (hasSubagents && !props.inspectorPresentation) {
+  if (hasSubagents && !isMainChat && !props.inspectorPresentation) {
     activityItems.push({
       id: "thread-agents",
-      title: gt`Agents`,
+      title: selectedThread?.captain ? gt`Threads` : gt`Agents`,
       icon: "person.2",
       onPress: handleOpenAgentsInspector,
     });
@@ -1619,6 +1745,31 @@ function ThreadRouteContent(
       onPress: () => toggleActivity("background"),
     });
   }
+  if (runningCaptain !== null) {
+    activityItems.push({
+      id: "thread-ask-captain",
+      title: gt`Ask the captain`,
+      icon: "square.stack.3d.up",
+      subtitle: runningCaptain.title,
+      onPress: () =>
+        openLinkedThread({
+          environmentId: String(runningCaptain.environmentId),
+          threadId: String(runningCaptain.id),
+        }),
+    });
+    if (
+      selectedThread !== null &&
+      canOperateThread &&
+      canRemoveFromCaptain(selectedThread.source, runningCaptain.id)
+    ) {
+      activityItems.push({
+        id: "thread-remove-from-captain",
+        title: gt`Remove from captain`,
+        icon: "square.stack.3d.up",
+        onPress: () => void moveThreadToCaptain(selectedThread, { from: runningCaptain.id }, m),
+      });
+    }
+  }
   const activityMenu: AppBarMenu | null = activityItems.length
     ? { title: gt`More actions`, icon: "ellipsis", items: activityItems }
     : null;
@@ -1630,10 +1781,26 @@ function ThreadRouteContent(
       {...props.inspectorPresentation}
     />
   ) : null;
+  const inspector =
+    !props.inspectorPresentation && inspectorContent ? (
+      <Inspector
+        // A route's own inspector (files) opens once per thread, and a list once per chat it leads
+        // to; going back keeps the user's choice.
+        revealKey={
+          inspectorMode === "list" && layout.usesSplitView
+            ? `list:${listKey}`
+            : props.renderInspector !== undefined && selectedThreadCwd !== null
+              ? (routeThreadIdentity ?? undefined)
+              : undefined
+        }
+        content={inspectorContent}
+      />
+    ) : null;
   if (!environmentId || !threadId || !selectedThread) {
     return (
       <>
         {inspectorHeader}
+        {inspector}
         <OpeningThreadLoadingScreen />
       </>
     );
@@ -1648,17 +1815,7 @@ function ThreadRouteContent(
   return (
     <>
       {inspectorHeader}
-      {!props.inspectorPresentation && inspectorContent ? (
-        <Inspector
-          // A route's own inspector (files) opens once per thread; going back keeps the user's choice.
-          revealKey={
-            props.renderInspector !== undefined && selectedThreadCwd !== null
-              ? (routeThreadIdentity ?? undefined)
-              : undefined
-          }
-          content={inspectorContent}
-        />
-      ) : null}
+      {inspector}
       <GitActionProgressOverlay
         progress={gitActionProgress}
         onDismiss={() => dismissGitActionResult(gitActionThreadRef)}
@@ -1670,6 +1827,7 @@ function ThreadRouteContent(
             <ThreadRouteHeader
               {...(selectedThreadListed ? { thread: selectedThread } : {})}
               title={selectedThread.title}
+              onNewChat={startNewTask}
               project={selectedThreadProject}
               statusLabel={threadStatusLabel}
               statusAccent={syncingMessages}
@@ -1681,10 +1839,13 @@ function ThreadRouteContent(
               cwd={requiresWorktreePath ? selectedThreadWorktreePath : selectedThreadCwd}
               inspectorMode={inspectorMode}
               onOpenFilesInspector={handleOpenFilesInspector}
+              onOpenProject={topicProject ? handleOpenProject : undefined}
+              onOpenResponsibilities={listRef === null ? undefined : handleToggleProjectList}
               onReturnToThread={props.onReturnToThread}
             />
           )
         }
+        onNewChat={props.inspectorPresentation ? undefined : startNewTask}
         canOperateThread={canOperateThread}
         selectedThread={selectedThreadWithDraftSettings ?? selectedThread}
         selectedThreadDetailRef={selectedThreadDetailRef}

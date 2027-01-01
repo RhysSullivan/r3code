@@ -1,6 +1,15 @@
-import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
-import { serializeAssistantCitation } from "@t3tools/shared/assistantCitations";
 import { pastedSecretReferenceFiles } from "@t3tools/client-runtime/secret-request";
+import {
+  createPromptStash,
+  type PromptStashAction,
+  promptStashPrefix,
+  type PromptStashResult,
+} from "@t3tools/client-runtime/state/prompt-stash";
+import {
+  createReplyTextEditor,
+  isUnwrittenReply,
+  replyingToOne,
+} from "@t3tools/client-runtime/state/reply-text";
 import { leadingBoundary } from "@t3tools/client-runtime/composer-editor/inline-context-references";
 import { withoutVoiceReferences } from "@t3tools/client-runtime/user-message";
 import {
@@ -27,6 +36,7 @@ import {
   OrchestrationMessageContext,
 } from "@t3tools/contracts/composerContext";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { responsibilityDraft } from "@t3tools/client-runtime/responsibilities";
 import { ModelOptionMemory } from "@t3tools/client-runtime/model-option-memory";
 import {
   ModelSelection as ModelSelectionSchema,
@@ -62,12 +72,9 @@ import {
 import { draftModelPickMatchesThread } from "@t3tools/shared/model";
 
 import { writeFileAtomically } from "../lib/atomic-file";
-import {
-  assistantCitationDraftWithinLimit,
-  createComposerContextHistory,
-  referencedComposerContext,
-} from "../lib/composerContext";
+import { createComposerContextHistory, referencedComposerContext } from "../lib/composerContext";
 import { isQueuedEditDraftKey } from "./queued-edit-draft-key";
+import { chatDraftKey, isReplyDraftKey } from "./reply-draft-key";
 import {
   collectComposerContextReferences,
   formatComposerContextReference,
@@ -81,7 +88,7 @@ import { DraftComposerAttachmentSchema } from "../lib/composer-image-schema";
 import {
   composerAttachmentFileReferenceKey,
   isComposerAttachmentFileRetained,
-} from "../lib/composerAttachmentFiles";
+} from "@t3tools/client-runtime/state/composer-attachment-files";
 import {
   registerComposerAttachmentUnusedHandler,
   retainComposerAttachmentFileForPreview,
@@ -95,6 +102,7 @@ import {
   abortComposerDraftOperationsWhere,
   hasComposerAttachmentImports,
   moveComposerAttachmentImports,
+  hasComposerDraftOperations,
 } from "./composerDraftOperations";
 import {
   isNewTaskDraftKey,
@@ -545,6 +553,8 @@ export interface ComposerDraft {
   readonly interactionMode?: ProviderInteractionMode;
   /** `/clear` armed this draft: its next message starts a fresh provider session. */
   readonly freshContext?: boolean;
+  /** `/captain` armed this new-task draft: its thread starts as a captain. */
+  readonly captain?: boolean;
   readonly workspaceSelection?: ComposerDraftWorkspaceSelection;
   readonly project?: ComposerDraftProject;
   /** A new task started from a group heading: its thread joins this group. */
@@ -589,6 +599,7 @@ export type ComposerDraftSettingsUpdate = Pick<
   | "runtimeMode"
   | "interactionMode"
   | "freshContext"
+  | "captain"
   | "workspaceSelection"
   | "project"
   | "group"
@@ -625,6 +636,7 @@ const ComposerDraftSchema = Schema.Struct({
   runtimeMode: Schema.optional(RuntimeModeSchema),
   interactionMode: Schema.optional(ProviderInteractionModeSchema),
   freshContext: Schema.optional(Schema.Boolean),
+  captain: Schema.optional(Schema.Boolean),
   workspaceSelection: Schema.optional(ComposerDraftWorkspaceSelectionSchema),
   project: Schema.optional(ComposerDraftProjectSchema),
   group: Schema.optional(ThreadGroupSchema),
@@ -859,6 +871,7 @@ function isEmptyDraft(draft: ComposerDraft): boolean {
     draft.runtimeMode === undefined &&
     draft.interactionMode === undefined &&
     draft.freshContext !== true &&
+    draft.captain !== true &&
     draft.workspaceSelection === undefined
   );
 }
@@ -873,7 +886,8 @@ function withComposerDraft(
     delete next[draftKey];
     return next;
   }
-  return { ...current, [draftKey]: draft };
+  const text = replyingToOne(draft.text, current[draftKey]?.text);
+  return { ...current, [draftKey]: text === draft.text ? draft : { ...draft, text } };
 }
 
 export { isNewTaskDraftKey, newTaskDraftKey } from "./new-task-draft-key";
@@ -887,7 +901,10 @@ export function migrateLegacyNewTaskDraft(
   draft: ComposerDraft,
   now: string,
 ): readonly [key: string, draft: ComposerDraft] {
-  const restored = restoreMissingComposerFileReferences(draft);
+  const restored = restoreMissingComposerFileReferences({
+    ...draft,
+    text: replyingToOne(draft.text),
+  });
   const legacy = draft.project === undefined ? parseLegacyNewTaskDraftKey(key) : null;
   if (legacy === null) {
     return [key, restored];
@@ -1050,7 +1067,16 @@ async function writePersistedComposerState(
     const file = await getComposerDraftsFile();
     operation = "encode";
     const nonEmptyDrafts = Object.fromEntries(
-      Object.entries(drafts).filter(([, draft]) => !isEmptyDraft(draft)),
+      Object.entries(drafts)
+        // Opening its message quotes it again, so without a word written there is nothing to keep.
+        .map(
+          ([key, draft]) =>
+            [
+              key,
+              isReplyDraftKey(key) && isUnwrittenReply(draft) ? { ...draft, text: "" } : draft,
+            ] as const,
+        )
+        .filter(([, draft]) => !isEmptyDraft(draft)),
     );
     const document = {
       schemaVersion: COMPOSER_DRAFTS_SCHEMA_VERSION,
@@ -1653,15 +1679,6 @@ export function setComposerDraftText(draftKey: string, value: string): void {
   scheduleUnusedComposerAttachmentCleanup(removed);
 }
 
-export function insertComposerCitation(draftKey: string, citation: AssistantCitation) {
-  const target = captureComposerDraftInsertion(draftKey);
-  const value = `${leadingBoundary(target.text, target.start)}${serializeAssistantCitation(citation)} `;
-  const text = target.text.slice(0, target.start) + value + target.text.slice(target.end);
-  if (!assistantCitationDraftWithinLimit(text)) return false;
-  insertComposerDraftText(draftKey, value, target);
-  return true;
-}
-
 export function insertComposerDraftText(
   draftKey: string,
   value: string,
@@ -1908,12 +1925,13 @@ export function updateComposerDraftSettings(
   draftKey: string,
   settings: Partial<ComposerDraftSettingsUpdate>,
 ): void {
+  const key = chatDraftKey(draftKey);
   updateComposerDrafts((current) => {
     const draft = {
-      ...normalizeDraft(current[draftKey]),
+      ...normalizeDraft(current[key]),
       ...settings,
     };
-    return withComposerDraft(current, draftKey, draft);
+    return withComposerDraft(current, key, draft);
   });
 }
 
@@ -1932,12 +1950,12 @@ export function releaseComposerDraftModelSelection(
 }
 
 export function setFreshSessionPending(draftKey: string, pending: boolean): void {
-  if ((getComposerDraftSnapshot(draftKey).freshContext === true) === pending) return;
+  if (isFreshSessionPending(draftKey) === pending) return;
   updateComposerDraftSettings(draftKey, { freshContext: pending ? true : undefined });
 }
 
 export function isFreshSessionPending(draftKey: string): boolean {
-  return getComposerDraftSnapshot(draftKey).freshContext === true;
+  return getComposerDraftSnapshot(chatDraftKey(draftKey)).freshContext === true;
 }
 
 export function subscribeComposerDraftModelReconciliation(input: {
@@ -2003,14 +2021,50 @@ export function subscribeComposerDraftModelReconciliation(input: {
   };
 }
 
+/** Whether any of these composers, by key and joined by newlines, holds something the user has yet to send. */
+export const anyUnsentComposerDraftAtom = Atom.family((joinedKeys: string) => {
+  const keys = joinedKeys === "" ? [] : joinedKeys.split("\n");
+  return Atom.map(composerDraftsAtom, (drafts) =>
+    keys.some((key) => {
+      const draft = drafts[key];
+      // Opening a list's entry names it in the draft. That alone is nobody's draft.
+      return (
+        draft !== undefined &&
+        (draft.attachments.length > 0 || responsibilityDraft(draft.text, null).trim() !== "")
+      );
+    }),
+  );
+});
+
 /** Drafts holding something the user wrote, which a thread's move takes along. */
 export const unsentComposerDraftKeysAtom = Atom.make((get) => {
-  const keys = new Set(get(composerAttachmentImportKeysAtom));
+  const keys = new Set(get(composerAttachmentImportKeysAtom).map(chatDraftKey));
   for (const [key, draft] of Object.entries(get(composerDraftsAtom))) {
-    if (draft.text.length > 0 || draft.attachments.length > 0) keys.add(key);
+    if (draft.text.length > 0 || draft.attachments.length > 0) keys.add(chatDraftKey(key));
   }
   return [...keys];
 });
+
+/** The answers the user has begun in a chat, beside the chat's own draft. */
+const replyDraftKeysOf = (threadKey: string): ReadonlyArray<string> =>
+  Object.keys(appAtomRegistry.get(composerDraftsAtom)).filter(
+    (key) => isReplyDraftKey(key) && chatDraftKey(key) === threadKey,
+  );
+
+/** Moves everything unsent in a chat, as `moveComposerDraftContent` moves one draft. */
+export function moveThreadDrafts(from: string, to: string): void {
+  moveComposerDraftContent(from, to);
+  for (const key of replyDraftKeysOf(from)) {
+    if (!isUnwrittenReply(getComposerDraftSnapshot(key))) {
+      moveComposerDraftContent(key, to + key.slice(from.length));
+    }
+  }
+}
+
+/** For a chat that is deleted. */
+export function clearThreadDrafts(threadKey: string): void {
+  for (const key of [threadKey, ...replyDraftKeysOf(threadKey)]) clearComposerDraft(key);
+}
 
 /**
  * Moves `from`'s unsent text, attachments and context to `to`, unless `to` has its own. An
@@ -2226,6 +2280,7 @@ export function sameComposerDraftState(a: ComposerDraft, b: ComposerDraft): bool
     a.runtimeMode === b.runtimeMode &&
     a.interactionMode === b.interactionMode &&
     a.freshContext === b.freshContext &&
+    a.captain === b.captain &&
     a.workspaceSelection === b.workspaceSelection
   );
 }
@@ -2256,6 +2311,7 @@ export function undoComposerDraftMergeState(
       | "runtimeMode"
       | "interactionMode"
       | "freshContext"
+      | "captain"
       | "workspaceSelection",
   >(
     key: K,
@@ -2277,6 +2333,7 @@ export function undoComposerDraftMergeState(
     runtimeMode: undoSetting("runtimeMode"),
     interactionMode: undoSetting("interactionMode"),
     freshContext: undoSetting("freshContext"),
+    captain: undoSetting("captain"),
     workspaceSelection: undoSetting("workspaceSelection"),
   };
   return withComposerDraft(current, draftKey, draft);
@@ -2534,7 +2591,7 @@ function sameDrafts(a: ComposerDraftsByKey, b: ComposerDraftsByKey): boolean {
   const keys = Object.keys(a);
   return keys.length === Object.keys(b).length && keys.every((key) => a[key] === b[key]);
 }
-export const questionAttachmentDraftsAtom = Atom.family((prefix: string) =>
+const draftsByPrefixAtom = Atom.family((prefix: string) =>
   Atom.make((get): ComposerDraftsByKey => {
     if (prefix === "") return EMPTY_DRAFTS;
     const matching = Object.entries(get(composerDraftsAtom)).filter(([key]) =>
@@ -2543,6 +2600,73 @@ export const questionAttachmentDraftsAtom = Atom.family((prefix: string) =>
     return matching.length === 0 ? EMPTY_DRAFTS : Object.fromEntries(matching);
   }).pipe(Atom.withEquality(sameDrafts)),
 );
+
+export const questionAttachmentDraftsAtom = draftsByPrefixAtom;
+
+// Keeping stashes in the draft map gives them the same file ownership, account and environment cleanup.
+export function promptStashAtom(environmentId: EnvironmentId) {
+  return draftsByPrefixAtom(promptStashPrefix(environmentId));
+}
+
+type StashedContent = Pick<ComposerDraft, "text" | "attachments" | "context" | "importedShareIds">;
+
+const movePromptStash = createPromptStash<Record<string, ComposerDraft>, StashedContent>({
+  run: async (task) => {
+    await waitForComposerDraftsLoaded();
+    return persistenceQueue.run(task);
+  },
+  read: () => appAtomRegistry.get(composerDraftsAtom),
+  count: (drafts, prefix) => Object.keys(drafts).filter((key) => key.startsWith(prefix)).length,
+  content: (drafts, key) => {
+    const { text, attachments, context, importedShareIds } = drafts[key] ?? EMPTY_DRAFT;
+    return text.trim().length > 0 || attachments.length > 0
+      ? { text, attachments, context, importedShareIds }
+      : null;
+  },
+  isSame: (before, after, key) => before[key] === after[key],
+  fill: (drafts, key, content) => {
+    const {
+      text: _text,
+      attachments: _attachments,
+      context: _context,
+      importedShareIds: _importedShareIds,
+      ...settings
+    } = drafts[key] ?? EMPTY_DRAFT;
+    return withComposerDraft(drafts, key, { ...settings, ...(content ?? EMPTY_DRAFT) });
+  },
+  add: (drafts, key, content) => ({ ...drafts, [key]: content }),
+  remove: (drafts, key) => {
+    const { [key]: _removed, ...rest } = drafts;
+    return rest;
+  },
+  newId: newDraftId,
+  isBusy: hasComposerDraftOperations,
+  write: (drafts) =>
+    writePersistedComposerState(drafts, appAtomRegistry.get(stickyComposerModelSelectionAtom)),
+  commit: (drafts, change, draftKey) => {
+    if ("filled" in change) {
+      markComposerDraftReset(draftKey);
+      const text = change.filled?.text ?? "";
+      rememberComposerDraftSelection(draftKey, text, { start: text.length, end: text.length });
+    }
+    appAtomRegistry.set(composerDraftsAtom, drafts);
+    if ("deleted" in change && change.deleted)
+      scheduleUnusedComposerAttachmentCleanup(change.deleted.attachments);
+  },
+  saveLater: schedulePersistComposerState,
+});
+
+export async function changePromptStash(
+  environmentId: EnvironmentId,
+  draftKey: string,
+  action: PromptStashAction,
+): Promise<PromptStashResult> {
+  const project = appAtomRegistry.get(composerDraftsAtom)[draftKey]?.project;
+  if (isQueuedEditDraftKey(draftKey) || (project && project.environmentId !== environmentId)) {
+    return "changed";
+  }
+  return movePromptStash(environmentId, draftKey, action);
+}
 
 export const newTaskComposerDraftsAtom = Atom.make((get): ComposerDraftsByKey => {
   const matching = Object.entries(get(composerDraftsAtom)).filter(([key]) =>
@@ -2574,7 +2698,7 @@ export const composerDraftUploadSourcesAtom = Atom.make((get): ComposerDraftUplo
 
 type ComposerDraftSettings = Pick<
   ComposerDraft,
-  "modelSelection" | "runtimeMode" | "interactionMode" | "freshContext"
+  "modelSelection" | "runtimeMode" | "interactionMode" | "freshContext" | "captain"
 >;
 const EMPTY_DRAFT_SETTINGS: ComposerDraftSettings = {};
 const composerDraftSettingsAtom = Atom.family((draftKey: string) =>
@@ -2585,6 +2709,7 @@ const composerDraftSettingsAtom = Atom.family((draftKey: string) =>
       runtimeMode: draft.runtimeMode,
       interactionMode: draft.interactionMode,
       freshContext: draft.freshContext,
+      captain: draft.captain,
     };
   }).pipe(
     Atom.withEquality(
@@ -2592,7 +2717,8 @@ const composerDraftSettingsAtom = Atom.family((draftKey: string) =>
         a.modelSelection === b.modelSelection &&
         a.runtimeMode === b.runtimeMode &&
         a.interactionMode === b.interactionMode &&
-        a.freshContext === b.freshContext,
+        a.freshContext === b.freshContext &&
+        a.captain === b.captain,
     ),
   ),
 );
@@ -2600,7 +2726,7 @@ const EMPTY_DRAFT_SETTINGS_ATOM = Atom.make(EMPTY_DRAFT_SETTINGS);
 
 export function useComposerDraftSettings(draftKey: string | null): ComposerDraftSettings {
   const settings = useAtomValue(
-    draftKey ? composerDraftSettingsAtom(draftKey) : EMPTY_DRAFT_SETTINGS_ATOM,
+    draftKey ? composerDraftSettingsAtom(chatDraftKey(draftKey)) : EMPTY_DRAFT_SETTINGS_ATOM,
   );
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts loading persisted composer drafts from native storage on first use
   useEffect(() => {
@@ -2626,3 +2752,11 @@ export function useStickyComposerModelSelection(): ModelSelection | null {
   }, []);
   return selection;
 }
+export { isUnwrittenReply };
+export const { insertComposerCitation, changeComposerCitation } = createReplyTextEditor({
+  read: captureComposerDraftInsertion,
+  write: (key, text, at) => {
+    setComposerDraftText(key, text);
+    rememberComposerDraftSelection(key, text, { start: at, end: at });
+  },
+});

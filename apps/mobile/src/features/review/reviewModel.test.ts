@@ -4,17 +4,15 @@ import {
   applyReviewDiffMetadata,
   buildReviewParsedDiff,
   buildReviewSectionItems,
-  filterReviewParsedDiffToFolder,
   resolveReviewSelectedSectionId,
   reviewDefaultSectionFor,
-  type ReviewRenderableFile,
   type ReviewSectionItem,
 } from "./reviewModel";
 
 function makeSection(id: string): ReviewSectionItem {
   return {
     id,
-    kind: id.startsWith("turn:") ? "turn" : "branch-range",
+    kind: id === "git:working-tree" ? "working-tree" : "branch-range",
     title: id,
     subtitle: null,
     diff: null,
@@ -23,51 +21,23 @@ function makeSection(id: string): ReviewSectionItem {
 }
 
 describe("resolveReviewSelectedSectionId", () => {
-  const turn = makeSection("turn:2");
+  const uncommitted = makeSection("git:working-tree");
   const changes = makeSection("git:branch-range");
 
   it("shows the default while the picked section loads and returns to the pick once it does", () => {
-    expect(resolveReviewSelectedSectionId([changes], "turn:2")).toBe("git:branch-range");
-    expect(resolveReviewSelectedSectionId([turn, changes], "turn:2")).toBe("turn:2");
+    expect(resolveReviewSelectedSectionId([changes], "git:working-tree")).toBe("git:branch-range");
+    expect(resolveReviewSelectedSectionId([uncommitted, changes], "git:working-tree")).toBe(
+      "git:working-tree",
+    );
   });
 
   it("opens on the kind picked last, falling back to Changes while it is missing", () => {
-    const olderTurn = makeSection("turn:1");
-    const sections = [turn, olderTurn, changes];
-    expect(reviewDefaultSectionFor(sections, "turn:2")).toBe("latest-turn");
-    expect(reviewDefaultSectionFor(sections, "turn:1")).toBeNull();
-    expect(reviewDefaultSectionFor(sections, "git:branch-range")).toBe("branch-range");
-    expect(resolveReviewSelectedSectionId(sections, null, "latest-turn")).toBe("turn:2");
-    expect(resolveReviewSelectedSectionId([changes], null, "latest-turn")).toBe("git:branch-range");
-    expect(resolveReviewSelectedSectionId(sections, "turn:1", "latest-turn")).toBe("turn:1");
-  });
-});
-
-describe("filterReviewParsedDiffToFolder", () => {
-  it("keeps the files of one folder, giving a nested repository its own", () => {
-    const file = (path: string) => ({ path, additions: 2, deletions: 1 }) as ReviewRenderableFile;
-    const parsed = {
-      kind: "files" as const,
-      files: ["README.md", "api/src/a.ts", "api/vendor/lib/a.ts", "apiary/a.ts"].map(file),
-      fileCount: 4,
-      additions: 8,
-      deletions: 4,
-      notice: null,
-    };
-    const folders = ["", "api", "api/vendor/lib"];
-    const paths = (folder: string) => {
-      const filtered = filterReviewParsedDiffToFolder(parsed, folder, folders);
-      return filtered.kind === "files" ? filtered.files.map((entry) => entry.path) : null;
-    };
-
-    expect(paths("")).toEqual(["README.md", "apiary/a.ts"]);
-    expect(paths("api/vendor/lib")).toEqual(["api/vendor/lib/a.ts"]);
-    expect(filterReviewParsedDiffToFolder(parsed, "api", folders)).toMatchObject({
-      files: [{ path: "api/src/a.ts" }],
-      fileCount: 1,
-      additions: 2,
-      deletions: 1,
-    });
+    const sections = [uncommitted, changes];
+    expect(reviewDefaultSectionFor(sections, "git:working-tree")).toBe("working-tree");
+    expect(resolveReviewSelectedSectionId(sections, null, "working-tree")).toBe("git:working-tree");
+    expect(resolveReviewSelectedSectionId([changes], null, "working-tree")).toBe(
+      "git:branch-range",
+    );
   });
 });
 
@@ -279,9 +249,7 @@ describe("buildReviewSectionItems", () => {
       gitSectionStates: Parameters<typeof buildReviewSectionItems>[0]["gitSectionStates"],
     ) =>
       buildReviewSectionItems({
-        checkpoints: [],
         gitSections,
-        turnDiffById: {},
         gitSectionStates,
       }).map((section) => [section.id, section.diff === null, section.isLoading]);
 

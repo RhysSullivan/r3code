@@ -1,3 +1,5 @@
+import { githubReferenceUrl } from "@t3tools/client-runtime/change-request-links";
+import { personalClient } from "../../lib/personalClient";
 import {
   workflowReferenceIssue,
   workflowReferenceLabel,
@@ -8,7 +10,7 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { WorkflowRunSubject } from "@t3tools/contracts/workflow";
 import { StackActions, useNavigation } from "@react-navigation/native";
 
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { useWorkflowThreadOpener } from "./WorkflowStepCard";
 
 /** What a subject is called in one line: its label, then its title when that says more. */
@@ -26,6 +28,10 @@ export function useWorkflowSubjectOpener(environmentId: EnvironmentId) {
   return (subject: WorkflowRunSubject): (() => void) | null => {
     const issue = workflowReferenceIssue(subject);
     if (issue !== null) {
+      if (personalClient && issue.tracker === "github") {
+        const url = subject.url ?? githubReferenceUrl(issue.host, issue.scope, "issues", issue.key);
+        return url ? () => void openExternalLink(url) : null;
+      }
       return () =>
         navigation.dispatch(
           StackActions.push("Issue", {
@@ -40,6 +46,12 @@ export function useWorkflowSubjectOpener(environmentId: EnvironmentId) {
     }
     const pullRequest = workflowReferencePullRequest(subject);
     if (pullRequest !== null) {
+      if (personalClient) {
+        const url =
+          subject.url ??
+          githubReferenceUrl(pullRequest.host, pullRequest.repository, "pull", pullRequest.number);
+        return url ? () => void openExternalLink(url) : null;
+      }
       return () =>
         navigation.dispatch(
           StackActions.push("PullRequest", {
@@ -54,6 +66,6 @@ export function useWorkflowSubjectOpener(environmentId: EnvironmentId) {
     const threadId = workflowReferenceThreadId(subject);
     if (threadId !== null) return threadOpener({ threadId, environmentId: null });
     const url = subject.url;
-    return url === null ? null : () => void tryOpenExternalUrl(url);
+    return url === null ? null : () => void openExternalLink(url);
   };
 }

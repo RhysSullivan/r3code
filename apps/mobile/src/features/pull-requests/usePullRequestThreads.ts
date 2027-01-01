@@ -34,6 +34,7 @@ import { composerPullRequests } from "../../state/pull-requests";
 import { useEnvironmentQuery } from "../../state/query";
 import { environmentThreadShells } from "../../state/threads";
 import { useEnvironmentScope } from "../../state/session";
+import { shownDraftKey } from "../../state/open-reply";
 import {
   createNewTaskDraft,
   getComposerDraftSnapshot,
@@ -124,7 +125,7 @@ export function usePullRequestThreads(
         );
       await waitForComposerDraftsLoaded();
       const draftKey = thread
-        ? scopedThreadKey(target.environmentId, ThreadId.make(thread.id))
+        ? shownDraftKey(scopedThreadKey(target.environmentId, ThreadId.make(thread.id)))
         : createNewTaskDraft({
             environmentId: target.environmentId,
             projectId: target.input.projectId,

@@ -10,7 +10,7 @@ import { Platform } from "react-native";
 
 import { subscribeAppActive } from "../../lib/appState";
 import { whenLaunchSettled } from "../../lib/launchSettled";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { appAtomRegistry } from "../../state/atom-registry";
 
 export const storePlatform = Platform.OS === "ios" ? "ios" : "android";
@@ -49,5 +49,5 @@ export function installStoreUpdateChecks(): () => void {
 }
 
 export function openStorePage(): void {
-  void tryOpenExternalUrl(storePageUrl(storePlatform));
+  void openExternalLink(storePageUrl(storePlatform));
 }

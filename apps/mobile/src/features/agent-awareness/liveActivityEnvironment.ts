@@ -1,14 +1,5 @@
-import { liveActivityEnvironmentId } from "@t3tools/client-runtime/state/thread-alert-kinds";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Atom from "effect/reactivity/Atom";
-import * as AsyncResult from "effect/reactivity/AsyncResult";
-import { environmentCatalog } from "../../connection/catalog";
-import { mobilePreferencesAtom } from "../../state/preferences";
 
-export const liveActivityEnvironmentAtom = Atom.make((get) => {
-  const preferences = get(mobilePreferencesAtom);
-  if (!AsyncResult.isSuccess(preferences)) return undefined;
-  return liveActivityEnvironmentId(
-    preferences.value.threadListFilters?.environmentId,
-    get(environmentCatalog.catalogValueAtom),
-  );
-});
+/** This fork's chat list has no environment filter to follow: Live Activities cover them all. */
+export const liveActivityEnvironmentAtom = Atom.make<EnvironmentId | null | undefined>(null);

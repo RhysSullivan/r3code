@@ -1,13 +1,11 @@
-import { HStack, Image, Link, Spacer, Text, VStack } from "@expo/ui/swift-ui";
+import { HStack, Link, Spacer, Text, VStack } from "@expo/ui/swift-ui";
 import {
   buttonStyle,
   containerBackground,
   font,
   foregroundStyle,
-  frame,
   layoutPriority,
   lineLimit,
-  resizable,
   widgetURL,
 } from "@expo/ui/swift-ui/modifiers";
 import { createWidget, type WidgetEnvironment } from "expo-widgets";
@@ -83,7 +81,9 @@ export function AgentActivityWidget(
   const summary =
     attentionCount > 0
       ? ((small ? text?.needYou : text?.needAttention)?.[String(attentionCount)] ??
-        `${attentionCount} need${attentionCount === 1 ? "s" : ""} ${small ? "you" : "attention"}`)
+        (small
+          ? `${attentionCount} waiting`
+          : `${attentionCount} need${attentionCount === 1 ? "s" : ""} attention`))
       : workingCount > 0
         ? (text?.active[String(activeCount)] ?? `${activeCount} active`)
         : rows.some((row) => row.phase === "stale")
@@ -112,14 +112,17 @@ export function AgentActivityWidget(
     ...(deepLink ? [widgetURL(deepLink)] : []),
   ];
 
-  // The template image ignores frame/foregroundStyle applied to itself; size
-  // and tint it through a container the resizable image fills.
+  // Text, because the logo inside the native app is upstream's.
   const renderLogo = (height: number) => (
-    <HStack
-      modifiers={[frame({ width: height * 1.5, height }), foregroundStyle(primaryForeground)]}
+    <Text
+      modifiers={[
+        font({ weight: "bold", size: height }),
+        foregroundStyle(primaryForeground),
+        lineLimit(1),
+      ]}
     >
-      <Image assetName="T3Mark" modifiers={[resizable()]} />
-    </HStack>
+      R3
+    </Text>
   );
 
   const renderRow = (row: AgentActivityRowProps, key: string) =>

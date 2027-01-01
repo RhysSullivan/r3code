@@ -4,16 +4,14 @@ import { SymbolView } from "../../components/ui/AppSymbol";
 import { ChatGptUsageSummary } from "./ChatGptUsageSummary";
 import { ScreenScrollView as ScrollView } from "../../components/ui/ScreenScrollView";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { USAGE_CONTRACT_VERSION, type UsageProviderKind } from "@t3tools/contracts/usage";
+import type { UsageProviderKind } from "@t3tools/contracts/usage";
 import { type RouteProp, useIsFocused, useNavigation, useRoute } from "@react-navigation/native";
 import { toggleUsageProvider } from "@t3tools/client-runtime/state/usage";
 import {
-  updatingProvidersLabel,
-  usageEnvironmentProgress,
+  usageEnvironmentStatus,
   usageProgress,
 } from "@t3tools/client-runtime/state/usage-progress";
 import {
-  isCompatibleUsageContractVersion,
   isModelCostUnknown,
   splitOutputTokens,
   type DailyTotals,
@@ -28,11 +26,7 @@ import {
   formatUsd,
   makeWindow,
 } from "@t3tools/shared/usageFormat";
-import {
-  formatUsageContractMismatch,
-  formatCacheSavings,
-  usageSourceMessages,
-} from "@t3tools/shared/usageFormatCopy";
+import { formatCacheSavings, usageSourceMessages } from "@t3tools/shared/usageFormatCopy";
 import {
   msg,
   T,
@@ -60,7 +54,7 @@ import { useFormattingLocale } from "../../i18n/formattingLocale";
 import type { MessageResolver } from "../../i18n/messages";
 import { SettingsScreen } from "../settings/components/SettingsScreen";
 import { NativeWorkspaceTabActivityContext } from "../../native/v5-workspace-context";
-import { useUsage, type EnvironmentUsageStatus } from "../../state/usage";
+import { useUsage } from "../../state/usage";
 import { useWrappedUnopened } from "../../state/wrapped-notice";
 import { SettingsSection } from "../settings/components/SettingsSection";
 import { usageAxisDayLabel, usageAxisHourLabel } from "./usageAxisLabels";
@@ -290,7 +284,11 @@ function UsageScreen(props: {
         id: `environment:${environment.environmentId}`,
         title: environment.label,
         icon: symbolOf(environment.environmentId),
-        subtitle: usageEnvironmentStatus(environment, refreshingUsage, m),
+        subtitle: usageEnvironmentStatus(
+          environment,
+          { refreshing: refreshingUsage, providerLabel },
+          m,
+        ),
         selected:
           selectedEnvironmentIds === null || selectedEnvironmentIds.has(environment.environmentId),
         onPress: () =>
@@ -660,8 +658,12 @@ function UsageSummary({
         numberOfLines={1}
       >
         {metric === "cost"
-          ? formatUsd(merged.costUsd, locale)
-          : formatTokens(merged.totalTokens, locale)}
+          ? merged.costQuality.unpricedShare === 1 || merged.unavailable
+            ? gt`Unavailable`
+            : formatUsd(merged.costUsd, locale)
+          : merged.unavailable
+            ? gt`Unavailable`
+            : formatTokens(merged.totalTokens, locale)}
       </Text>
       <Text className="text-sm text-foreground-muted">
         {sessions}
@@ -1007,40 +1009,4 @@ function MetricCell(props: {
       ) : null}
     </View>
   );
-}
-
-function usageEnvironmentStatus(
-  environment: EnvironmentUsageStatus,
-  refreshing: boolean,
-  resolve: MessageResolver,
-): string {
-  if (
-    environment.summary &&
-    !isCompatibleUsageContractVersion(environment.summary.contractVersion, USAGE_CONTRACT_VERSION)
-  ) {
-    return formatUsageContractMismatch(
-      environment.label,
-      {
-        direction:
-          environment.summary.contractVersion < USAGE_CONTRACT_VERSION
-            ? "serverBehind"
-            : "clientBehind",
-      },
-      resolve,
-    );
-  }
-  if (environment.error)
-    return environment.summary
-      ? resolve(msg`${{ error: environment.error }} Showing saved totals.`)
-      : environment.error;
-  if (!environment.isConnected)
-    return environment.summary
-      ? resolve(msg("Disconnected · showing saved usage"))
-      : resolve(msg("Waiting for connection…"));
-  const progress = usageEnvironmentProgress(environment, refreshing);
-  if (progress.phase === "loading") return resolve(msg("Loading usage…"));
-  if (progress.phase === "stale") return resolve(msg("Updating usage…"));
-  if (progress.phase === "partway")
-    return updatingProvidersLabel(progress.providers, providerLabel, resolve);
-  return resolve(msg("Usage up to date"));
 }

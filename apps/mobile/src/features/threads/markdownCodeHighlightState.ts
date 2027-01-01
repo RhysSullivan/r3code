@@ -1,7 +1,11 @@
 import { useMemo } from "react";
 
 import { resolveHighlightLanguage } from "../../lib/highlightLanguage";
-import { highlightCode, type HighlightedLines, type HighlightScheme } from "../../lib/highlights";
+import type {
+  HighlightedLines,
+  HighlightScheme,
+} from "@t3tools/client-runtime/work-log/code-highlighter";
+import { highlightCode } from "../../lib/highlights";
 
 export function useMarkdownCodeHighlight(input: {
   readonly code: string;

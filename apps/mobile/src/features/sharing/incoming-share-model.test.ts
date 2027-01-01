@@ -19,6 +19,7 @@ const nativeImage = vi.hoisted(() => ({
 vi.mock("expo-file-system", () => ({
   File: class {
     readonly exists = true;
+    readonly size = 4096;
     readonly delete: () => void;
     constructor(uri: string) {
       this.delete = () => nativeImage.deleteFile(uri);
@@ -207,13 +208,14 @@ describe("incoming native shares", () => {
     expect(draft.warnings).toEqual([]);
   });
 
-  it("skips oversized images and releases the temporary native file", async () => {
+  it("shares a picture over the image limit as a file, as it is", async () => {
     const image: SharePayload = {
       shareType: "image",
       value: "file:///shared/huge.png",
       mimeType: "image/png",
     };
     const readBase64 = vi.fn(async () => "unused");
+    const persistFile = vi.fn(async () => "file:///documents/huge.png");
     const removeOwnedFile = vi.fn(() => Promise.resolve());
 
     const result = await buildIncomingShareDraft({
@@ -230,14 +232,52 @@ describe("incoming native shares", () => {
           originalName: "huge.png",
         },
       ],
-      fileReader: { readBase64, removeOwnedFile },
+      fileReader: { readBase64, persistFile, removeOwnedFile },
     });
 
-    expect(result.attachments).toEqual([]);
-    expect(result.warnings).toEqual(["'huge.png' exceeds the 10 MB attachment limit."]);
+    expect(result.attachments).toEqual([
+      {
+        id: "share-2-file-0",
+        type: "file",
+        name: "huge.png",
+        mimeType: "image/png",
+        sizeBytes: PROVIDER_SEND_TURN_MAX_IMAGE_BYTES + 1,
+        fileUri: "file:///documents/huge.png",
+      },
+    ]);
+    expect(result.warnings).toEqual([]);
     expect(readBase64).not.toHaveBeenCalled();
     expect(removeOwnedFile).toHaveBeenCalledWith(image.value);
-    expect(hasIncomingShareContent(result)).toBe(false);
+  });
+
+  it("shares a large HEIC photo with a copy that the server can read", async () => {
+    const photo: SharePayload = {
+      shareType: "image",
+      value: "file:///shared/beach.heic",
+      mimeType: "image/heic",
+    };
+    const result = await buildIncomingShareDraft({
+      id: "share-heic",
+      createdAt: "2026-07-15T10:00:00.000Z",
+      payloads: [photo],
+      resolvedPayloads: [],
+      fileReader: {
+        readBase64: async () => "unused",
+        readSize: async () => PROVIDER_SEND_TURN_MAX_IMAGE_BYTES + 1,
+        persistFile: async (_uri, name) => `file:///documents/${name}`,
+        removeOwnedFile: () => undefined,
+      },
+    });
+
+    expect(result.warnings).toEqual([]);
+    expect(result.attachments).toEqual([
+      expect.objectContaining({ type: "file", name: "beach.heic", mimeType: "image/heic" }),
+      expect.objectContaining({
+        type: "image",
+        mimeType: "image/jpeg",
+        fileUri: "file:///documents/beach.jpg",
+      }),
+    ]);
   });
 
   it("keeps a shared PDF on disk without converting its contents to base64", async () => {

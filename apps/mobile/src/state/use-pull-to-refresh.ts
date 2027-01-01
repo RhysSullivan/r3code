@@ -1,11 +1,11 @@
-import { RegistryContext } from "@effect/atom-react";
 import { executeAtomQuery } from "@t3tools/client-runtime/state/runtime";
 import type * as AsyncResult from "effect/reactivity/AsyncResult";
 import type * as Atom from "effect/reactivity/Atom";
-import { use, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useSourceRegistry } from "../native/useSourceRegistry";
 
 export function usePullToRefresh<A, E>(atom: Atom.Atom<AsyncResult.AsyncResult<A, E>> | null) {
-  const registry = use(RegistryContext);
+  const registry = useSourceRegistry();
   const request = useRef<{ atom: NonNullable<typeof atom>; controller: AbortController } | null>(
     null,
   );

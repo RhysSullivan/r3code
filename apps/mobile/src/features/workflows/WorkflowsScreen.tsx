@@ -40,7 +40,7 @@ import { useWorkflowSubjectOpener, workflowSubjectLine } from "./WorkflowSubject
 const TABS = [
   {
     value: "needs-you",
-    label: msg({ context: "tab, workflow runs waiting on the user" })`Needs you`,
+    label: msg({ context: "tab, workflow runs waiting on the user" })`Questions`,
   },
   { value: "running", label: msg({ context: "tab, workflow runs under way" })`Running` },
   { value: "all", label: msg({ context: "tab, all workflow runs" })`All` },
@@ -147,7 +147,7 @@ function EnvironmentRuns(props: {
   readonly label: string | null;
   readonly snapshot: WorkflowRunsSnapshot;
   readonly tab: WorkflowListTab;
-  /** The kind of question to narrow Needs you to; null for every run in it. */
+  /** The kind of question to narrow Questions to; null for every run in it. */
   readonly kind: string | null;
 }) {
   const navigation = useNavigation();
@@ -209,7 +209,7 @@ function EnvironmentRuns(props: {
 const TAB_ORDER: ReadonlyArray<WorkflowListTab> = ["needs-you", "running", "all"];
 
 /** What waits on a person in each environment, as the kinds of question are counted from. */
-const needsYouSources = (snapshots: ReadonlyArray<WorkflowRunsSnapshot>) =>
+const questionSources = (snapshots: ReadonlyArray<WorkflowRunsSnapshot>) =>
   snapshots.map((snapshot) => ({
     workflows: snapshot.workflows,
     nodes: workflowRunLists(
@@ -274,7 +274,7 @@ export function WorkflowsScreen() {
       : null;
   const kinds =
     shown === "needs-you"
-      ? workflowQuestionKinds(needsYouSources(withRuns.map(({ snapshot }) => snapshot)), kind)
+      ? workflowQuestionKinds(questionSources(withRuns.map(({ snapshot }) => snapshot)), kind)
       : [];
   const pickKind = (next: string | undefined) => {
     // Held here, so answering the kind's last question does not move the list on.

@@ -120,6 +120,7 @@ import {
   PullRequestMediaContext,
   PullRequestMediaVisibleContext,
 } from "../features/pull-requests/PullRequestMedia";
+import { MarkdownMediaCaptionedContext } from "../features/threads/MarkdownMediaCaption";
 import { MediaVideoPlayer } from "../components/MediaVideoPlayer";
 
 function createPlayer() {
@@ -276,4 +277,40 @@ it("pauses on screen blur and app inactivity without resuming on return", async 
     expect(player.currentTime).toBe(37);
   }
   expect(player.replaceAsync).toHaveBeenCalledTimes(1);
+});
+
+it("leaves a clip's name to the caption under it, but still says it", async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  mocks.thumbnail.mockResolvedValue(null);
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const registry = AtomRegistry.make();
+  const show = (captioned: boolean) =>
+    act(async () =>
+      root.render(
+        <RegistryContext value={registry}>
+          <MarkdownMediaCaptionedContext value={captioned}>
+            <ThreadMarkdownVideo
+              source={{
+                type: "media",
+                name: "Flying up",
+                mimeType: "video/mp4",
+                uri: "https://media.example/clip.mp4",
+              }}
+              thumbnailVisible
+            />
+          </MarkdownMediaCaptionedContext>
+        </RegistryContext>,
+      ),
+    );
+  try {
+    await show(false);
+    expect(container.textContent).toContain("Flying up");
+    await show(true);
+    expect(container.textContent).not.toContain("Flying up");
+    expect(container.querySelector('[aria-label="Play Flying up"]')).not.toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    registry.dispose();
+  }
 });

@@ -678,6 +678,55 @@ describe("composer file attachments", () => {
     expect(mocks.open).not.toHaveBeenCalled();
   });
 
+  it("imports a dropped ZIP without reopening Files and removes only the staged copy", async () => {
+    const uri = "file:///caches/DocumentPicker/00000000-0000-4000-8000-000000000007.zip";
+    const dropped = [{ uri, name: "Living Room.zip", mimeType: "application/zip" }];
+    sizeOtherFilesAs(677000);
+    const result = await pickComposerFiles({ existingCount: 0, dropped });
+    expect(result.error).toBeNull();
+    expect(result.files).toMatchObject([
+      { type: "file", name: "Living Room.zip", mimeType: "application/zip", sizeBytes: 677000 },
+    ]);
+    expect(mocks.pickFile).not.toHaveBeenCalled();
+    expect(mocks.readBase64).not.toHaveBeenCalled();
+    expect(mocks.delete.mock.calls).toEqual([[uri]]);
+  });
+
+  it("requires both a direct route and the server's large-file allowance", async () => {
+    const uri = "file:///caches/DocumentPicker/00000000-0000-4000-8000-000000000007.zip";
+    const dropped = [{ uri, name: "scan.zip", mimeType: "application/zip" }];
+    const sizeBytes = 67200000;
+    sizeOtherFilesAs(sizeBytes);
+    const options = { existingCount: 0, dropped, maxBytes: 2 ** 31 };
+    for (const input of [
+      { ...options, directRoute: false },
+      { ...options, directRoute: true, maxBytes: 50 * 1024 * 1024 },
+    ]) {
+      expect(await pickComposerFiles(input)).toEqual({
+        files: [],
+        error: "'scan.zip' exceeds the 50 MB attachment limit.",
+      });
+    }
+    const result = await pickComposerFiles({ ...options, directRoute: true });
+    expect(result.files).toMatchObject([{ type: "file", sizeBytes }]);
+    expect(mocks.copy).toHaveBeenCalledOnce();
+    expect(mocks.readBase64).not.toHaveBeenCalled();
+    expect(mocks.delete).toHaveBeenCalledTimes(3);
+  });
+
+  it("reports unreadable drops while preserving the rest of the batch", async () => {
+    const result = await pickComposerFiles({
+      existingCount: 0,
+      dropped: [
+        { uri: "", name: "unavailable.zip" },
+        { uri: "file:///downloads/notes.pdf", name: "notes.pdf", mimeType: "application/pdf" },
+      ],
+    });
+    expect(result.error).toBe("Could not read 'unavailable.zip'.");
+    expect(result.files).toMatchObject([{ name: "notes.pdf" }]);
+    expect(mocks.delete).not.toHaveBeenCalled();
+  });
+
   it("rejects files that exceed the environment's advertised upload limit", async () => {
     mocks.pickFile.mockResolvedValue({
       canceled: false,

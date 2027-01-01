@@ -1,3 +1,7 @@
+import type {
+  FloatingStatusAction,
+  FloatingWorkingStatus,
+} from "@t3tools/client-runtime/state/thread-floating-status";
 import { GlassContainer, GlassView } from "expo-glass-effect";
 import { useGT, plural, part } from "gt-react-native";
 import { Fragment, type ReactNode, useEffect, useRef, useState } from "react";
@@ -22,7 +26,6 @@ import { ControlPill } from "../../components/ui/ControlPill";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../native/native-glass";
 import { BrowserPreviewButton } from "../browser/browser-preview-button";
 import { DevicePreviewButton } from "../devices/device-preview-button";
-import type { FloatingStatusAction, FloatingWorkingStatus } from "./floating-working-status";
 import { ShimmeringWorkContent } from "./thread-work-log";
 
 const CONTROL_HEIGHT = 44;
@@ -68,6 +71,8 @@ export function FloatingWorkingControl(props: {
   readonly showScrollToEnd: boolean;
   readonly onScrollToEnd: () => void;
   readonly queuedCount: number;
+  /** Shown instead of the count while the user's own message waits. */
+  readonly queuedWait: { readonly label: string; readonly detail: string } | null;
   readonly onOpenQueue: () => void;
   readonly lift?: SharedValue<number>;
 }) {
@@ -257,7 +262,9 @@ export function FloatingWorkingControl(props: {
               other: part`Open queue, ${{ count: props.queuedCount }} messages`,
             },
           )}`}
-          accessibilityHint={gt`Opens queued messages to send now, edit, or remove`}
+          accessibilityHint={
+            props.queuedWait?.detail ?? gt`Opens queued messages to send now, edit, or remove`
+          }
           onPress={props.onOpenQueue}
           onLayout={(event) => setQueueWidth(settleWidth(event.nativeEvent.layout.width))}
           style={{ maxWidth: Math.min(overlayWidth, windowWidth) * 0.45 }}
@@ -266,12 +273,13 @@ export function FloatingWorkingControl(props: {
           {hasStatus || hasPreview ? <View className="absolute left-0 h-4 w-px bg-border" /> : null}
           <SymbolView name="list.number" size={13} tintColorClassName="accent-foreground" />
           <Text className="shrink font-t3-medium text-xs tabular-nums" numberOfLines={1}>
-            {gt`${plural(
-              { count: props.queuedCount },
-              {
-                other: part`${{ count: props.queuedCount }} queued`,
-              },
-            )}`}
+            {props.queuedWait?.label ??
+              gt`${plural(
+                { count: props.queuedCount },
+                {
+                  other: part`${{ count: props.queuedCount }} queued`,
+                },
+              )}`}
           </Text>
         </Pressable>
       ) : null}

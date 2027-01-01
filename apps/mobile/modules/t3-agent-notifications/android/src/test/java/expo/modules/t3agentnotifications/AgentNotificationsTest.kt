@@ -324,7 +324,7 @@ class AgentNotificationsTest : AgentNotificationsFixture() {
     )
     AgentNotifications.receive(context, data)
     val card = manager.activeNotifications.single().notification
-    assertEquals("1 needs you", card.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+    assertEquals("1 waiting for you", card.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
     assertEquals("8 active", card.extras.getString(Notification.EXTRA_SUB_TEXT))
     assertEquals(
       "Approval $title · Project\nWorking Another thread · Other project",
@@ -350,7 +350,7 @@ class AgentNotificationsTest : AgentNotificationsFixture() {
       )
     )
     val next = manager.activeNotifications.single().notification
-    assertEquals("2 need you", next.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+    assertEquals("2 waiting for you", next.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
     assertEquals("Answer", next.actions[0].title.toString())
     assertEquals(
       "t3code-dev://threads/another-environment/another-thread",

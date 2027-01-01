@@ -1,3 +1,4 @@
+import { personalClient } from "../../../lib/personalClient";
 import type { NavigationState } from "@react-navigation/native";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Linking from "expo-linking";
@@ -15,6 +16,7 @@ import {
 } from "../../../native/native-layout-metrics";
 import { loadPreferences, savePreferencesPatch } from "../../../persistence/imperative";
 import { rootStackState, type RootStackNavigation } from "../../../lib/root-stack-reset";
+import { workspaceLaunchThread } from "./navigation-tab-order";
 import { workspaceRoutesOf } from "../workspace-overlay-routes";
 import type { WorkspaceSelections } from "../../../persistence/mobile-preferences";
 import { appAtomRegistry } from "../../../state/atom-registry";
@@ -36,7 +38,7 @@ const REMEMBERS = Platform.OS === "ios";
 // the foreground rather than on every chat switch.
 let selections: WorkspaceSelections = {};
 let saved = selections;
-let hydration: Promise<void> | null = null;
+let hydration: Promise<WorkspaceSelections["threads"]> | null = null;
 // The chat a tab switch or a cold start reopened by itself, until the user opens something.
 let reopened: WorkspaceSelections["threads"];
 let reopenings = 0;
@@ -75,7 +77,7 @@ function withoutRouteKeys(saved: WorkspaceSelections | undefined): WorkspaceSele
 
 /** Loads the saved selections once; pages visited before it resolves win over saved ones. */
 export function hydrateWorkspaceSelections() {
-  if (!REMEMBERS) return Promise.resolve();
+  if (!REMEMBERS) return Promise.resolve(undefined);
   hydration ??= loadPreferences()
     .then((preferences) => {
       selections = { ...withoutRouteKeys(preferences.workspaceSelections), ...selections };
@@ -83,6 +85,7 @@ export function hydrateWorkspaceSelections() {
       AppState.addEventListener("change", (status) => {
         if (status !== "active") save();
       });
+      return workspaceLaunchThread(preferences);
     })
     .catch(() => undefined);
   return hydration;
@@ -159,8 +162,8 @@ export const workspaceSelectionCheck: WorkspaceSelectionCheck = {
         .removedAt.has(threadId),
     });
   },
-  pullRequest: (selection) => !environmentRemoved(selection.environmentId),
-  issue: (selection) => !environmentRemoved(selection.environmentId),
+  pullRequest: (selection) => !personalClient && !environmentRemoved(selection.environmentId),
+  issue: (selection) => !personalClient && !environmentRemoved(selection.environmentId),
 };
 
 /** Stops reopening a chat its own screen found archived or deleted. */
@@ -195,14 +198,13 @@ export function launchOpensOnList(): boolean {
 }
 
 /**
- * Where a cold start without a link opens. A window that starts with columns reopens the last
- * chat beside the list instead of an empty detail column; a compact window opens on the list.
+ * On a cold start, iOS columns can reopen the last chat beside the list.
+ * Compact windows open on the list.
  * It waits for the first layout metrics as long as the workspace itself does.
  */
 export async function launchWorkspaceURL(): Promise<string | null> {
   if (launchOpensOnList()) return null;
-  await hydrateWorkspaceSelections();
-  const thread = selections.threads;
+  const thread = await hydrateWorkspaceSelections();
   if (!thread) return null;
   const metrics = firstNativeLayoutMetrics(NATIVE_METRICS_TIMEOUT_MS);
   // Read the chat's cached copy while the layout metrics are still on their way.

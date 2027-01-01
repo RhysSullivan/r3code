@@ -24,7 +24,7 @@ import { ListInputRow } from "../../../components/ui/ListInputRow";
 import { ListSection } from "../../../components/ui/ListSection";
 import { Sheet } from "../../../components/ui/Sheet";
 import { SheetFormScrollView } from "../../../components/ui/SheetFormScrollView";
-import { tryOpenExternalUrl } from "../../../lib/openExternalUrl";
+import { openExternalLink } from "../../../lib/openExternalUrl";
 import { serverEnvironment } from "../../../state/server";
 import { useAtomCommand } from "../../../state/use-atom-command";
 import { SecretValueSections } from "../ProviderSecretSheets";
@@ -203,7 +203,7 @@ export function SourceControlCredentialSheet(props: {
                 icon="arrow.up.right"
                 label={gt`Create a token`}
                 onPress={() =>
-                  void tryOpenExternalUrl(
+                  void openExternalLink(
                     credentials.newTokenUrl(credentialId ?? target),
                     "provider-auth",
                   )

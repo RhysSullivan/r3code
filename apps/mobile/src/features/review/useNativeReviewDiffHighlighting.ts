@@ -1,4 +1,4 @@
-import type { HighlightScheme } from "../../lib/highlights";
+import type { HighlightScheme } from "@t3tools/client-runtime/work-log/code-highlighter";
 
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import * as AsyncResult from "effect/reactivity/AsyncResult";

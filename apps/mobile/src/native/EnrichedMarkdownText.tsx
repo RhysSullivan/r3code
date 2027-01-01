@@ -47,12 +47,12 @@ import { inlineCodeFileLinkRegexFor } from "@t3tools/shared/markdownLinks";
 import { useEnrichedLinkVariants } from "./useEnrichedLinkVariants";
 import { useRetryingImageSource } from "./useRetryingImageSource";
 import * as Dialog from "../components/ui/Dialog";
+import { writeCopiedSelectionComposerContext } from "@t3tools/client-runtime/composer-context-paste";
 import { attachComposerContextClipboard } from "../lib/composerContextClipboard";
 import { notifyClipboardWriteStart } from "../lib/clipboardWriteObserver";
-import { writeCopiedSelectionComposerContext } from "./selectionCopyComposerContext";
 import { canWriteClipboard } from "../lib/clipboardWriteAccess";
 import { copyTextWithHaptic } from "../lib/copyTextWithHaptic";
-import type { HighlightScheme } from "../lib/highlights";
+import type { HighlightScheme } from "@t3tools/client-runtime/work-log/code-highlighter";
 import {
   enrichedTextLinkRegex,
   enrichedModelDetails,
@@ -710,7 +710,9 @@ function EnrichedMarkdownBlock(props: SelectableMarkdownTextProps) {
       writeCopiedSelectionComposerContext(
         event,
         contextClipboardFragment,
-        attachComposerContextClipboard,
+        (text, fragment, expectedText) => {
+          attachComposerContextClipboard(text, fragment, expectedText).catch(() => {});
+        },
       );
     }
   };

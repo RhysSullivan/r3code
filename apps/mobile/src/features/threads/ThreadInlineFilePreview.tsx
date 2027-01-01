@@ -1,4 +1,4 @@
-import { RegistryContext, useAtomMount } from "@effect/atom-react";
+import { useAtomMount } from "@effect/atom-react";
 import { useIsFocused } from "@react-navigation/native";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
@@ -25,6 +25,7 @@ import {
   releaseAudioSession,
 } from "../../lib/audioSession";
 import { usePlaybackAudioPlayer } from "../voice-input/usePlaybackAudioPlayer";
+import { useSourceRegistry } from "../../native/useSourceRegistry";
 
 type PreviewProps = {
   readonly source: FilePreviewSource;
@@ -368,7 +369,7 @@ function VisibleFilePreview(
     "environmentId" in source ? source.environmentId : null,
     resource,
   );
-  const registry = useContext(RegistryContext);
+  const registry = useSourceRegistry();
   const local = localAttachmentPreviewAtom("attachment" in source ? source.attachment : null);
   useAtomMount(local);
   const resolveUri = () => {

@@ -7,6 +7,7 @@ import {
   mediaVideoThumbnailKey,
   type MediaVideoPreviewSource,
 } from "../../lib/videoPreviewSource";
+import { MarkdownMediaCaptionedContext } from "./MarkdownMediaCaption";
 
 export const ThreadMediaVisibleContext = createContext(false);
 /** Asks the feed to keep this row out of list recycling while its media holds playback state. */
@@ -24,6 +25,7 @@ export function ThreadMarkdownVideo(props: {
   const gt = useGT();
   const { source } = props;
   const feedVisible = useContext(ThreadMediaVisibleContext);
+  const captioned = useContext(MarkdownMediaCaptionedContext);
   const visible = props.thumbnailVisible ?? feedVisible;
   const thumbnailKey = props.thumbnailKey ?? mediaVideoThumbnailKey(source);
   const asset = useAssetUrlState(
@@ -45,6 +47,7 @@ export function ThreadMarkdownVideo(props: {
           : undefined
       }
       name={source.name}
+      hidesName={captioned}
       thumbnailKey={thumbnailKey}
       thumbnailVisible={visible}
       visible={visible}

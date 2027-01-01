@@ -1,6 +1,16 @@
+import { HOME_SECTIONS, type HomeSection } from "@t3tools/client-runtime/home-sections";
 import { msg, type Msg } from "gt-react-native";
+import type { Preferences } from "../../../persistence/mobile-preferences";
 
-export const NAVIGATION_TAB_ORDER = ["threads", "pullRequests", "issues", "usage"] as const;
+/** The pages of Home: what heads a chat's stack, each with a list of its own. */
+export const HOME_PAGES = HOME_SECTIONS;
+export type HomePage = HomeSection;
+
+export function isHomePage(value: unknown): value is HomePage {
+  return HOME_PAGES.some((page) => page === value);
+}
+
+export const NAVIGATION_TAB_ORDER = [...HOME_PAGES, "pullRequests", "issues", "usage"] as const;
 /** Built, but left out of the tab bar while workflows are a soft launch on web. */
 type UnlistedTab = "workflows";
 export type NavigationTab = (typeof NAVIGATION_TAB_ORDER)[number] | UnlistedTab;
@@ -30,19 +40,24 @@ export function effectiveHiddenNavigationTabs(
   saved: readonly unknown[] | undefined,
   selected: NavigationTab,
   last: unknown,
+  personal = false,
 ) {
   const hidden = resolveHiddenNavigationTabs(saved);
+  if (personal) return [...hidden, ...SHARED_SLOT_TABS];
   return [...hidden, sharedSlotAbsentee(selected, last, hidden)];
 }
 
 export function navigationCustomizationAvailable(
-  registeredSections: number = NAVIGATION_TAB_ORDER.length - 1,
+  registeredSections: number = NAVIGATION_TAB_ORDER.length,
 ) {
   return registeredSections > 4;
 }
 
 export const NAVIGATION_TAB_LABELS: Readonly<Record<NavigationTab, string | Msg>> = {
+  projects: msg({ context: "navigation tab, topics that group threads" })`Projects`,
+  notifications: msg({ context: "navigation tab, what agents have for the user" })`Notifications`,
   threads: msg({ context: "navigation tab, list of chat threads" })`Threads`,
+  groupChats: msg({ context: "navigation tab, chats agents have with each other" })`Group chats`,
   pullRequests: msg({ context: "navigation tab, pull requests" })`Pulls`,
   issues: msg({ context: "navigation tab, issues from an issue tracker" })`Issues`,
   workflows: msg({ context: "navigation tab, durable workflow runs" })`Workflows`,
@@ -56,7 +71,10 @@ function isNavigationTab(value: unknown): value is NavigationTab {
 /** Complete older preferences without losing their order or retaining removed sections. */
 export function resolveNavigationTabOrder(saved?: readonly unknown[]): readonly NavigationTab[] {
   if (!saved?.length) return NAVIGATION_TAB_ORDER;
-  return [...new Set([...saved.filter(isNavigationTab), ...NAVIGATION_TAB_ORDER])];
+  const order = saved.filter(isNavigationTab);
+  // Preferences from before Home had pages would put them behind what the bar has room for.
+  const pages = HOME_PAGES.every((page) => order.includes(page)) ? [] : HOME_PAGES;
+  return [...new Set([...pages, ...order, ...NAVIGATION_TAB_ORDER])];
 }
 
 export function moveNavigationTab(
@@ -120,4 +138,23 @@ export function resolveSelectedNavigationTab(
 ) {
   const enabled = enabledNavigationTabs(saved, hidden);
   return enabled.includes(selected) ? selected : enabled[0];
+}
+
+/** The section the app opens on: the one it was left on, or the first. */
+export function launchNavigationTab(preferences: Preferences): NavigationTab | undefined {
+  const saved = preferences.navigationTab;
+  const tab = isNavigationTab(saved) ? saved : undefined;
+  const hidden = effectiveHiddenNavigationTabs(
+    preferences.hiddenNavigationTabs,
+    tab ?? "threads",
+    preferences.sharedSlotTab,
+  );
+  const enabled = enabledNavigationTabs(preferences.navigationTabOrder, hidden);
+  return tab !== undefined && enabled.includes(tab) ? tab : enabled[0];
+}
+
+/** Only preopen a remembered chat when the app opens on a page of Home. */
+export function workspaceLaunchThread(preferences: Preferences) {
+  const thread = preferences.workspaceSelections?.threads;
+  return thread && isHomePage(launchNavigationTab(preferences)) ? thread : undefined;
 }

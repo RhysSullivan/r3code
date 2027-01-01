@@ -9,7 +9,7 @@ import {
 import * as Cause from "effect/Cause";
 import * as Clipboard from "expo-clipboard";
 import { useRef, useState } from "react";
-import { tryOpenExternalUrl } from "../../../lib/openExternalUrl";
+import { openExternalLink } from "../../../lib/openExternalUrl";
 
 import * as Dialog from "../../../components/ui/Dialog";
 import { serverEnvironment } from "../../../state/server";
@@ -23,7 +23,7 @@ const failureMessage = (cause: Cause.Cause<unknown>, m: M) => {
   return error instanceof Error ? (errorDisplayMessage(error, m) ?? error.message) : String(error);
 };
 
-const openUrl = (url: string) => void tryOpenExternalUrl(url, "provider-auth");
+const openUrl = (url: string) => void openExternalLink(url, "provider-auth");
 
 /** Signs an environment in through a forge's own app, such as T3 Code for GitHub. */
 export function AppSignInRow(props: {

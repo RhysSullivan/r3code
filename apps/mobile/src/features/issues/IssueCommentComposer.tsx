@@ -1,4 +1,4 @@
-import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@effect/atom-react";
 import {
   beginIssueCommentPost,
   editIssueCommentDraft,
@@ -8,7 +8,7 @@ import {
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { IssueCommentAudience } from "@t3tools/contracts/issue";
 import { useMessages, useGT } from "gt-react-native";
-import { useContext, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { Platform, View } from "react-native";
 import Animated from "react-native-reanimated";
 
@@ -37,6 +37,7 @@ import {
 } from "../voice-input/ComposerDictationControl";
 import { useVoiceInputController } from "../voice-input/useVoiceInputController";
 import { resolveVoiceComposerPresentation } from "../voice-input/voiceInputPresentation";
+import { useSourceRegistry } from "../../native/useSourceRegistry";
 
 // The thread composer's editor starts after its attachment button; this keeps the same text inset.
 const EDITOR_LEADING_INSET = 14;
@@ -64,7 +65,7 @@ export function IssueCommentComposer(props: {
 }) {
   const m = useMessages();
   const gt = useGT();
-  const registry = useContext(RegistryContext);
+  const registry = useSourceRegistry();
   const draftAtom = issueCommentDraftAtom(props.environmentId, props.issueUrl);
   const { audience, body: draft, posting } = useAtomValue(draftAtom);
   const editorRef = useRef<ComposerEditorHandle>(null);

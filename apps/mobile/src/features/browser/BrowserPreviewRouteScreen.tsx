@@ -21,7 +21,12 @@ import { usePreparedConnection } from "../../state/session";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { BrowserChrome } from "./BrowserBar";
 import { BrowserTabMenu } from "./BrowserTabMenu";
-import { browserTabTitle, browserTabUrl, latestBrowserTab } from "./browserTabs";
+import {
+  browserTabTitle,
+  browserTabUrl,
+  browserTabUserHold,
+  latestBrowserTab,
+} from "./browserTabs";
 import {
   PreviewStreamWebView,
   type PreviewPictureInPictureState,
@@ -117,11 +122,14 @@ function BrowserPreviewScreen({
   };
   const live = (focused && foreground) || pictureInPicture.active;
 
-  const ready = streaming && canControl;
+  const userHold = browserTabUserHold(tab);
+  // The address of a held tab is fixed, and its page stays on this screen.
+  const ready = streaming && canControl && userHold === undefined;
   const command: PreviewStreamRef["command"] = (input) => streamRef.current?.command(input);
   const showPictureInPicture =
     // Android WebView cannot play video in picture in picture.
     Platform.OS === "ios" &&
+    userHold === undefined &&
     pictureInPicture.supported &&
     (pictureInPicture.active || pdfUri === null);
 
@@ -134,6 +142,7 @@ function BrowserPreviewScreen({
       <BrowserChrome
         key={tab ? `address:${tab.tabId}` : "address"}
         scrollsUnderBar={false}
+        holdExpanded={userHold !== undefined}
         bar={{
           url: tab ? browserTabUrl(tab) : "",
           editable: ready,
@@ -183,7 +192,7 @@ function BrowserPreviewScreen({
                   />
                 </Menu>
               ) : null}
-              {tab ? (
+              {tab && userHold === undefined ? (
                 <BrowserTabMenu
                   environmentId={environmentId}
                   tab={tab}
@@ -205,6 +214,7 @@ function BrowserPreviewScreen({
                 threadId={threadId}
                 tabId={tab.tabId}
                 pdfUri={pdfUri}
+                userHold={userHold}
                 ref={streamRef}
                 interactive
                 background={themeVariables["--color-sheet-solid"]}

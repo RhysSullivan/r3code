@@ -39,7 +39,7 @@ import { WebView, type WebViewMessageEvent } from "react-native-webview";
 import { AppText as Text } from "../../components/ui/AppText";
 import { shareGeneratedAttachment } from "../../lib/attachmentDownload";
 import { mobileHtmlRenderTheme } from "../../lib/htmlRenderTheme";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { useStableCallback } from "../../lib/useStableCallback";
 import { uuidv4 } from "../../lib/uuid";
 import { webViewDecelerationRate } from "../../lib/webViewDecelerationRate";
@@ -404,7 +404,7 @@ export function ThreadMcpApp(props: {
           );
           return;
         }
-        if (!(await tryOpenExternalUrl(url, "mcp-app"))) {
+        if (!(await openExternalLink(url, "mcp-app"))) {
           throw new McpAppHostRefusal({ message: "The link could not be opened." });
         }
       },

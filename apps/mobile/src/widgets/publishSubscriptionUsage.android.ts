@@ -1,5 +1,5 @@
 import { requireOptionalNativeModule } from "expo";
-import { tryOpenExternalUrl } from "../lib/openExternalUrl";
+import { Linking } from "react-native";
 import type { SubscriptionUsageSnapshot } from "./subscriptionUsageSnapshot";
 
 let tapUrl: string | undefined;
@@ -16,7 +16,12 @@ export async function publishSubscriptionUsage(snapshot: SubscriptionUsageSnapsh
     // expo-widgets lacks Android widgetURL. Button events need a live JS runtime to open the app.
     listening = true;
     addUserInteractionListener((event) => {
-      if (event.source === "SubscriptionUsage" && tapUrl) void tryOpenExternalUrl(tapUrl);
+      // The widget's tap is this app's own scheme, which the external-link guard refuses.
+      if (event.source === "SubscriptionUsage" && tapUrl) {
+        void Linking.openURL(tapUrl).catch((cause: unknown) =>
+          console.warn("[usage-widget] Could not open settings", cause),
+        );
+      }
     });
   }
   widget.updateSnapshot(snapshot);

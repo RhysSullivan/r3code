@@ -1,6 +1,7 @@
 import type { ExpoConfig } from "expo/config";
 
-import { BRAND_ASSET_PATHS } from "../../scripts/lib/brand-assets.ts";
+import { BRAND_ASSET_PATHS, FORK_PHONE_ASSET_PATHS } from "../../scripts/lib/brand-assets.ts";
+import { PRODUCT_NAME, withProductName } from "../../scripts/lib/product-name.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 
 type AppVariant = "development" | "preview" | "production";
@@ -21,9 +22,24 @@ const IOS_BUNDLE_IDENTIFIER_PATTERN = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
 
 // Compiled into the native project. Without a relay, Observe's native side could dispatch to
 // Expo's own ingest before observe.ts turns it off; `.invalid` never resolves (RFC 6761).
-const observeEndpointUrl = repoEnv.T3CODE_RELAY_URL?.trim()
-  ? new URL("/v1/mobile/observe", repoEnv.T3CODE_RELAY_URL.trim()).toString()
-  : "https://observe.invalid";
+const forkId = repoEnv.T3CODE_MOBILE_BUNDLE_ID?.trim() || undefined;
+const personalBuild = "14";
+// The app that is installed keeps getting updates only while its native part stays the same. So our
+// name, icon and start picture come with the first signed build after 14.
+const nativeR3Code = forkId !== undefined && Number(personalBuild) > 14;
+const nativeText = (text: string) => (nativeR3Code ? withProductName(text) : text);
+const updatesUrl = forkId && repoEnv.T3CODE_PERSONAL_UPDATES_URL?.trim();
+const personalUpdates = updatesUrl === "off" ? undefined : updatesUrl;
+if (
+  personalUpdates &&
+  !/^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.ts\.net(:[0-9]+)?\/manifest$/.test(personalUpdates)
+) {
+  throw new Error("T3 Personal requires an HTTPS update URL on the tailnet.");
+}
+const observeEndpointUrl =
+  !forkId && repoEnv.T3CODE_RELAY_URL?.trim()
+    ? new URL("/v1/mobile/observe", repoEnv.T3CODE_RELAY_URL.trim()).toString()
+    : "https://observe.invalid";
 
 const fromRepoRoot = (relativePath: string) => `../../${relativePath}`;
 const androidAdaptiveForeground = "./assets/android-icon-foreground.png";
@@ -36,6 +52,26 @@ if (
   throw new Error(
     "T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID must be a reverse-DNS identifier such as com.example.t3code when T3CODE_IOS_PERSONAL_TEAM=1.",
   );
+}
+
+const forkTeam = repoEnv.T3CODE_IOS_TEAM_ID?.trim() || undefined;
+if (forkId || forkTeam) {
+  if (
+    !forkId ||
+    !/^[a-z][a-z0-9]*(?:\.[a-z][a-z0-9]*)+$/.test(forkId) ||
+    !forkTeam ||
+    isIosPersonalTeamBuild
+  ) {
+    throw new Error(
+      "Set T3CODE_MOBILE_BUNDLE_ID and T3CODE_IOS_TEAM_ID together for a signed fork without T3CODE_IOS_PERSONAL_TEAM.",
+    );
+  }
+  // Without this URL the build installs with updates disabled and can never receive an OTA release.
+  if (!updatesUrl) {
+    throw new Error(
+      "A signed fork needs T3CODE_PERSONAL_UPDATES_URL, or it never gets updates. Set it to off if that is fine.",
+    );
+  }
 }
 
 const DEVELOPMENT_ASSETS = {
@@ -116,7 +152,7 @@ const variant = VARIANT_CONFIG[APP_VARIANT];
 const HOSTED_APP_HOST = "app.t3.codes";
 const iosBundleIdentifier = isIosPersonalTeamBuild
   ? personalTeamBundleIdentifier!
-  : variant.iosBundleIdentifier;
+  : (forkId ?? variant.iosBundleIdentifier);
 
 const dmSansFonts = {
   regular: "@expo-google-fonts/dm-sans/400Regular/DMSans_400Regular.ttf",
@@ -142,7 +178,7 @@ const widgetsPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
       {
         name: "SubscriptionUsage",
         displayName: "Subscription usage",
-        description: "Subscription quotas from your connected T3 Code environments.",
+        description: nativeText("Subscription quotas from your connected T3 Code environments."),
         ios: {
           configuration: {
             title: "Subscription usage",
@@ -194,7 +230,7 @@ const widgetsPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
       {
         name: "AgentActivity",
         displayName: "Agent Activity",
-        description: "Shows the current state of active T3 Code agents.",
+        description: nativeText("Shows the current state of active T3 Code agents."),
         android: null,
         ios: {
           supportedFamilies: ["systemSmall", "systemMedium", "accessoryRectangular"],
@@ -233,40 +269,59 @@ const sharingPlugin: NonNullable<ExpoConfig["plugins"]>[number] = [
 
 // Match iOS PostScript names on Android so RN and the native composer share fonts before runtime loading.
 
-const microphonePermission =
-  "Allow T3 Code to use your microphone for voice input and video recording.";
+const microphonePermission = nativeText(
+  "Allow T3 Code to use your microphone for voice input and video recording.",
+);
 
 const config: ExpoConfig = {
-  name: variant.appName,
+  name: nativeR3Code ? PRODUCT_NAME : forkId ? "T3 Personal" : variant.appName,
   slug: "t3-code",
   platforms: ["ios", "android"],
-  scheme: variant.scheme,
-  version: repoEnv.T3CODE_MOBILE_VERSION ?? "2.6.4",
-  runtimeVersion: {
-    // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
-    policy: runtimeVersionPolicy,
-  },
+  scheme: forkId ?? variant.scheme,
+  version: repoEnv.T3CODE_MOBILE_VERSION ?? "2.6.3",
+  runtimeVersion: personalUpdates
+    ? `t3-personal-ios-${personalBuild}`
+    : {
+        // Skip costly fingerprinting on dev launches; preview and production OTAs require matching native projects.
+        policy: runtimeVersionPolicy,
+      },
   orientation: "portrait",
-  icon: variant.assets.appIcon,
+  icon: nativeR3Code ? fromRepoRoot(FORK_PHONE_ASSET_PATHS.iconPng) : variant.assets.appIcon,
   userInterfaceStyle: "automatic",
-  updates: {
-    enabled: repoEnv.T3CODE_MOBILE_UPDATES_ENABLED !== "0",
-    url: "https://u.expo.dev/d763fcb8-d37c-41ea-a773-b54a0ab4a454",
-    checkAutomatically: "ON_LOAD",
-    fallbackToCacheTimeout: 0,
-  },
+  updates: personalUpdates
+    ? {
+        enabled: true,
+        url: personalUpdates,
+        checkAutomatically: "ON_ERROR_RECOVERY",
+        fallbackToCacheTimeout: 0,
+        codeSigningCertificate: "./personal-update.crt",
+        codeSigningMetadata: { keyid: "root", alg: "rsa-v1_5-sha256" },
+      }
+    : forkId
+      ? { enabled: false }
+      : {
+          enabled: repoEnv.T3CODE_MOBILE_UPDATES_ENABLED !== "0",
+          url: "https://u.expo.dev/d763fcb8-d37c-41ea-a773-b54a0ab4a454",
+          checkAutomatically: "ON_LOAD",
+          fallbackToCacheTimeout: 0,
+        },
   ios: {
-    icon: variant.assets.iosIcon,
+    icon: nativeR3Code
+      ? fromRepoRoot(FORK_PHONE_ASSET_PATHS.iconComposerProject)
+      : variant.assets.iosIcon,
     supportsTablet: true,
     requireFullScreen: process.env.T3_SHOWCASE_CAPTURE_BUILD === "1",
     bundleIdentifier: iosBundleIdentifier,
+    ...(forkId ? { buildNumber: personalBuild } : {}),
     // Avoid Personal Team fallback: it cannot sign App Groups, Apple sign-in or push entitlements.
-    appleTeamId: "ARK85ZXQ4Z",
-    associatedDomains: [
-      `applinks:${variant.relyingParty}`,
-      `webcredentials:${variant.relyingParty}`,
-      `applinks:${HOSTED_APP_HOST}`,
-    ],
+    appleTeamId: forkTeam ?? "ARK85ZXQ4Z",
+    associatedDomains: forkId
+      ? undefined
+      : [
+          `applinks:${variant.relyingParty}`,
+          `webcredentials:${variant.relyingParty}`,
+          `applinks:${HOSTED_APP_HOST}`,
+        ],
     entitlements: {
       "keychain-access-groups": [`$(AppIdentifierPrefix)${iosBundleIdentifier}`],
     },
@@ -279,14 +334,17 @@ const config: ExpoConfig = {
       NSAppTransportSecurity: {
         NSAllowsArbitraryLoads: true,
       },
-      NSLocalNetworkUsageDescription:
+      NSLocalNetworkUsageDescription: nativeText(
         "Allow T3 Code to connect to T3 Code servers on your local network or tailnet.",
+      ),
       // Built with the iOS 27 SDK, only view controllers can hide or style the status bar.
       UIViewControllerBasedStatusBarAppearance: true,
-      NSPhotoLibraryAddUsageDescription:
+      NSPhotoLibraryAddUsageDescription: nativeText(
         "Allow T3 Code to save images and videos to your photo library.",
+      ),
       // System picture in picture needs background audio to start and survive outside the app.
-      UIBackgroundModes: ["audio"],
+      // A server tells the closed app which alerts are done with.
+      UIBackgroundModes: ["audio", "remote-notification"],
       ITSAppUsesNonExemptEncryption: false,
       // Capture builds disable multitasking because iPadOS otherwise ignores orientation requests.
       ...(process.env.T3_SHOWCASE_CAPTURE_BUILD === "1"
@@ -303,7 +361,7 @@ const config: ExpoConfig = {
   },
   android: {
     icon: variant.assets.appIcon,
-    package: variant.androidPackage,
+    package: forkId ?? variant.androidPackage,
     ...(repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE
       ? { googleServicesFile: repoEnv.T3CODE_ANDROID_GOOGLE_SERVICES_FILE }
       : {}),
@@ -319,14 +377,16 @@ const config: ExpoConfig = {
     predictiveBackGestureEnabled: true,
     // expo-sensors declares this for its pedometer, which the app does not use.
     blockedPermissions: ["android.permission.ACTIVITY_RECOGNITION"],
-    intentFilters: [
-      {
-        action: "VIEW",
-        autoVerify: true,
-        data: [{ scheme: "https", host: HOSTED_APP_HOST, pathPrefix: "/threads/" }],
-        category: ["BROWSABLE", "DEFAULT"],
-      },
-    ],
+    intentFilters: forkId
+      ? undefined
+      : [
+          {
+            action: "VIEW",
+            autoVerify: true,
+            data: [{ scheme: "https", host: HOSTED_APP_HOST, pathPrefix: "/threads/" }],
+            category: ["BROWSABLE", "DEFAULT"],
+          },
+        ],
   },
   web: {
     favicon: variant.assets.appIcon,
@@ -418,8 +478,9 @@ const config: ExpoConfig = {
     [
       "expo-camera",
       {
-        cameraPermission:
+        cameraPermission: nativeText(
           "Allow T3 Code to use your camera to scan pairing QR codes and capture photos and videos to attach.",
+        ),
         microphonePermission,
         barcodeScannerEnabled: true,
         recordAudioAndroid: true,
@@ -443,11 +504,15 @@ const config: ExpoConfig = {
         // The welcome animation starts from this exact frame (WelcomeIntro). The legacy
         // full-screen mode is the only way to fit it to the screen width.
         ios: {
-          image: "./assets/splash/welcome-light.png",
+          image: nativeR3Code
+            ? fromRepoRoot(FORK_PHONE_ASSET_PATHS.splashLightPng)
+            : "./assets/splash/welcome-light.png",
           resizeMode: "contain",
           enableFullScreenImage_legacy: true,
           dark: {
-            image: "./assets/splash/welcome-dark.png",
+            image: nativeR3Code
+              ? fromRepoRoot(FORK_PHONE_ASSET_PATHS.splashDarkPng)
+              : "./assets/splash/welcome-dark.png",
             backgroundColor: "#000000",
           },
         },
@@ -480,32 +545,30 @@ const config: ExpoConfig = {
     // Mods run in reverse order; expo-widgets must create and wipe the target before assets are added.
     ...(!isIosPersonalTeamBuild ? ["./plugins/withWidgetLogoAsset.cjs", widgetsPlugin] : []),
     "./plugins/withAndroidNetworkSecurityConfig.cjs",
-    "./plugins/withAndroidBaselineProfile.cjs",
     "./plugins/withAndroidOptionalHardwareFeatures.cjs",
     "./plugins/withAndroidGradleHeap.cjs",
-    "./plugins/withAndroidEdgeToEdgeBars.cjs",
     "./plugins/withAndroidInputBackground.cjs",
-    "./plugins/withAndroidScrollView.cjs",
-    "./plugins/withAndroidLayoutDirection.cjs",
     "./plugins/withAndroidModernPopupMenu.cjs",
     "./plugins/withAndroidModernAlertDialog.cjs",
     "./plugins/withAndroidPredictiveBackCompat.cjs",
     // MainActivity mods run in reverse order; extend the tablet-orientation override.
     "./plugins/withAndroidWindowDisplayMetrics.cjs",
     "./plugins/withAndroidTabletOrientation.cjs",
-    "./plugins/withAndroidHardwareKeyboard.cjs",
     "./plugins/withAndroidFreshLaunchIntent.cjs",
     ...(isIosPersonalTeamBuild ? ["./plugins/withoutIosPersonalTeamCapabilities.cjs"] : []),
   ],
   extra: {
     appVariant: APP_VARIANT,
     iosPersonalTeamBuild: isIosPersonalTeamBuild,
+    ...(forkId && repoEnv.T3CODE_PERSONAL_PAIRING
+      ? { personalPairing: repoEnv.T3CODE_PERSONAL_PAIRING }
+      : {}),
     relay: {
-      url: repoEnv.T3CODE_RELAY_URL ?? null,
+      url: forkId ? null : (repoEnv.T3CODE_RELAY_URL ?? null),
     },
     clerk: {
-      publishableKey: repoEnv.EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY ?? null,
-      jwtTemplate: repoEnv.EXPO_PUBLIC_CLERK_JWT_TEMPLATE ?? null,
+      publishableKey: forkId ? null : (repoEnv.EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY ?? null),
+      jwtTemplate: forkId ? null : (repoEnv.EXPO_PUBLIC_CLERK_JWT_TEMPLATE ?? null),
     },
     // Clerk reads these exact names at prebuild. Omit unset values: manifest null becomes truthy {}.
     EXPO_PUBLIC_CLERK_GOOGLE_WEB_CLIENT_ID: repoEnv.EXPO_PUBLIC_CLERK_GOOGLE_WEB_CLIENT_ID,
@@ -518,11 +581,11 @@ const config: ExpoConfig = {
       tracesToken: repoEnv.EXPO_PUBLIC_OTLP_TRACES_TOKEN ?? null,
     },
     eas: {
-      projectId: "d763fcb8-d37c-41ea-a773-b54a0ab4a454",
+      ...(forkId ? {} : { projectId: "d763fcb8-d37c-41ea-a773-b54a0ab4a454" }),
       observe: { endpointUrl: observeEndpointUrl },
     },
   },
-  owner: "pingdotgg",
+  ...(forkId ? {} : { owner: "pingdotgg" }),
   experiments: {
     // Metro only runs babel-plugin-react-compiler when this is set; see src/reactCompilerCoverage.test.ts.
     reactCompiler: true,

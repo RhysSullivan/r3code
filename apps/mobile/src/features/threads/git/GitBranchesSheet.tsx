@@ -6,6 +6,7 @@ import { useGT } from "gt-react-native";
 import { useState } from "react";
 
 import { SheetHeader } from "../../../components/ui/SheetHeader";
+import { SheetActionButton } from "./gitSheetComponents";
 import { FitSheet } from "../../../components/ui/FitSheet";
 import { FormField, FormSection } from "../../../components/ui/FormSection";
 import { ListChoiceRow } from "../../../components/ui/ListChoiceRow";
@@ -18,7 +19,7 @@ import { useSelectedThreadGitState } from "../../../state/use-selected-thread-gi
 import { useSelectedThreadWorktree } from "../../../state/use-selected-thread-worktree";
 import { vcsEnvironment } from "../../../state/vcs";
 import { useRefreshBranchesOnFocus } from "../use-refresh-branches-on-focus";
-import { SheetActionButton } from "./gitSheetComponents";
+import { NearbyEnd, useLoadNearby } from "../../../lib/useLoadNearby";
 
 type GitBranchesSheetProps = StaticScreenProps<{
   readonly environmentId: string;
@@ -50,6 +51,10 @@ export function GitBranchesSheet(_props: GitBranchesSheetProps) {
     cwd: selectedThreadCwd,
     query: null,
     refKind: "local",
+  });
+  const nextCursor = branchPages.data?.nextCursor ?? null;
+  const nearby = useLoadNearby(nextCursor === null ? null : String(nextCursor), () => {
+    if (!branchPages.isFetchingNextPage) branchPages.loadNext();
   });
   // The saved first page shows until the live pages answer, including offline.
   // Servers older than refKind return remote refs too.
@@ -85,6 +90,7 @@ export function GitBranchesSheet(_props: GitBranchesSheetProps) {
 
   return (
     <FitSheet
+      {...nearby.scroll}
       header={<SheetHeader title={gt`Branches & worktrees`} onClose={() => navigation.goBack()} />}
       keyboardShouldPersistTaps="handled"
       showsVerticalScrollIndicator={false}
@@ -193,13 +199,8 @@ export function GitBranchesSheet(_props: GitBranchesSheetProps) {
           );
         })}
       </ListSection>
-      {branchPages.data?.nextCursor != null ? (
-        <SheetActionButton
-          icon="arrow.down.circle"
-          label={gt`Load more`}
-          disabled={branchPages.isFetchingNextPage}
-          onPress={branchPages.loadNext}
-        />
+      {nextCursor !== null ? (
+        <NearbyEnd {...nearby.end} loading={branchPages.isFetchingNextPage} />
       ) : null}
     </FitSheet>
   );

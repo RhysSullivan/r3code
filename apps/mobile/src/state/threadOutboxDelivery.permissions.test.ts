@@ -194,6 +194,7 @@ vi.mock("./use-composer-drafts", async () => {
 
 import { usePendingTaskListActions } from "../features/home/usePendingTaskListActions";
 import { appAtomRegistry } from "./atom-registry";
+import { forgetMessageSend } from "./message-send-attempts";
 import { buildPendingNewTasks } from "./pending-new-tasks-model";
 import { pendingThreadCreationOutcomesAtom } from "./pending-thread-creation";
 import { environmentSession } from "./session";
@@ -414,6 +415,8 @@ describe("queued PR checkout", () => {
   });
 });
 afterEach(() => {
+  // Tests reuse one message id.
+  forgetMessageSend(message().messageId);
   state.cleanups.splice(0).forEach((cleanup) => cleanup());
 });
 

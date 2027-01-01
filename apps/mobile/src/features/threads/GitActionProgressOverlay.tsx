@@ -1,5 +1,5 @@
 import { useGT } from "gt-react-native";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import Animated, { FadeIn, FadeOut, ReduceMotion } from "react-native-reanimated";
 import { Toast } from "../../components/ui/Toast";
 import { useBarInset } from "../../components/ui/useBarInset";
@@ -19,7 +19,7 @@ export function GitActionProgressOverlay(props: {
     if (progress.prUrl) {
       void (openPullRequest
         ? openPullRequest(progress.prUrl)
-        : tryOpenExternalUrl(progress.prUrl, "pull-request"));
+        : openExternalLink(progress.prUrl, "pull-request"));
       return;
     }
   };

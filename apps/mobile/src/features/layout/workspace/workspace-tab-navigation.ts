@@ -5,6 +5,7 @@ import {
   type SettingsPageTarget,
 } from "../../settings/components/settings-page-targets";
 import { settingsNavigationState } from "../../settings/settings-navigation";
+import { isHomePage } from "./navigation-tab-order";
 import type { WorkspaceTab } from "./workspace-tabs-state";
 
 type RouteLike = {
@@ -304,9 +305,11 @@ export function workspaceTabNavigationState<
     return { ...settings, index: routes.length - 1, routes };
   }
   const home = state.routes.find((route) => route.name === "Home") ?? { name: "Home" };
+  // The pages of Home share the chat beside them.
+  const list = isHomePage(tab) ? "threads" : tab;
   const detail =
-    options.columns && (tab === "threads" || tab === "pullRequests" || tab === "issues")
-      ? detailRoute(state, tab, selections, options.check, options.seedPullRequest)
+    options.columns && (list === "threads" || list === "pullRequests" || list === "issues")
+      ? detailRoute(state, list, selections, options.check, options.seedPullRequest)
       : undefined;
   const routes = [keyed(home), ...(detail ? [keyedPage(detail)] : []), ...overlays];
   return { ...state, index: routes.length - 1, routes };

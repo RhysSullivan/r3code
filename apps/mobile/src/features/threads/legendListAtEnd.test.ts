@@ -8,7 +8,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   THREAD_FEED_MAINTAIN_SCROLL_AT_END,
   THREAD_FEED_MAINTAIN_SCROLL_AT_END_THRESHOLD,
-} from "./threadFeedEndFollow";
+} from "@t3tools/client-runtime/thread-viewport";
 
 const require = NodeModule.createRequire(import.meta.url);
 

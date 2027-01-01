@@ -44,6 +44,38 @@ vi.mock("@react-navigation/native", () => ({
 }));
 vi.mock("@effect/atom-react", () => ({ useAtomValue: () => null }));
 vi.mock("@clerk/expo", () => ({ useAuth: () => ({ isLoaded: false, isSignedIn: false }) }));
+vi.mock("expo-constants", () => ({
+  default: {
+    expoConfig: {
+      extra: {
+        personalPairing: JSON.stringify({
+          mac: "100.111.1.1",
+          environments: ["one", "two", "three"].map((id) => ({
+            id,
+            label: id,
+            url: "https://" + id + ".sample.ts.net",
+          })),
+        }),
+      },
+    },
+  },
+}));
+vi.mock("../../lib/uuid", () => ({ uuidv4: () => "12345678-abcd" }));
+vi.mock("../../components/ui/Button", () => ({
+  Button: ({
+    label,
+    loading,
+    onPress,
+  }: {
+    label: string;
+    loading: boolean;
+    onPress: () => void;
+  }) => (
+    <button disabled={loading} onClick={onPress}>
+      {label}
+    </button>
+  ),
+}));
 vi.mock("expo-camera", () => ({
   CameraView: () => null,
   useCameraPermissions: () => [null, vi.fn()],
@@ -170,5 +202,53 @@ it("splits a pasted pairing link and preserves the code during address edits", (
     }
   } finally {
     act(() => root.unmount());
+  }
+});
+
+it("requires a tap, shows the approval code and finishes only after all direct pairings", async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  vi.stubGlobal("__DEV__", false);
+  const url = "http://100.111.1.1:47373/pair";
+  const response = Promise.withResolvers<{
+    ok: boolean;
+    url: string;
+    text: () => Promise<string>;
+  }>();
+  const fetchApproval = vi.fn(() => response.promise);
+  vi.stubGlobal("fetch", fetchApproval);
+  harness.connectPress.mockResolvedValue({ ok: true });
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    act(() => root.render(<ConnectionsNewRouteScreen route={{ params: undefined }} />));
+    const submit = Array.from(container.querySelectorAll("button")).find(
+      (item) => item.textContent === "Connect all",
+    )!;
+    expect(fetchApproval).not.toHaveBeenCalled();
+    act(() => {
+      submit.click();
+      submit.click();
+    });
+    expect(fetchApproval).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("12345678");
+    expect(harness.connectPress).not.toHaveBeenCalled();
+    await act(async () => {
+      response.resolve({
+        ok: true,
+        url,
+        text: async () =>
+          JSON.stringify({
+            challenge: "12345678",
+            pairings: ["three", "one", "two"].map((id) => ({ id, credential: "fixture-" + id })),
+          }),
+      });
+    });
+    expect(harness.connectPress.mock.calls).toEqual(
+      ["one", "two", "three"].map((id) => [`https://${id}.sample.ts.net/#token=fixture-${id}`, id]),
+    );
+    expect(harness.leaveSettingsPage).toHaveBeenCalledTimes(1);
+  } finally {
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
   }
 });

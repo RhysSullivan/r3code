@@ -17,7 +17,7 @@ import {
   sortInboxThreadsByReturn,
   sortWorkingThreadsBySend,
 } from "@t3tools/client-runtime/state/thread-inbox";
-import { msg, T, useGT, useMessages, plural, part } from "gt-react-native";
+import { msg, T, useGT, useMessages } from "gt-react-native";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Animated, Modal, Pressable, useWindowDimensions, View } from "react-native";
 import { Gesture, GestureDetector, GestureHandlerRootView } from "react-native-gesture-handler";
@@ -37,11 +37,7 @@ import {
   useLiveThreadRows,
 } from "../../state/threads";
 import { sortSettledThreads } from "@t3tools/client-runtime/state/thread-sort";
-import {
-  showMoreOlderSettled,
-  useOlderSettledShelf,
-  useOlderSettledShelfGrowth,
-} from "../../state/olderSettledShelf";
+import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../../state/olderSettledShelf";
 import {
   pendingThreadOrderAtom,
   threadDropBusyAtom,
@@ -56,6 +52,7 @@ import {
 } from "./threadOrder";
 import { useThreadListNow } from "./use-thread-list-now";
 import { useThreadListShelfPreferences } from "./use-thread-list-shelf-preferences";
+import { useThreadsBesideProjects } from "../topicProjects/useTopicProjects";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 
 const keyOf = (thread: EnvironmentThreadShell) => scopedThreadKey(thread.environmentId, thread.id);
@@ -197,6 +194,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     fontScale,
   });
   const threads = useAtomValue(steadyNavigationThreadShellsAtom);
+  const threadsBesideProjects = useThreadsBesideProjects(threads);
   const configs = useAtomValue(environmentServerConfigsAtom);
   const listEnvironments = useAtomValue(threadListEnvironmentsAtom);
   const queuedThreadKeys = useAtomValue(queuedThreadKeysAtom);
@@ -216,7 +214,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     expanded: expanded.settled,
     visibleCount: settledVisibleCount,
   });
-  const sections = useMemo(() => {
+  const ordered = useMemo(() => {
     const shared = {
       threads,
       now,
@@ -229,9 +227,18 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     const followers = partitionThreadList({ threads, now, queuedThreadKeys }).pinnedThreads.filter(
       (thread) => thread.pinnedAt == null,
     );
+    return { pinned, active, followers };
+  }, [threads, now, queuedThreadKeys, pendingOrder]);
+  const sections = useMemo(() => {
+    // Keep projects' main chats out of arrangement shelves without mutating planner order.
+    const listedKeys = new Set(threadsBesideProjects.map(keyOf));
+    const listed = (thread: EnvironmentThreadShell) => listedKeys.has(keyOf(thread));
+    const pinned = ordered.pinned.filter(listed);
+    const active = ordered.active.filter(listed);
+    const followers = ordered.followers.filter(listed);
     const visible = new Set([...pinned, ...active, ...followers].map(keyOf));
     const parked = threads.filter(
-      (thread) => thread.archivedAt === null && !visible.has(keyOf(thread)),
+      (thread) => thread.archivedAt === null && !visible.has(keyOf(thread)) && listed(thread),
     );
     return {
       pinned: adjacentGroupMembers([...pinned, ...followers]),
@@ -245,7 +252,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
       snoozed: parked.filter((thread) => effectiveSnoozed(thread, { now })),
       settled: sortSettledThreads(parked.filter((thread) => !effectiveSnoozed(thread, { now }))),
     };
-  }, [threads, now, queuedThreadKeys, pendingOrder, workingShelfEnabled, boringSidebarEnabled]);
+  }, [threads, threadsBesideProjects, now, ordered, workingShelfEnabled, boringSidebarEnabled]);
   const listedSettled = sections.settled.filter(olderSettledShelf.isListed);
   const olderSettledFailed = useOlderSettledShelfGrowth(olderSettledShelf, listedSettled);
   const visibleSettled = listedSettled.slice(0, settledVisibleCount);
@@ -254,7 +261,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
   const planners = useMemo(() => {
     const planner = (section: "pinned" | "active") =>
       createThreadMovePlanner({
-        ordered: section === "pinned" ? sections.arrangeablePinned : sections.active,
+        ordered: ordered[section],
         allThreads: threads,
         section,
         reorderableEnvironmentIds:
@@ -265,7 +272,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
               : listEnvironments.activeReorderEnvironmentIds,
       });
     return { pinned: planner("pinned"), active: planner("active") };
-  }, [sections, threads, listEnvironments, activeAutoSorted]);
+  }, [ordered, threads, listEnvironments, activeAutoSorted]);
   const rows = useMemo(() => {
     const result: Row[] = [];
     let offset = 0;
@@ -300,6 +307,15 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
     frame.current = null;
     drag.current = null;
     setPreview(null);
+    // The list does not report its end again after a drag that passed it.
+    const tail = rows.at(-1);
+    const { height, offset } = geometry.current;
+    if (tail && tail.offset + tail.height - offset - height < height / 2) loadMoreSettled();
+  }
+  function loadMoreSettled() {
+    // New rows would cancel a drag, so it loads nothing until the drop.
+    if (expanded.settled && drag.current === null)
+      setSettledVisibleCount(visibleSettled.length + THREAD_LIST_SETTLED_PAGE_COUNT);
   }
   const orderVersion = rows
     .map(
@@ -517,6 +533,8 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                     armAutoscroll();
                   }}
                   scrollEventThrottle={16}
+                  onEndReached={loadMoreSettled}
+                  onEndReachedThreshold={0.5}
                   getFixedItemSize={(row) => row.height}
                   renderItem={({ item }) => {
                     const thread = item.thread;
@@ -634,28 +652,16 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                           </>
                         ) : item.more ? (
                           <Pressable
-                            disabled={olderSettledShelf.loading}
+                            disabled={olderSettledShelf.loading || !olderSettledFailed}
                             className="flex-1 justify-center self-stretch"
-                            onPress={() =>
-                              showMoreOlderSettled(olderSettledShelf, olderSettledFailed, () =>
-                                setSettledVisibleCount(
-                                  (count) => count + THREAD_LIST_SETTLED_PAGE_COUNT,
-                                ),
-                              )
-                            }
+                            onPress={olderSettledShelf.retry}
                           >
                             <Text className="text-sm text-foreground-muted">
                               {olderSettledShelf.loading
                                 ? gt({ context: "older threads are loading" })`Loading`
                                 : olderSettledFailed
                                   ? gt`Could not load older threads. Retry`
-                                  : gt`${plural(
-                                      { count: settledCount - visibleSettled.length },
-                                      {
-                                        one: part`Show more (${{ count: settledCount - visibleSettled.length }} settled hidden)`,
-                                        other: part`Show more (${{ count: settledCount - visibleSettled.length }} settled hidden)`,
-                                      },
-                                    )}`}
+                                  : null}
                             </Text>
                           </Pressable>
                         ) : (

@@ -1,7 +1,7 @@
 import { usageLimitsShowUsedAtom } from "../../state/preferences";
 import { environmentIdsKey, resetCreditFailureText } from "@t3tools/client-runtime/state/usage";
 import * as Dialog from "../../components/ui/Dialog";
-import { RegistryContext, useAtomMount, useAtomValue } from "@effect/atom-react";
+import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
 import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -22,10 +22,10 @@ import {
 } from "@t3tools/shared/usageLimits";
 import { formatDuration, limitsNotice, resetCreditChoices } from "@t3tools/shared/usageLimitsCopy";
 import { msg, T, useGT, useMessages, Var } from "gt-react-native";
-import { type ReactNode, use, useContext, useRef, useState } from "react";
+import { type ReactNode, use, useRef, useState } from "react";
 import * as Atom from "effect/reactivity/Atom";
 import { Pressable, View } from "react-native";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { ProviderIcon } from "../../components/ProviderIcon";
@@ -43,6 +43,7 @@ import {
   refreshEnvironmentLimits,
 } from "./usageLimitsRefresh";
 import { usageProviderKind, useProviderColors } from "./usageProviders";
+import { useSourceRegistry } from "../../native/useSourceRegistry";
 
 const PACE_LABEL = {
   ahead: msg("ahead of pace"),
@@ -237,7 +238,7 @@ export function AccountLimits(props: {
         <Pressable
           accessibilityRole="link"
           className="min-h-11 justify-center"
-          onPress={() => void tryOpenExternalUrl(externalUsage.url)}
+          onPress={() => void openExternalLink(externalUsage.url)}
         >
           <Text className="text-sm font-t3-medium text-primary-text">
             <T>Manage usage</T>
@@ -343,7 +344,7 @@ export function useRefreshLimits(
   selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null = null,
   active = false,
 ) {
-  const registry = useContext(RegistryContext);
+  const registry = useSourceRegistry();
   // A retained Usage tab stays mounted while another tab is shown; it holds still until shown.
   const tabActive = use(NativeWorkspaceTabActivityContext)?.active ?? true;
   const presentations = useAtomValueWhileVisible(

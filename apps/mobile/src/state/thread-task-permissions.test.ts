@@ -195,7 +195,6 @@ vi.mock("./threads", async () => {
   return {
     environmentThreadDetails: {
       queueWorkflowAtom: () => Atom.make(null),
-      checkpointSummariesAtom: () => Atom.make([]),
       sequenceAtom: () => Atom.make(0),
       pendingRequestsAtom: () => Atom.make(state.pendingRequests),
     },

@@ -1,3 +1,9 @@
+import { referencedComposerContext } from "@t3tools/client-runtime/state/queued-message";
+export {
+  referencedComposerContext,
+  uploadedComposerContext,
+  serializeComposerMessageForServer,
+} from "@t3tools/client-runtime/state/queued-message";
 import {
   collectComposerModelMentions,
   type ComposerModelMentionOccurrence,
@@ -10,10 +16,9 @@ import { type M, mSource, msg } from "gt-react-native";
 import {
   assistantCitationLabel,
   collectAssistantCitations,
-  expandAssistantCitationsForProvider,
 } from "@t3tools/shared/assistantCitations";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
+export { assistantCitationDraftWithinLimit } from "@t3tools/client-runtime/state/reply-text";
 import {
   COMPOSER_CONTEXT_MAX_RECORDS,
   ComposerContextId,
@@ -24,9 +29,7 @@ import {
 import type { ServerProviderSkill } from "@t3tools/contracts/server";
 import * as Schema from "effect/Schema";
 import {
-  ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
   collectComposerContextReferences,
-  isImageReferencesOnly,
   sanitizeComposerContextLabel,
 } from "@t3tools/shared/composerContextReferences";
 import {
@@ -41,13 +44,6 @@ export { reidentifyComposerContext } from "@t3tools/shared/composerContextRefere
 
 const isMessageContext = Schema.is(OrchestrationMessageContext);
 const decodeMessageContext = Schema.decodeUnknownOption(OrchestrationMessageContext);
-
-export function assistantCitationDraftWithinLimit(text: string): boolean {
-  return (
-    text.length <= PROVIDER_SEND_TURN_MAX_INPUT_CHARS &&
-    expandAssistantCitationsForProvider(text).length <= PROVIDER_SEND_TURN_MAX_INPUT_CHARS
-  );
-}
 
 export function composerContextSendBlockReason(
   context?: OrchestrationMessageContext,
@@ -207,50 +203,4 @@ export function composerContextEditorTokens(
       end: ref.end,
     })),
   ].sort((a, b) => a.start - b.start);
-}
-
-export function referencedComposerContext(text: string, context?: OrchestrationMessageContext) {
-  if (!context) return undefined;
-  const ids = new Set(collectComposerContextReferences(text).map((ref) => ref.contextId));
-  for (const record of context.records) {
-    if (
-      ids.has(record.contextId) &&
-      record.kind === "preview-annotation" &&
-      "screenshotContextId" in record &&
-      record.screenshotContextId
-    ) {
-      ids.add(record.screenshotContextId);
-    }
-  }
-  const records = context.records.filter((record) => ids.has(record.contextId));
-  if (records.length === 0) return undefined;
-  return records.length === context.records.length ? context : { version: 1 as const, records };
-}
-
-/** Uploads change attachment ids; keep context bindings attached to the same ordered file. */
-export function uploadedComposerContext(
-  context: OrchestrationMessageContext | undefined,
-  drafts: readonly { readonly id: string }[],
-  uploaded: readonly { readonly id?: string }[],
-): OrchestrationMessageContext | undefined {
-  if (!context) return undefined;
-  const ids = new Map(drafts.map((draft, index) => [draft.id, uploaded[index]?.id]));
-  return {
-    version: 1,
-    records: context.records.map((record) =>
-      "attachmentId" in record
-        ? { ...record, attachmentId: ids.get(record.attachmentId) ?? record.attachmentId }
-        : record,
-    ),
-  };
-}
-
-export function serializeComposerMessageForServer(
-  composerText: string,
-  context: OrchestrationMessageContext | undefined,
-): { text: string; context?: OrchestrationMessageContext } {
-  const text = isImageReferencesOnly(composerText)
-    ? ATTACHMENT_ONLY_BOOTSTRAP_PROMPT
-    : composerText;
-  return { text, ...(context ? { context } : {}) };
 }

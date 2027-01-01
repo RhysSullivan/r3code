@@ -21,7 +21,7 @@ import {
   resolveModelPreferences,
 } from "@t3tools/shared/serverSettings";
 import type { LegendListRenderItemProps } from "@legendapp/list/react-native";
-import { RegistryContext, useAtomMount, useAtomValue } from "@effect/atom-react";
+import { useAtomMount, useAtomValue } from "@effect/atom-react";
 import { AnimatedLegendList } from "@legendapp/list/reanimated";
 import {
   getProviderOptionCurrentLabel,
@@ -127,6 +127,8 @@ import {
 } from "./thread-settings-sheet-state";
 import { formatProviderUpdateRequiredNotice } from "@t3tools/client-runtime/providerUpdateRequiredModels";
 import type { MessageResolver } from "../../i18n/messages";
+import { SHOWS_OLDER_MODELS } from "@t3tools/client-runtime/provider-models";
+import { useSourceRegistry } from "../../native/useSourceRegistry";
 
 /** Keep measured size changes stable; let catalog mutations return underflowing filtered lists to the top. */
 const THREAD_SETTINGS_MAINTAIN_VISIBLE_CONTENT_POSITION = {
@@ -370,7 +372,7 @@ function ThreadSettingsSessionProvider(
 ) {
   const gt = useGT();
   const messages = useMessages();
-  const registry = use(RegistryContext);
+  const registry = useSourceRegistry();
   const preferences = useAtomValue(mobilePreferencesAtom);
   const configs = useAtomValue(environmentServerConfigsAtom);
   const environmentConfig = props.environmentId ? configs.get(props.environmentId) : undefined;
@@ -872,7 +874,7 @@ function buildThreadSettingsCatalogItems(
     if (!searching) {
       items.push({ kind: "header", key: `header:${group.providerKey}`, group });
       const key = `legacy:${group.providerKey}`;
-      const expanded = session.providerExpansionOverrides.has(key);
+      const expanded = SHOWS_OLDER_MODELS || session.providerExpansionOverrides.has(key);
       const models = group.models.filter(isCatalogModelVisible);
       const isOlder = (model: ModelOption) =>
         model.isLegacy && !session.favoriteKeys.has(model.key);
@@ -882,7 +884,7 @@ function buildThreadSettingsCatalogItems(
         ...older.filter((model) => expanded || session.isApplied(model)),
       ];
       items.push(...(subProviderCatalogItems(session, group, visible) ?? modelItems(visible)));
-      if (older.some((model) => !session.isApplied(model))) {
+      if (!SHOWS_OLDER_MODELS && older.some((model) => !session.isApplied(model))) {
         items.push({ kind: "legacy", key, expanded });
       }
     }
@@ -1136,7 +1138,7 @@ function ThreadSettingsMainContent(props: {
     reportFailure: false,
   });
   const refreshProviderCatalog = createProviderCatalogRefreshRunner(refreshProvidersCommand);
-  const registry = use(RegistryContext);
+  const registry = useSourceRegistry();
   const refreshModelCatalog = useEffectEvent(() => {
     const environmentId = session.environmentId;
     if (!environmentId) return;

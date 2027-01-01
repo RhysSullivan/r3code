@@ -171,6 +171,7 @@ export function start(configuration: PreviewStreamConfiguration) {
         maxWidth: cap.width,
         maxHeight: cap.height,
         interactive,
+        userHold: configuration.userHold,
       },
       {
         onFrame: (jpeg) => painter.paint(jpeg),

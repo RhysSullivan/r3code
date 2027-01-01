@@ -1,11 +1,12 @@
+import { useIsScreenShown } from "../native/useIsScreenShown";
 import { loneVideoFrame } from "@t3tools/client-runtime/lone-video-frame";
 import { useEvent } from "expo";
 import { type VideoPlayer, useVideoPlayer, VideoView } from "expo-video";
-import { useIsFocused } from "@react-navigation/native";
 import { T, useGT } from "gt-react-native";
 import {
   useEffect,
   useEffectEvent,
+  useId,
   useImperativeHandle,
   useLayoutEffect,
   useRef,
@@ -18,11 +19,11 @@ import { AppText } from "./ui/AppText";
 import { SymbolView } from "./ui/AppSymbol";
 import { VideoThumbnailImage } from "./VideoThumbnailImage";
 import { useMediaActions } from "../state/mediaActions";
-import { cn } from "../lib/cn";
 import { fitVideoFrame } from "../lib/videoFrameFit";
 import { cachedVideoThumbnail, loadVideoThumbnail } from "../lib/videoThumbnails";
 import { type MediaActionsSource } from "../lib/mediaActionsSource";
 import { useMediaVideoPlayback } from "../lib/useMediaVideoPlayback";
+import { PresentationSource } from "./ui/NativePresentation";
 import { MediaActionsMenu } from "./MediaActionsMenu";
 import { createAudioPlaybackSession } from "../lib/audioSession";
 
@@ -164,6 +165,8 @@ interface MediaVideoPlayerProps {
   readonly uri: string | null;
   readonly resolvePlaybackUri?: () => Promise<string | null>;
   readonly name: string;
+  /** For a clip with its name written under it. A screen reader still gets it. */
+  readonly hidesName?: boolean;
   readonly thumbnailKey: string;
   readonly thumbnailVisible?: boolean;
   readonly visible?: boolean;
@@ -332,7 +335,7 @@ function VideoActionBar(props: {
 function MediaVideoPlayerContent(props: MediaVideoPlayerProps) {
   const gt = useGT();
   const mediaActions = useMediaActions(props.actionsSource);
-  const isFocused = useIsFocused();
+  const isFocused = useIsScreenShown();
   const [playbackUri, setPlaybackUri] = useState<string | null>(props.expanded ? props.uri : null);
   // Keep an opened player mounted while signing or reconnecting temporarily has no usable URL.
   if (playbackUri === null && props.expanded && props.uri !== null) setPlaybackUri(props.uri);
@@ -375,11 +378,22 @@ function MediaVideoPlayerContent(props: MediaVideoPlayerProps) {
         })
       : null;
 
+  const sourceIdentifier = useId();
+  const draggable = props.uri !== null && !props.unavailable;
   const frame = (
-    <View
-      collapsable={false}
-      className={cn("overflow-hidden rounded-[10px]", (!loneFrame || playbackUri) && "bg-black")}
+    <PresentationSource
+      identifier={props.actionsSource?.sourceIdentifier ?? sourceIdentifier}
+      dragMedia={
+        draggable
+          ? {
+              uri: props.uri,
+              name: props.actionsSource?.name ?? props.name,
+              mimeType: props.actionsSource?.mimeType ?? "video/*",
+            }
+          : undefined
+      }
       style={[
+        { overflow: "hidden", borderRadius: props.borderRadius ?? 10, backgroundColor: "black" },
         props.expanded
           ? { flex: 1 }
           : loneFrame
@@ -388,77 +402,87 @@ function MediaVideoPlayerContent(props: MediaVideoPlayerProps) {
         props.borderRadius === undefined ? null : { borderRadius: props.borderRadius },
       ]}
     >
-      {playbackUri ? (
-        <LoadedMediaVideo
-          playerRef={props.playerRef ?? mediaActions.setVideoPlayer}
-          uri={props.uri ?? playbackUri}
-          resolvePlaybackUri={props.resolvePlaybackUri}
-          playRequested={!props.expanded || props.autoPlay === true}
-          paused={(props.paused ?? false) || mediaActions.sharing}
-          visible={props.visible ?? true}
-          onPlaybackStart={props.onPlaybackStart}
-        />
-      ) : (
-        <MediaActionsMenu media={mediaActions} inModal={props.expanded} style={{ flex: 1 }}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={
-              props.unavailable
-                ? `${props.name}. ${unavailableText}`
-                : gt`Play ${{ name: props.name }}`
-            }
-            accessibilityHint={
-              mediaActions.actions.length > 0 ? gt`Touch and hold for media actions` : undefined
-            }
-            accessibilityState={{ disabled: props.uri === null || props.unavailable === true }}
-            // Stays pressable so the long-press menu still opens on a failed or unsigned tile.
-            onPress={() => {
-              if (props.uri !== null && !props.unavailable) {
-                props.onPlaybackStart?.();
-                setPlaybackUri(props.uri);
-              }
-            }}
-            className="flex-1 items-center justify-center px-4"
+      <View collapsable={false} style={{ flex: 1 }}>
+        {playbackUri ? (
+          <LoadedMediaVideo
+            playerRef={props.playerRef ?? mediaActions.setVideoPlayer}
+            uri={props.uri ?? playbackUri}
+            resolvePlaybackUri={props.resolvePlaybackUri}
+            playRequested={!props.expanded || props.autoPlay === true}
+            paused={(props.paused ?? false) || mediaActions.sharing}
+            visible={props.visible ?? true}
+            onPlaybackStart={props.onPlaybackStart}
+          />
+        ) : (
+          <MediaActionsMenu
+            media={mediaActions}
+            dragActions={draggable ? "bar" : undefined}
+            inModal={props.expanded}
+            style={{ flex: 1 }}
           >
-            {!props.unavailable ? (
-              <View className="absolute" style={loneFrame?.picture ?? StyleSheet.absoluteFill}>
-                <VideoThumbnailImage
-                  cacheKey={props.thumbnailKey}
-                  source={props.thumbnailVisible === false ? null : props.uri}
-                  contentFit="contain"
-                />
-              </View>
-            ) : null}
-            {props.unavailable ? (
-              <AppText className="text-center text-sm text-white/80">{unavailableText}</AppText>
-            ) : props.uri === null ? (
-              <AppActivityIndicator color="#ffffff" accessibilityLabel={gt`Loading video`} />
-            ) : (
-              <View className="size-12 items-center justify-center rounded-full bg-black/60">
-                <SymbolView name="play" size={28} tintColor="#ffffff" type="monochrome" />
-              </View>
-            )}
-            {props.uri !== null &&
-            !props.unavailable &&
-            (!loneFrame || loneFrame.height >= NAMED_VIDEO_MIN_HEIGHT) ? (
-              <AppText
-                className="absolute right-2 bottom-2 max-w-[75%] rounded bg-black/60 px-2 py-1 text-right text-xs text-white"
-                numberOfLines={1}
-              >
-                {props.name}
-              </AppText>
-            ) : null}
-          </Pressable>
-        </MediaActionsMenu>
-      )}
-      {lone ? (
-        <View
-          pointerEvents="none"
-          className="absolute inset-0 border border-border"
-          style={{ borderRadius: props.borderRadius }}
-        />
-      ) : null}
-    </View>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={
+                props.unavailable
+                  ? `${props.name}. ${unavailableText}`
+                  : gt`Play ${{ name: props.name }}`
+              }
+              accessibilityHint={
+                mediaActions.actions.length > 0 && (!draggable || Platform.OS !== "ios")
+                  ? gt`Touch and hold for media actions`
+                  : undefined
+              }
+              accessibilityState={{ disabled: props.uri === null || props.unavailable === true }}
+              // Stays pressable so the long-press menu still opens on a failed or unsigned tile.
+              onPress={() => {
+                if (props.uri !== null && !props.unavailable) {
+                  props.onPlaybackStart?.();
+                  setPlaybackUri(props.uri);
+                }
+              }}
+              className="flex-1 items-center justify-center px-4"
+            >
+              {!props.unavailable ? (
+                <View className="absolute" style={loneFrame?.picture ?? StyleSheet.absoluteFill}>
+                  <VideoThumbnailImage
+                    cacheKey={props.thumbnailKey}
+                    source={props.thumbnailVisible === false ? null : props.uri}
+                    contentFit="contain"
+                  />
+                </View>
+              ) : null}
+              {props.unavailable ? (
+                <AppText className="text-center text-sm text-white/80">{unavailableText}</AppText>
+              ) : props.uri === null ? (
+                <AppActivityIndicator color="#ffffff" accessibilityLabel={gt`Loading video`} />
+              ) : (
+                <View className="size-12 items-center justify-center rounded-full bg-black/60">
+                  <SymbolView name="play" size={28} tintColor="#ffffff" type="monochrome" />
+                </View>
+              )}
+              {props.uri !== null &&
+              !props.unavailable &&
+              !props.hidesName &&
+              (!loneFrame || loneFrame.height >= NAMED_VIDEO_MIN_HEIGHT) ? (
+                <AppText
+                  className="absolute right-2 bottom-2 max-w-[75%] rounded bg-black/60 px-2 py-1 text-right text-xs text-white"
+                  numberOfLines={1}
+                >
+                  {props.name}
+                </AppText>
+              ) : null}
+            </Pressable>
+          </MediaActionsMenu>
+        )}
+        {lone ? (
+          <View
+            pointerEvents="none"
+            className="absolute inset-0 border border-border"
+            style={{ borderRadius: props.borderRadius }}
+          />
+        ) : null}
+      </View>
+    </PresentationSource>
   );
   const showActionBar = !props.expanded && mediaActions.actions.length > 0;
   const actionBar = showActionBar ? (

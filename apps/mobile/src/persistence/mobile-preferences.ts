@@ -1,3 +1,5 @@
+import { ProjectListPreference } from "@t3tools/client-runtime/project-list";
+import { HOME_SECTIONS, type HomeSection } from "@t3tools/client-runtime/home-sections";
 import { ThreadSwipePreferences } from "@t3tools/client-runtime/state/thread-list";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { IssueInvolvement, IssueListSort, IssueListState } from "@t3tools/contracts/issue";
@@ -70,12 +72,6 @@ const isIssueSavedView = Schema.is(IssueSavedView);
 const isHostPressureDismissal = Schema.is(HostPressureDismissal);
 const isReviewPromptHistory = Schema.is(ReviewPromptHistory);
 
-const ThreadListFilters = Schema.Struct({
-  environmentId: Schema.NullOr(EnvironmentId),
-  projectKey: Schema.NullOr(Schema.String),
-});
-export type ThreadListFilters = typeof ThreadListFilters.Type;
-
 const PullRequestListPreferences = Schema.Struct({
   environmentId: Schema.NullOr(Schema.String),
   controls: Schema.Record(Schema.String, PullRequestListControls),
@@ -128,7 +124,6 @@ const PullRequestActivityVisibility = Schema.Struct({
 });
 export type PullRequestActivityVisibility = typeof PullRequestActivityVisibility.Type;
 
-const isThreadListFilters = Schema.is(ThreadListFilters);
 const isPullRequestActivityVisibility = Schema.is(PullRequestActivityVisibility);
 const isWorkspaceSelections = Schema.is(WorkspaceSelections);
 const isPullRequestListPreferences = Schema.is(PullRequestListPreferences);
@@ -137,9 +132,12 @@ const ThreadProject = Schema.Struct({
   projectId: Schema.NonEmptyString,
 });
 const isThreadProject = Schema.is(ThreadProject);
+const isProjectListPreference = Schema.is(ProjectListPreference);
 
 export interface Preferences {
   readonly readAloud?: ReadAloudSettings;
+  /** The section the app was left on, which it opens on again. */
+  readonly navigationTab?: string;
   readonly navigationTabOrder?: readonly string[];
   readonly hiddenNavigationTabs?: readonly string[];
   /** Whether pull requests or issues last held the tab bar slot they share. */
@@ -215,7 +213,7 @@ export interface Preferences {
   readonly foldBackgroundUpdates?: boolean;
   /** Set once the Labs page's experimental-features notice is dismissed. */
   readonly labsWarningAccepted?: boolean;
-  /** The kind of question the Workflows tab's Needs you list was last narrowed to. */
+  /** The kind of question the Workflows tab's Questions list was last narrowed to. */
   readonly workflowQuestionKind?: string;
   readonly useLastProjectForNewThreads?: boolean;
   readonly lastThreadProject?: typeof ThreadProject.Type;
@@ -223,13 +221,19 @@ export interface Preferences {
     readonly provider: ProviderInstanceId;
     readonly model: string;
   }>;
-  readonly threadListSettledShelfExpanded?: boolean;
-  readonly threadListSnoozedShelfExpanded?: boolean;
+  /** Set once the user hides the sidebar beside a chat, until they show it again. */
+  readonly sidebarHidden?: boolean;
+  /** The parts of Home that are folded away in the sidebar. */
+  readonly foldedHomeSections?: readonly HomeSection[];
+  /** Slugs of projects that hide the ones under them. */
+  readonly foldedTopicProjects?: readonly string[];
+  readonly projectList?: ProjectListPreference;
   readonly threadListWorkingShelfExpanded?: boolean;
   readonly threadListCollapsedProjectFolders?: readonly string[];
   /** Thread groups collapsed or expanded away from how their section starts. */
   readonly threadListToggledGroups?: readonly string[];
-  readonly threadListFilters?: ThreadListFilters;
+  /** When the user last had the newest of Activity on this device's screen. */
+  readonly activityMentionsLookedAt?: string;
   readonly threadSearchHistory?: ReadonlyArray<string>;
   readonly pullRequestListFilters?: PullRequestListPreferences;
   readonly workspaceSelections?: WorkspaceSelections;
@@ -290,6 +294,7 @@ const isPullRequestMergeMethod = Schema.is(PullRequestMergeMethod);
 function sanitizePreferences(parsed: Preferences): Preferences {
   const preferences: {
     readAloud?: ReadAloudSettings;
+    navigationTab?: string;
     navigationTabOrder?: readonly string[];
     hiddenNavigationTabs?: readonly string[];
     sharedSlotTab?: "pullRequests" | "issues";
@@ -352,12 +357,14 @@ function sanitizePreferences(parsed: Preferences): Preferences {
     useLastProjectForNewThreads?: boolean;
     lastThreadProject?: typeof ThreadProject.Type;
     modelFavorites?: Preferences["modelFavorites"];
-    threadListSettledShelfExpanded?: boolean;
-    threadListSnoozedShelfExpanded?: boolean;
+    projectList?: ProjectListPreference;
+    sidebarHidden?: boolean;
+    foldedHomeSections?: readonly HomeSection[];
+    foldedTopicProjects?: readonly string[];
     threadListWorkingShelfExpanded?: boolean;
     threadListCollapsedProjectFolders?: readonly string[];
     threadListToggledGroups?: readonly string[];
-    threadListFilters?: ThreadListFilters;
+    activityMentionsLookedAt?: string;
     threadSearchHistory?: ReadonlyArray<string>;
     pullRequestListFilters?: PullRequestListPreferences;
     workspaceSelections?: WorkspaceSelections;
@@ -378,6 +385,8 @@ function sanitizePreferences(parsed: Preferences): Preferences {
       (tab): tab is string => typeof tab === "string",
     );
   }
+
+  if (typeof parsed.navigationTab === "string") preferences.navigationTab = parsed.navigationTab;
 
   if (parsed.sharedSlotTab === "pullRequests" || parsed.sharedSlotTab === "issues") {
     preferences.sharedSlotTab = parsed.sharedSlotTab;
@@ -499,8 +508,7 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   }
   if (
     parsed.reviewDefaultSection === "branch-range" ||
-    parsed.reviewDefaultSection === "working-tree" ||
-    parsed.reviewDefaultSection === "latest-turn"
+    parsed.reviewDefaultSection === "working-tree"
   ) {
     preferences.reviewDefaultSection = parsed.reviewDefaultSection;
   }
@@ -587,11 +595,18 @@ function sanitizePreferences(parsed: Preferences): Preferences {
         favorite.model.trim().length > 0,
     );
   }
-  if (typeof parsed.threadListSettledShelfExpanded === "boolean") {
-    preferences.threadListSettledShelfExpanded = parsed.threadListSettledShelfExpanded;
+  if (parsed.sidebarHidden === true) preferences.sidebarHidden = true;
+  if (Array.isArray(parsed.foldedHomeSections)) {
+    const folded: readonly unknown[] = parsed.foldedHomeSections;
+    preferences.foldedHomeSections = HOME_SECTIONS.filter((section) => folded.includes(section));
   }
-  if (typeof parsed.threadListSnoozedShelfExpanded === "boolean") {
-    preferences.threadListSnoozedShelfExpanded = parsed.threadListSnoozedShelfExpanded;
+  if (Array.isArray(parsed.foldedTopicProjects)) {
+    preferences.foldedTopicProjects = parsed.foldedTopicProjects.filter(
+      (slug): slug is string => typeof slug === "string",
+    );
+  }
+  if (isProjectListPreference(parsed.projectList)) {
+    preferences.projectList = parsed.projectList;
   }
   if (typeof parsed.threadListWorkingShelfExpanded === "boolean") {
     preferences.threadListWorkingShelfExpanded = parsed.threadListWorkingShelfExpanded;
@@ -607,8 +622,8 @@ function sanitizePreferences(parsed: Preferences): Preferences {
   if (Array.isArray(parsed.threadListToggledGroups)) {
     preferences.threadListToggledGroups = uniqueKeys(parsed.threadListToggledGroups);
   }
-  if (isThreadListFilters(parsed.threadListFilters)) {
-    preferences.threadListFilters = parsed.threadListFilters;
+  if (typeof parsed.activityMentionsLookedAt === "string") {
+    preferences.activityMentionsLookedAt = parsed.activityMentionsLookedAt;
   }
   if (Array.isArray(parsed.threadSearchHistory)) {
     preferences.threadSearchHistory = readSearchQueryHistory(parsed.threadSearchHistory);

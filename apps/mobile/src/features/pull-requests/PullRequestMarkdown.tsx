@@ -26,7 +26,7 @@ import {
 } from "@t3tools/client-runtime/source-control-clients";
 import { nativePullRequestMarkdown } from "./pullRequestAutolinks";
 
-import { tryOpenWebLink } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { useOpenPullRequest } from "../../native/useOpenPullRequest";
 import { SelectableMarkdownText } from "../../native/SelectableMarkdownText";
 import { useMarkdownPreviewStyles } from "../files/FileMarkdownPreview";
@@ -265,7 +265,7 @@ function PullRequestMarkdownContent(props: {
   const openPullRequest = useOpenPullRequest();
   const openLink = (href: string) => {
     const link = resolveRelativeArtifactLink(href, props.artifactUrl);
-    if (link) void tryOpenWebLink(link, "pull-request");
+    if (link) void openExternalLink(link, "pull-request");
     else void openPullRequest(resolveMediaUrl(href));
   };
   const [preview, setPreview] = useState<FilePreviewSource | null>(null);

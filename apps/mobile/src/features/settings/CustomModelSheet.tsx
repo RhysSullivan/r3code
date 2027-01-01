@@ -167,7 +167,6 @@ export function CustomModelSheet(props: {
             searchLabel={gt`Search models`}
             placeholder={gt`Search models`}
             empty={gt`No models match.`}
-            showAllLabel={(count) => gt`Show all ${{ count }} models`}
             onChange={({ model }) => {
               change((current) => withCopiedOptions(current, model, driver));
               setCopying(false);

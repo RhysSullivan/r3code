@@ -12,7 +12,7 @@ import { projectEnvironment } from "../../state/projects";
 import { isVideoPreviewFile } from "./filePath";
 import { prepareSourceFileDocument } from "./source-file-document";
 import { sourceHighlightAtom } from "./sourceHighlightingState";
-import type { HighlightScheme } from "../../lib/highlights";
+import type { HighlightScheme } from "@t3tools/client-runtime/work-log/code-highlighter";
 
 const inFlightPreloads = new Map<string, Promise<void>>();
 const MAX_HIGHLIGHT_PRELOAD_CHARACTERS = 256 * 1024;

@@ -1,111 +1,140 @@
-import { selectedNavigationTab, visibleNavigationTabs } from "./navigation-tab-order";
-import { requireNativeView } from "expo";
 import { useGT, useMessages } from "gt-react-native";
-import { View, useWindowDimensions, type NativeSyntheticEvent, type ViewProps } from "react-native";
-import { useControlTheme } from "../../../components/ui/useControlTheme";
+import { Pressable, View, useWindowDimensions } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+
+import { SymbolView } from "../../../components/ui/AppSymbol";
+import { GlassSurface } from "../../../components/ui/GlassSurface";
+import { cn } from "../../../lib/cn";
 import { nativeSidebarColumnWidth } from "../../../lib/layout";
 import { useDeviceType } from "../../../native/native-layout-metrics";
-import {
-  WORKSPACE_TAB_LABELS,
-  useNavigationTabOrder,
-  useHiddenNavigationTabs,
-} from "./navigation-tabs";
-import { useWorkspaceTabs } from "./WorkspaceTabsContext";
-import { useSelectWorkspaceTab } from "./useSelectWorkspaceTab";
-import { useFloatingWorkspaceTabs, useSidebarWorkspaceTabs } from "./useSystemWorkspaceTabBar";
-import { useWorkspaceCompose } from "./useWorkspaceCompose";
+import { useNavigationTabMarks } from "../../home/HomePageMarks";
 import { useAdaptiveWorkspaceLayout } from "../adaptive-workspace-context";
+import { selectedNavigationTab, visibleNavigationTabs } from "./navigation-tab-order";
+import {
+  NAVIGATION_TAB_ICONS,
+  SELECTED_NAVIGATION_TAB_ICONS,
+  WORKSPACE_TAB_LABELS,
+  useHiddenNavigationTabs,
+  useNavigationTabOrder,
+} from "./navigation-tabs";
+import { useSelectWorkspaceTab } from "./useSelectWorkspaceTab";
+import {
+  useFloatingWorkspaceTabs,
+  useShowsHomeSidebar,
+  useSidebarWorkspaceTabs,
+} from "./useSystemWorkspaceTabBar";
+import { useWorkspaceCompose } from "./useWorkspaceCompose";
+import { useWorkspaceTabs } from "./WorkspaceTabsContext";
 
-const NativeSidebarTabBar = requireNativeView<
-  ViewProps & {
-    tabs: readonly string[];
-    selectedTab: string;
-    tabLabels: Readonly<Record<string, string>>;
-    selectedColor: string;
-    appearance: string;
-    showsCompose: boolean;
-    composeLabel: string;
-    compact?: boolean;
-    onSelectionChange: (event: NativeSyntheticEvent<{ tab: string }>) => void;
-    onCompose: () => void;
-  }
->("T3NativeControls", "SidebarTabBar");
+/** As high as UIKit's own floating bar, and as far from the edges. */
+const BAR = { height: 62, edge: 21, gap: 10 };
 
 /**
- * The workspace tab bar wherever it's drawn. A sidebar column hosts it so it slides with the
- * column. A page uses that same width, or the whole window when the split is collapsed.
+ * The workspace tab bar where the system has none: on a page, or in the sidebar column, which it
+ * slides with. It is drawn here because the installed app's native bar only knows the sections it
+ * was built with.
  */
 export function WorkspaceTabDock(props: { readonly placement: "column" | "window" }) {
+  const gt = useGT();
+  const m = useMessages();
   const workspace = useWorkspaceTabs()!;
   const { layout } = useAdaptiveWorkspaceLayout();
   const deviceType = useDeviceType();
   const { width: windowWidth } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
   const order = useNavigationTabOrder();
   const hidden = useHiddenNavigationTabs();
   const tabs = [...visibleNavigationTabs(order, hidden), "settings" as const];
   const selectTab = useSelectWorkspaceTab();
-  const gt = useGT();
-  const m = useMessages();
-  const tabLabels = Object.fromEntries(
-    tabs.map((tab) => [tab, tab === "settings" ? gt`Settings` : m(WORKSPACE_TAB_LABELS[tab])]),
-  );
-  const { colors, colorScheme } = useControlTheme();
+  const isMarked = useNavigationTabMarks();
   const compose = useWorkspaceCompose();
-  // Floating tabs carry compose beside them, and keep its room when it's gone so the tabs hold still.
-  const compact = useFloatingWorkspaceTabs();
-  // A split view keeps compose in its sidebar, beside the tabs, and never in the detail column.
-  const sidebarPicker = useSidebarWorkspaceTabs() === "picker";
-  const sidebarCompose = sidebarPicker || (deviceType === "pad" && layout.usesSplitView);
-  const onCompose = compact || sidebarCompose ? compose?.onPress : undefined;
+  const isFloating = useFloatingWorkspaceTabs();
+  const sidebarTabs = useSidebarWorkspaceTabs();
+  const homeSidebar = useShowsHomeSidebar();
+  if (homeSidebar) return null;
+  // Floating tabs carry compose beside them, and a split view keeps it in its sidebar.
+  const showsCompose =
+    isFloating || sidebarTabs === "picker" || (deviceType === "pad" && layout.usesSplitView);
+  const selected = selectedNavigationTab(
+    order,
+    workspace.state.selectedTab,
+    workspace.settingsOpen,
+    hidden,
+  );
   const width =
     props.placement === "column"
       ? undefined
       : layout.usesSplitView
         ? nativeSidebarColumnWidth(layout)
         : windowWidth;
-  // UIKit loses accessible names when updating nil-titled items in place.
-  const tabBarKey = tabs.map((tab) => `${tab}=${tabLabels[tab]}`).join(":");
   return (
     <View
       pointerEvents="box-none"
+      className="absolute left-0 flex-row items-center"
       style={{
-        position: "absolute",
-        left: 0,
-        bottom: 0,
-        height: 128,
+        bottom: Math.max(insets.bottom - 13, BAR.edge),
+        gap: BAR.gap,
+        paddingHorizontal: BAR.edge,
         ...(width === undefined ? { right: 0 } : { width }),
       }}
     >
-      <NativeSidebarTabBar
-        key={tabBarKey}
-        tabs={tabs}
-        selectedTab={selectedNavigationTab(
-          order,
-          workspace.state.selectedTab,
-          workspace.settingsOpen,
-          hidden,
-        )}
-        tabLabels={tabLabels}
-        selectedColor={colors["--color-primary"]}
-        appearance={colorScheme}
-        showsCompose={onCompose !== undefined}
-        composeLabel={compose?.label ?? ""}
-        compact={compact}
-        onCompose={() => onCompose?.()}
-        onSelectionChange={({ nativeEvent }) => {
-          const tab = tabs.find((candidate) => candidate === nativeEvent.tab);
-          if (tab) selectTab(tab);
-        }}
-        // Keep the host stable while UIKit updates the bars' intrinsic size and safe area together.
-        style={{
-          position: "absolute",
-          bottom: 0,
-          left: compact ? 8 : 0,
-          maxWidth: layout.variant === "medium" && !sidebarCompose ? 280 : undefined,
-          right: compact ? 12 + (onCompose ? 0 : 64) : sidebarCompose && !onCompose ? 74 : 0,
-          height: 128,
-        }}
-      />
+      <GlassSurface
+        accessibilityRole="tablist"
+        className="min-w-0 flex-1 flex-row p-1"
+        style={{ height: BAR.height, borderRadius: BAR.height / 2 }}
+      >
+        {tabs.map((tab) => {
+          const isSelected = tab === selected;
+          const label = tab === "settings" ? gt`Settings` : m(WORKSPACE_TAB_LABELS[tab]);
+          const icon = tab === "settings" ? "gearshape" : NAVIGATION_TAB_ICONS[tab];
+          const selectedIcon = tab === "settings" ? undefined : SELECTED_NAVIGATION_TAB_ICONS[tab];
+          return (
+            <Pressable
+              key={tab}
+              testID={`workspace-tab-${tab}`}
+              accessibilityRole="tab"
+              accessibilityLabel={isMarked(tab) ? gt`${{ section: label }}, new` : label}
+              accessibilityState={{ selected: isSelected }}
+              className={cn(
+                "h-full flex-1 items-center justify-center rounded-full active:opacity-60",
+                isSelected && "bg-subtle-strong",
+              )}
+              onPress={() => selectTab(tab)}
+            >
+              <View>
+                <SymbolView
+                  name={(isSelected ? selectedIcon : undefined) ?? icon}
+                  size={24}
+                  tintColorClassName={isSelected ? "accent-primary" : "accent-foreground"}
+                  type="monochrome"
+                />
+                {isMarked(tab) ? (
+                  <View className="absolute -right-1.5 -top-1 size-2.5 rounded-full bg-primary" />
+                ) : null}
+              </View>
+            </Pressable>
+          );
+        })}
+      </GlassSurface>
+      {compose !== null && showsCompose ? (
+        <GlassSurface
+          style={{ height: BAR.height, width: BAR.height, borderRadius: BAR.height / 2 }}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={compose.label}
+            className="flex-1 items-center justify-center active:opacity-60"
+            onPress={compose.onPress}
+          >
+            <SymbolView
+              name="square.and.pencil"
+              size={23}
+              tintColorClassName="accent-foreground"
+              type="monochrome"
+            />
+          </Pressable>
+        </GlassSurface>
+      ) : null}
     </View>
   );
 }

@@ -140,7 +140,8 @@ export function AppBar(props: AppBarProps) {
     isDuoDevice(deviceType) &&
     props.onClose === undefined &&
     (props.actions?.length ?? 0) + trailingMenus.length > 1;
-  const inOverflow = (action: AppBarAction) => groupTrailing || action.overflowOnly === true;
+  const inOverflow = (action: AppBarAction) =>
+    action.overflowOnly === true || (groupTrailing && action.visibilityPriority !== "high");
   const actions = (props.actions ?? []).filter((action) => !inOverflow(action));
   const overflowItems = (props.actions ?? []).filter(inOverflow).map((action) => ({
     id: action.accessibilityLabel,

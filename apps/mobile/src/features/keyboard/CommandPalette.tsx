@@ -1,3 +1,10 @@
+import { showProjectChatEnd } from "../topicProjects/showProjectChatEnd";
+import { TopicProjectIcon } from "../topicProjects/TopicProjectIcon";
+import { topicProjectsAtom } from "../topicProjects/topicProjectsApi";
+import {
+  projectCoordinatorThreadKeys,
+  topicProjectIcon,
+} from "@t3tools/client-runtime/topic-projects";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import { useAtomValue } from "@effect/atom-react";
 import { uuidv4 } from "../../lib/uuid";
@@ -119,9 +126,34 @@ const ACTION_ICONS: Record<string, AppSymbolName> = {
   copyThreadReference: "link",
 };
 
-function itemIcon(item: CommandPaletteItem): AppSymbolName {
-  if (item.kind === "thread") return "text.bubble";
-  return ACTION_ICONS[item.key] ?? "ellipsis";
+function ItemIcon(props: {
+  readonly item: CommandPaletteItem;
+  readonly tintColorClassName: string;
+}) {
+  const { item, tintColorClassName } = props;
+  const isThread = item.kind === "thread";
+  // A project's main chat is the project, so it has the same icon here as in the list of projects.
+  const project = useAtomValue(topicProjectsAtom, (projects) =>
+    isThread
+      ? projects.find((candidate) => projectCoordinatorThreadKeys([candidate]).has(item.key))
+      : undefined,
+  );
+  if (project) {
+    return (
+      <TopicProjectIcon
+        icon={topicProjectIcon(project)}
+        size={20}
+        tintColorClassName={tintColorClassName}
+      />
+    );
+  }
+  return (
+    <SymbolView
+      name={isThread ? "text.bubble" : (ACTION_ICONS[item.key] ?? "ellipsis")}
+      size={20}
+      tintColorClassName={tintColorClassName}
+    />
+  );
 }
 
 function PaletteRow(props: {
@@ -188,9 +220,8 @@ function PaletteRow(props: {
                 workspaceRoot={props.item.project.workspaceRoot}
               />
             ) : (
-              <SymbolView
-                name={itemIcon(props.item)}
-                size={20}
+              <ItemIcon
+                item={props.item}
                 tintColorClassName={
                   props.selected ? "accent-thread-selected-foreground" : "accent-icon"
                 }
@@ -687,6 +718,7 @@ export function CommandPalette(props: {
     // A message result opens the thread at that message.
     const messageId = item.fromMessages ? contentMatchByKey.get(item.key)?.messageId : undefined;
     if (messageId) requestThreadMessageJump(item.key, messageId);
+    else if (item.kind === "thread") showProjectChatEnd(item.key);
     // A pick sends its open with the query, always, so the server records it;
     // the thread screen then skips its own open. The open thread is no pick.
     if (thread && !item.secondary) threadOpens.claim(thread.environmentId, thread.id, Date.now());

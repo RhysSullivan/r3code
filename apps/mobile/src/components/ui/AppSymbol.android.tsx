@@ -30,6 +30,7 @@ import IconArrowsLeftRight from "@tabler/icons-react-native/IconArrowsLeftRight"
 import IconArrowsDiagonal2 from "@tabler/icons-react-native/IconArrowsDiagonal2";
 import IconArrowsMinimize from "@tabler/icons-react-native/IconArrowsMinimize";
 import IconBan from "@tabler/icons-react-native/IconBan";
+import IconBell from "@tabler/icons-react-native/IconBell";
 import IconBellRinging from "@tabler/icons-react-native/IconBellRinging";
 import IconBolt from "@tabler/icons-react-native/IconBolt";
 import IconBox from "@tabler/icons-react-native/IconBox";
@@ -87,6 +88,7 @@ import IconGitBranch from "@tabler/icons-react-native/IconGitBranch";
 import IconGitMerge from "@tabler/icons-react-native/IconGitMerge";
 import IconGitPullRequest from "@tabler/icons-react-native/IconGitPullRequest";
 import IconHammer from "@tabler/icons-react-native/IconHammer";
+import IconHistory from "@tabler/icons-react-native/IconHistory";
 import IconHome from "@tabler/icons-react-native/IconHome";
 import IconInfoCircle from "@tabler/icons-react-native/IconInfoCircle";
 import IconKey from "@tabler/icons-react-native/IconKey";
@@ -105,6 +107,7 @@ import IconMenu2 from "@tabler/icons-react-native/IconMenu2";
 import IconMessageCircleQuestion from "@tabler/icons-react-native/IconMessageCircleQuestion";
 import IconMessage from "@tabler/icons-react-native/IconMessage";
 import IconMail from "@tabler/icons-react-native/IconMail";
+import IconMessages from "@tabler/icons-react-native/IconMessages";
 import IconMessageDots from "@tabler/icons-react-native/IconMessageDots";
 import IconMessagePlus from "@tabler/icons-react-native/IconMessagePlus";
 import IconMinus from "@tabler/icons-react-native/IconMinus";
@@ -193,10 +196,13 @@ const ANDROID_ICON_BY_SF_SYMBOL = {
   "arrow.up.right": IconArrowUpRight,
   "arrow.up.right.circle": IconArrowUpRightCircle,
   "arrow.uturn.backward": IconArrowBackUp,
+  "arrowshape.turn.up.left": IconArrowBackUp,
   "arrow.uturn.forward": IconArrowForwardUp,
   archivebox: IconArchive,
   "archivebox.fill": IconArchive,
+  bell: IconBell,
   "bell.badge": IconBellRinging,
+  "bell.fill": IconBell,
   "bolt.circle": IconBolt,
   "bolt.horizontal.circle": IconBolt,
   brain: IconBrain,
@@ -210,12 +216,14 @@ const ANDROID_ICON_BY_SF_SYMBOL = {
   circle: IconCircle,
   "circle.fill": IconCircleFilled,
   "circle.dashed": IconCircleDashed,
+  "square.stack.3d.up": IconStack2,
   "circle.inset.filled": IconCircleDot,
   "circle.dashed.inset.filled": IconCircleDot,
   "calendar.badge.clock": IconCalendarClock,
   alarm: IconAlarm,
   "alarm.fill": IconAlarmFilled,
   clock: IconClock,
+  "clock.arrow.circlepath": IconHistory,
   timer: IconClock,
   "face.smiling": IconMoodPlus,
   tag: IconTag,
@@ -316,13 +324,15 @@ const ANDROID_ICON_BY_SF_SYMBOL = {
   terminal: IconTerminal2,
   "text.alignleft": IconAlignLeft,
   "text.bubble": IconMessage,
+  "text.bubble.fill": IconMessage,
   "quote.bubble": IconQuote,
   "questionmark.bubble": IconMessageCircleQuestion,
   "questionmark.circle.fill": IconHelpCircleFilled,
   "checkmark.shield": IconShieldCheck,
   "exclamationmark.shield": IconShieldQuestion,
   "exclamationmark.shield.fill": IconShieldExclamation,
-  "bubble.left.and.bubble.right": IconMessage,
+  "bubble.left.and.bubble.right": IconMessages,
+  "bubble.left.and.bubble.right.fill": IconMessages,
   "bubble.left": IconMessage,
   "plus.bubble": IconMessagePlus,
   "ellipsis.bubble": IconMessageDots,

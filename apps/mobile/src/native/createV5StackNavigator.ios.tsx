@@ -21,7 +21,15 @@ import {
   type NativeStackNavigatorProps,
   type NativeStackTypeBag,
 } from "@react-navigation/native-stack";
-import { use, useCallback, useEffect, useRef, useState, type ComponentProps } from "react";
+import {
+  use,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import {
   NativeWorkspaceTabActivityContext,
   WorkspaceSlotOptionsContext,
@@ -33,6 +41,7 @@ import { NativeScrollEdgeEffectsContext } from "./NativeScrollViewMarker";
 import { V5StackHeader } from "./V5StackHeader.ios";
 import type { AppNativeStackNavigationOptions } from "./StackHeader";
 import { NativeColumnContent } from "./NativeColumnContent.ios";
+import { RestWhileHidden } from "./RestWhileHidden";
 import {
   isPresentedRoute,
   nativeStackPopAction,
@@ -54,6 +63,33 @@ export function modalEnvelopeOptions(options: NativeStackNavigationOptions) {
     ),
     headerShown: false,
   };
+}
+
+/**
+ * A chat opened from another one covers it, and the one below would go on drawing what its agent
+ * does. It rests from when UIKit has covered it until it starts to show again, also under a back
+ * swipe. The page on top never rests: a tab switch or a full-screen page makes it disappear too.
+ */
+function RestWhileCovered(props: {
+  readonly navigation: V5StackViewProps["descriptors"][string]["navigation"];
+  readonly isOnTop: boolean;
+  readonly children: ReactNode;
+}) {
+  const { navigation } = props;
+  const [isCovered, setIsCovered] = useState(false);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- follows UIKit, which alone knows when a card is covered or starts to show
+  useEffect(() => {
+    const stops = [
+      navigation.addListener("transitionStart", ({ data }) => {
+        if (!data.closing) setIsCovered(false);
+      }),
+      navigation.addListener("transitionEnd", ({ data }) => setIsCovered(data.closing)),
+    ];
+    return () => {
+      for (const stop of stops) stop();
+    };
+  }, [navigation]);
+  return <RestWhileHidden isHidden={isCovered && !props.isOnTop}>{props.children}</RestWhileHidden>;
 }
 
 /** UIKit closes a sheet whole: a guard on any page holds it, and closing pops every page but no later sheet. */
@@ -302,7 +338,12 @@ export function V5CardStackView(
                     }
                   >
                     <NativeScrollEdgeEffectsContext value={options.scrollEdgeEffects}>
-                      {descriptor.render()}
+                      <RestWhileCovered
+                        navigation={descriptor.navigation}
+                        isOnTop={props.state.routes.at(-1)?.key === route.key}
+                      >
+                        {descriptor.render()}
+                      </RestWhileCovered>
                     </NativeScrollEdgeEffectsContext>
                   </NativeColumnContent>
                 </NavigationRouteContext>

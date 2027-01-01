@@ -72,7 +72,7 @@ export interface PendingReviewCommentRange extends Pick<
 /** The sheet, thread and section a selection was made in, and the diff it was made over. */
 export interface ReviewCommentSelectionScope {
   readonly key: string;
-  /** Compared by `===`: a git section's diff hash, or a turn's diff as answered. */
+  /** Compared by `===`: a Git section's diff hash. */
   readonly content: string | null;
 }
 

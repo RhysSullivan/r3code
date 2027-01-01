@@ -1,4 +1,4 @@
-import { useIsFocused } from "@react-navigation/native";
+import { useIsScreenShown } from "../native/useIsScreenShown";
 import { useEvent } from "expo";
 import type { VideoPlayer } from "expo-video";
 import { useEffect, useRef } from "react";
@@ -11,7 +11,7 @@ export function useMediaVideoPlayback(
   options: { readonly paused: boolean; readonly visible?: boolean },
   playback: { play(): Promise<unknown>; pause(): void },
 ) {
-  const focused = useIsFocused();
+  const focused = useIsScreenShown();
   const fullscreenVideoOpen = useFullscreenVideoOpen();
   const paused = options.paused || fullscreenVideoOpen || options.visible === false;
   const active = useRef(focused && !paused && AppState.currentState === "active");

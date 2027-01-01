@@ -8,7 +8,7 @@ import {
   useContentTopInset,
   useUnadjustedBottomInset,
 } from "../../components/ui/useBarInset";
-import { tryOpenWebLink } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { useCutWebViewLoad } from "../../lib/useCutWebViewLoad";
 import { FilePreviewLoading, FilePreviewNotice } from "./FilePreviewFeedback";
 
@@ -65,7 +65,7 @@ export function EpubFilePreview(props: {
           request.url.split("#", 1)[0] === page
         }
         onOpenWindow={(event) => {
-          void tryOpenWebLink(event.nativeEvent.targetUrl, "file-preview");
+          void openExternalLink(event.nativeEvent.targetUrl, "file-preview");
         }}
         onLoadStart={cutLoad.handleLoadStart}
         onLoadProgress={cutLoad.handleLoadProgress}

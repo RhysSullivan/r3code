@@ -6,7 +6,7 @@ import type {
 import type { NativeReviewDiffCommentTarget } from "../review/nativeReviewDiffAdapter";
 import type { ReviewRenderableLineRow } from "../review/reviewModel";
 import type { ResolvedMobileCodeSurface } from "../../lib/appearancePreferences";
-import type { HighlightedLines } from "../../lib/highlights";
+import type { HighlightedLines } from "@t3tools/client-runtime/work-log/code-highlighter";
 
 export const NATIVE_SOURCE_CONTENT_WIDTH = 32_000;
 

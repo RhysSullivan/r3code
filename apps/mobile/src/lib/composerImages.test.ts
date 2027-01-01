@@ -133,7 +133,8 @@ vi.mock("./uuid", () => ({
   uuidv4: () => "attachment-id",
 }));
 
-import { convertPastedImagesToAttachments } from "./composerImages";
+import { UNLIMITED_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
+import { convertPastedImagesToAttachments, pickComposerMedia } from "./composerImages";
 
 const STORED = "file:///documents/t3-composer-attachments/attachment-id";
 
@@ -256,6 +257,72 @@ describe("native pasted image cleanup", () => {
       resize: ReturnType<typeof vi.fn>;
     };
     expect(context.resize).not.toHaveBeenCalled();
+  });
+});
+
+describe("pictures over the image limit", () => {
+  // Read back as 11 MB, without that many bytes in the test.
+  const large = "A".repeat(Math.ceil((11 * 1024 * 1024 * 4) / 3));
+
+  beforeEach(() => files.clear());
+
+  it("pastes the original as a file where the server takes any size", async () => {
+    const uri = "content://media/external/images/media/46";
+    files.set(uri, { base64: large, deleted: false, mimeType: "image/png" });
+    manipulator.manipulate.mockClear();
+
+    const { attachments, error } = await convertPastedImagesToAttachments({
+      uris: [uri],
+      existingCount: 0,
+      maxFileBytes: UNLIMITED_FILE_BYTES,
+    });
+
+    expect(error).toBeNull();
+    expect(attachments).toEqual([
+      expect.objectContaining({ type: "file", name: "pasted-image.png", mimeType: "image/png" }),
+    ]);
+    expect(manipulator.manipulate).not.toHaveBeenCalled();
+
+    files.set("file:///pasted/photo.heic", {
+      base64: large,
+      deleted: false,
+      mimeType: "image/heic",
+    });
+    const heic = await convertPastedImagesToAttachments({
+      uris: ["file:///pasted/photo.heic"],
+      existingCount: 0,
+      maxFileBytes: UNLIMITED_FILE_BYTES,
+    });
+    expect(heic.attachments.map(({ type, mimeType }) => ({ type, mimeType }))).toEqual([
+      { type: "file", mimeType: "image/heic" },
+      { type: "image", mimeType: "image/jpeg" },
+    ]);
+  });
+
+  it("keeps the original of a picked photo, and a readable copy of one the server cannot read", async () => {
+    files.set("file:///picker/a.jpg", { base64: large, deleted: false });
+    files.set("file:///picker/b.heic", { base64: large, deleted: false });
+
+    const { attachments, error } = await pickComposerMedia({
+      existingCount: 0,
+      maxVideoBytes: UNLIMITED_FILE_BYTES,
+      source: {
+        captureMedia: async () => ({
+          canceled: false,
+          assets: [
+            { uri: "file:///picker/a.jpg", fileName: "a.jpg", mimeType: "image/jpeg" },
+            { uri: "file:///picker/b.heic", fileName: "b.heic", mimeType: "image/heic" },
+          ].map((asset) => ({ ...asset, type: "image" as const, width: 8064, height: 6048 })),
+        }),
+      },
+    });
+
+    expect(error).toBeNull();
+    expect(attachments.map(({ type, name, mimeType }) => ({ type, name, mimeType }))).toEqual([
+      { type: "file", name: "a.jpg", mimeType: "image/jpeg" },
+      { type: "file", name: "b.heic", mimeType: "image/heic" },
+      { type: "image", name: "b.jpg", mimeType: "image/jpeg" },
+    ]);
   });
 });
 

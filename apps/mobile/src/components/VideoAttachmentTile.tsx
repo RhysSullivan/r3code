@@ -15,6 +15,7 @@ export function VideoAttachmentTile(props: {
   readonly name: string;
   readonly sourceIdentifier: string;
   readonly thumbnailSource: string | DraftComposerFileAttachment | null;
+  readonly dragUri?: string;
   readonly actionsSource?: MediaActionsSource;
   readonly compact?: boolean;
   readonly onPress: (sourceIdentifier: string) => void;
@@ -25,9 +26,16 @@ export function VideoAttachmentTile(props: {
   const gt = useGT();
   const mediaActions = useMediaActions(props.disabled ? undefined : props.actionsSource);
   const hasActions = mediaActions.actions.length > 0;
+  const uri =
+    props.dragUri ?? (typeof props.thumbnailSource === "string" ? props.thumbnailSource : null);
   return (
     <PresentationSource
       identifier={props.sourceIdentifier}
+      dragMedia={
+        uri && !props.disabled
+          ? { uri, name: props.name, mimeType: props.actionsSource?.mimeType ?? "video/*" }
+          : undefined
+      }
       accessible={Platform.OS === "ios"}
       accessibilityRole="button"
       accessibilityLabel={gt`Play ${{ name: props.name }}`}
@@ -44,11 +52,15 @@ export function VideoAttachmentTile(props: {
         mediaActions.actions.find(({ id }) => id === nativeEvent.actionName)?.run();
       }}
     >
-      <MediaActionsMenu media={mediaActions}>
+      <MediaActionsMenu media={mediaActions} dragActions={uri ? "button" : undefined}>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={gt`Play ${{ name: props.name }}`}
-          accessibilityHint={hasActions ? gt`Touch and hold for media actions` : undefined}
+          accessibilityHint={
+            hasActions && (!uri || Platform.OS !== "ios")
+              ? gt`Touch and hold for media actions`
+              : undefined
+          }
           accessibilityState={{ disabled: props.disabled ?? false }}
           disabled={props.disabled}
           onPress={() => props.onPress(props.sourceIdentifier)}

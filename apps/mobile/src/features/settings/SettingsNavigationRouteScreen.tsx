@@ -26,7 +26,6 @@ import {
 } from "../layout/workspace/navigation-tabs";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
-import { resolveWorkspaceTabOrder } from "../layout/workspace/workspace-tabs-state";
 
 export function SettingsNavigationRouteScreen() {
   const gt = useGT();
@@ -108,7 +107,7 @@ export function SettingsNavigationRouteScreen() {
                         void save({
                           transform: (current) => ({
                             navigationTabOrder: moveNavigationTab(
-                              resolveWorkspaceTabOrder(current.navigationTabOrder),
+                              current.navigationTabOrder,
                               tab,
                               index - 1,
                             ),
@@ -124,7 +123,7 @@ export function SettingsNavigationRouteScreen() {
                         void save({
                           transform: (current) => ({
                             navigationTabOrder: moveNavigationTab(
-                              resolveWorkspaceTabOrder(current.navigationTabOrder),
+                              current.navigationTabOrder,
                               tab,
                               index + 1,
                             ),

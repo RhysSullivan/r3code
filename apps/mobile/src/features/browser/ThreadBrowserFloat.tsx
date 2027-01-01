@@ -1,10 +1,10 @@
-import { useIsFocused } from "@react-navigation/native";
+import { useIsScreenShown } from "../../native/useIsScreenShown";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { PreviewSessionSnapshot } from "@t3tools/contracts/preview";
 import { previewPdfAssetUrl } from "@t3tools/shared/preview";
 import * as Option from "effect/Option";
 import { useGT, useMessages } from "gt-react-native";
-import { useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import { Pressable, View } from "react-native";
 import Animated, { FadeIn, FadeOut, ReduceMotion } from "react-native-reanimated";
 
@@ -31,6 +31,7 @@ export function ThreadBrowserFloat(props: {
   // Read here rather than by the thread screen, so a list read re-renders only the float.
   const { tabs, loaded } = useThreadServerBrowserTabs(props);
   const [tabId, setTabId] = useState<string | null>(null);
+  const [heldTabId, setHeldTabId] = useState<string | null>(null);
   // The reveal requests already seen, so only a tab revealed after the first
   // list pops the player.
   const [seen, setSeen] = useState<{
@@ -43,11 +44,17 @@ export function ThreadBrowserFloat(props: {
       reveals: new Map(tabs.map((tab) => [tab.tabId, tab.revealRequest?.id])),
     });
     const previous = seen?.reveals;
+    // One that waits for the user opens where they can act, also when they only now come here.
+    const held = tabs.findLast(
+      (tab) => tab.userHold !== undefined && !previous?.has(tab.tabId) && tab.tabId !== heldTabId,
+    );
+    if (held !== undefined) setHeldTabId(held.tabId);
     const opened =
       previous === undefined
         ? undefined
         : tabs.findLast(
             (tab) =>
+              tab.userHold === undefined &&
               tab.reveal === true &&
               (tab.revealRequest
                 ? previous.get(tab.tabId) !== tab.revealRequest.id
@@ -55,10 +62,15 @@ export function ThreadBrowserFloat(props: {
           );
     if (opened !== undefined) setTabId(opened.tabId);
   }
-  const focused = useIsFocused();
+  const focused = useIsScreenShown();
   const foreground = useAppForeground();
   const tab = tabs.find((entry) => entry.tabId === tabId) ?? null;
   const onOpen = props.onOpen;
+  const showHeld = useEffectEvent((held: string) => onOpen(held));
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- navigation is outside React; each held tab opens once
+  useEffect(() => {
+    if (heldTabId !== null) showHeld(heldTabId);
+  }, [heldTabId]);
   const open = () => {
     if (tabId === null) return;
     setTabId(null);

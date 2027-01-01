@@ -17,6 +17,7 @@ import { Menu } from "../../components/ui/Menu";
 import { RowPressable } from "../../components/ui/RowPressable";
 import { ScreenContent } from "../../components/ui/ScreenContent";
 import { SheetHeader } from "../../components/ui/SheetHeader";
+import { NearbyEnd, useLoadNearby } from "../../lib/useLoadNearby";
 import { composerPullRequests } from "../../state/pull-requests";
 import { useEnvironmentQuery } from "../../state/query";
 import type { ReviewParsedDiff, ReviewRenderableFile } from "../review/reviewModel";
@@ -61,8 +62,10 @@ function useChangedFiles(params: PullRequestDiffParams) {
     reviewDraft.draft.comments.map((comment) => comment.path),
   );
   const parsed = filter.parsed;
+  const nearby = useLoadNearby(diff.nextCursor, diff.loadMore);
   return {
     diff,
+    nearby,
     filter,
     viewed,
     pr,
@@ -309,18 +312,21 @@ function NoVisibleFiles({ files }: { readonly files: ChangedFiles }) {
 }
 
 function FilesFooter({ files }: { readonly files: ChangedFiles }) {
-  const { diff, viewed, parsed } = files;
+  const { diff, nearby, viewed, parsed } = files;
   const gt = useGT();
   return (
     <>
-      {diff.nextCursor ? (
+      {diff.nextCursor && diff.error ? (
         <Button
-          label={diff.error ? gt`Retry loading files` : gt`Load more files`}
+          label={gt`Retry loading files`}
           tone="secondary"
-          onPress={diff.error ? diff.retry : diff.loadMore}
+          onPress={diff.retry}
           loading={diff.isPending}
           fullWidth
         />
+      ) : diff.nextCursor ? (
+        // The list loads the next files at its end. Rows a filter hides never bring it there.
+        <NearbyEnd {...nearby.end} loading={diff.isPending} />
       ) : null}
       {viewed.error ? (
         <Text textRole="label" className="py-2 text-danger-foreground">
@@ -374,6 +380,8 @@ export function usePullRequestFilesSection(params: PullRequestParams) {
   const openFile = (path: string) => navigation.navigate("PullRequestFile", { ...params, path });
   return {
     refresh: diff.refresh,
+    loadMore: diff.loadMore,
+    scroll: files.nearby.scroll,
     header: (
       <>
         <PullRequestReadStatus pending={false} error={diff.error} terminology={files.terminology} />
@@ -544,6 +552,9 @@ export function PullRequestFilesSheet({ route }: StaticScreenProps<PullRequestDi
           getItemType={(item) => item.kind}
           itemLayoutAnimation={PR_ROW_LAYOUT}
           onLoad={() => setAnimationsReady(true)}
+          onEndReached={diff.loadMore}
+          onEndReachedThreshold={0.5}
+          {...files.nearby.scroll}
           renderItem={({ item }) => (
             <Animated.View
               entering={animationsReady ? PR_ROW_ENTER : undefined}

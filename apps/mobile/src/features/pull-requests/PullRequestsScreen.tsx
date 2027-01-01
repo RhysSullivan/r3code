@@ -35,6 +35,7 @@ import {
 } from "./PullRequestListFilters";
 import { SavedViewsMenu } from "../layout/workspace/SavedViewsMenu";
 import { pullRequestViewMatches } from "./pullRequestSavedViews";
+import { NearbyEnd, useLoadNearby } from "../../lib/useLoadNearby";
 import { usePullRequestList } from "./usePullRequestList";
 import { usePullRequestListControls } from "./usePullRequestListControls";
 import { usePullRequestListActions } from "./usePullRequestListActions";
@@ -175,6 +176,7 @@ export function PullRequestsScreen(
     [environments, environmentId, configs, controls, query],
   );
   const result = usePullRequestList(targets);
+  const nearby = useLoadNearby(result.nextPage, () => void result.loadMore());
   const connectedTargets = targets.filter((target) =>
     environments.some(
       (environment) =>
@@ -315,6 +317,7 @@ export function PullRequestsScreen(
         maintainVisibleContentPosition={result.continued ? maintainVisiblePosition : false}
         onEndReached={() => void result.loadMore()}
         onEndReachedThreshold={0.5}
+        {...nearby.scroll}
         onViewableItemsChanged={result.onViewableItemsChanged}
         refreshControl={
           <RefreshControl
@@ -403,14 +406,7 @@ export function PullRequestsScreen(
           </>
         }
         ListFooterComponent={
-          result.loadingMore ? (
-            <View className="items-center py-5">
-              <AppActivityIndicator
-                colorClassName="accent-icon"
-                accessibilityLabel={gt`Loading more pull requests`}
-              />
-            </View>
-          ) : result.loadMoreError ? (
+          result.loadMoreError && !result.loadingMore ? (
             <View className="items-center gap-2 px-8 py-4">
               <Text className="text-xs text-foreground-muted">{result.loadMoreError}</Text>
               <Button
@@ -419,15 +415,13 @@ export function PullRequestsScreen(
                 onPress={() => void result.loadMore(true)}
               />
             </View>
-          ) : result.hasMore ? (
+          ) : result.nextPage !== null ? (
             // A filtered page can be too short to scroll, which leaves nothing to reach the end of.
-            <View className="items-center py-4">
-              <Button
-                label={gt`Load more`}
-                accessibilityLabel={gt`Load more pull requests`}
-                onPress={() => void result.loadMore()}
-              />
-            </View>
+            <NearbyEnd
+              {...nearby.end}
+              loading={result.loadingMore}
+              loadingLabel={gt`Loading more pull requests`}
+            />
           ) : undefined
         }
         ListEmptyComponent={

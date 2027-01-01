@@ -6,6 +6,7 @@ import { setAndroidThreadOnScreen } from "./androidNotifications";
 import { foregroundNotificationBehavior } from "./foregroundNotificationBehavior";
 import { routeAgentNotificationResponseOnce, threadDeepLinkOnScreen } from "./notificationPayload";
 import { consumeLastAgentNotificationResponse } from "./notificationResponseConsumer";
+import { offerPushReplies, sendPushReply } from "./pushReply";
 
 let deepLinkOnScreen: string | null = null;
 
@@ -22,16 +23,28 @@ export function setAgentNotificationPathname(pathname: string): void {
  */
 export function installAgentNotificationNavigation(navigate: (href: string) => void): () => void {
   let disposed = false;
-  const handledResponseIds = new Set<string>();
+  const handledResponses = new Map<string, Promise<void> | undefined>();
   Notifications.setNotificationHandler({
     handleNotification: (notification) =>
       Promise.resolve(foregroundNotificationBehavior(notification, deepLinkOnScreen)),
   });
 
-  const handleResponse = (response: Notifications.NotificationResponse): void => {
-    routeAgentNotificationResponseOnce({ handledResponseIds, response, navigate });
-  };
-  const subscription = Notifications.addNotificationResponseReceivedListener(handleResponse);
+  void offerPushReplies().catch((error: unknown) => {
+    console.warn("[notifications] could not offer replies in alerts", error);
+  });
+
+  const handleResponse = (response: Notifications.NotificationResponse) =>
+    routeAgentNotificationResponseOnce({
+      handledResponses,
+      response,
+      navigate,
+      sendReply: sendPushReply,
+    });
+  const subscription = Notifications.addNotificationResponseReceivedListener((response) => {
+    handleResponse(response)?.catch((error: unknown) => {
+      console.error("[notifications] a reply was not saved", error);
+    });
+  });
   void consumeLastAgentNotificationResponse({
     getLastResponse: () => Notifications.getLastNotificationResponseAsync(),
     clearLastResponse: async () => {

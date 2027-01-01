@@ -1,21 +1,11 @@
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Atom from "effect/reactivity/Atom";
 import { appAtomRegistry } from "./atom-registry";
 
-export function questionAttachmentDraftPrefix(
-  environmentId: EnvironmentId,
-  threadId: ThreadId,
-): string {
-  return `${environmentId}:question-${encodeURIComponent(JSON.stringify(threadId))}-`;
-}
-export function questionAttachmentDraftKey(
-  environmentId: EnvironmentId,
-  threadId: ThreadId,
-  requestId: string,
-  questionId: string,
-): string {
-  return `${questionAttachmentDraftPrefix(environmentId, threadId)}${encodeURIComponent(JSON.stringify([requestId, questionId]))}`;
-}
+export {
+  questionAttachmentDraftKey,
+  questionAttachmentDraftPrefix,
+} from "@t3tools/client-runtime/state/question-attachment-draft-key";
+
 export const questionAttachmentPreparationAtom = Atom.make<Record<string, number>>({}).pipe(
   Atom.keepAlive,
 );

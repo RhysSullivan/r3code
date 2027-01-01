@@ -9,6 +9,7 @@ import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type {
   ComposerContextRecord,
   ElementContextSource,
+  ProjectContextRecord,
 } from "@t3tools/contracts/composerContext";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
@@ -104,6 +105,7 @@ export function ComposerContextSheet(props: {
   readonly skillDescription?: string;
   readonly onOpenSkill?: () => void;
   readonly onOpenThread?: (thread: ScopedThreadRef) => void;
+  readonly onOpenProject?: (project: ProjectContextRecord) => void;
   readonly environmentId?: EnvironmentId;
   readonly projectId?: ProjectId;
   readonly records?: ReadonlyArray<ComposerContextRecord>;
@@ -396,6 +398,19 @@ export function ComposerContextSheet(props: {
                         threadId: record.threadId,
                       })
                     }
+                    fullWidth
+                  />
+                ) : null}
+              </View>
+            ) : null}
+            {record.kind === "project" ? (
+              <View className="gap-3">
+                <ContextField label={gt({ context: "noun" })`Project`} value={record.name} />
+                {props.onOpenProject ? (
+                  <Button
+                    label={gt`Open project`}
+                    tone="secondary"
+                    onPress={() => props.onOpenProject?.(record)}
                     fullWidth
                   />
                 ) : null}

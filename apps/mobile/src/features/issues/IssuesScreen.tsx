@@ -43,6 +43,7 @@ import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { useNativeColumnLayoutMetrics } from "../../native/native-layout-metrics";
 import { NativePrimaryColumnContext } from "../../native/v5-workspace-context";
 import { useProjects } from "../../state/entities";
+import { NearbyEnd, useLoadNearby } from "../../lib/useLoadNearby";
 import { issueEnvironment, useIssueList } from "../../state/issues";
 import { useDebouncedValue } from "../../state/queries";
 import { environmentPresentations } from "../../state/presentation";
@@ -238,6 +239,12 @@ export function IssuesScreen(
     if (activeListKey.current !== listKey) return;
     setPages((current) => applyIssueContinuations(current, list.readAnswers(), listKey, loaded));
   };
+  const nearby = useLoadNearby(
+    continuable.length > 0
+      ? JSON.stringify(continuable.map(([id, page]) => [id, page.nextCursors]))
+      : null,
+    () => void loadMore(),
+  );
 
   const scopedProjects =
     project === null
@@ -413,6 +420,7 @@ export function IssuesScreen(
         drawDistance={1_000}
         onEndReached={() => void loadMore()}
         onEndReachedThreshold={0.5}
+        {...nearby.scroll}
         refreshControl={
           <RefreshControl
             refreshing={pulledKey !== null}
@@ -582,14 +590,7 @@ export function IssuesScreen(
           </>
         }
         ListFooterComponent={
-          loadingMore ? (
-            <View className="items-center py-5">
-              <AppActivityIndicator
-                colorClassName="accent-icon"
-                accessibilityLabel={gt`Loading more issues`}
-              />
-            </View>
-          ) : needsRetry ? (
+          needsRetry && !loadingMore ? (
             <View className="items-center gap-2 px-8 py-4">
               {moreFailure ? (
                 <Text className="text-xs text-foreground-muted">{moreFailure}</Text>
@@ -602,13 +603,11 @@ export function IssuesScreen(
             </View>
           ) : continuable.length > 0 ? (
             // A filtered page can be too short to scroll, which leaves nothing to reach the end of.
-            <View className="items-center py-4">
-              <Button
-                label={gt`Load more`}
-                accessibilityLabel={gt`Load more issues`}
-                onPress={() => void loadMore()}
-              />
-            </View>
+            <NearbyEnd
+              {...nearby.end}
+              loading={loadingMore}
+              loadingLabel={gt`Loading more issues`}
+            />
           ) : undefined
         }
         ListEmptyComponent={

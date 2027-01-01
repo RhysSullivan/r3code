@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { codeFenceRenderer, fencedCodeMarkdown } from "./codeBlockMarkdown";
+import { fencedCodeMarkdown } from "@t3tools/client-runtime/markdown-code-fences";
+
+import { codeFenceRenderer } from "./codeBlockMarkdown";
 
 describe("fencedCodeMarkdown", () => {
   it.each([["a longer fence than the code's", "```\nx\n```", "md", "````md\n```\nx\n```\n````"]])(

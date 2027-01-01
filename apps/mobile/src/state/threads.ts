@@ -1,3 +1,7 @@
+import { createThreadMessageKeeper } from "@t3tools/client-runtime/state/message-opening-keeper";
+import { createResponsibilityThreadsAtom } from "@t3tools/client-runtime/responsibilities";
+import { createRunningCaptainAtom } from "@t3tools/client-runtime/state/captain";
+import { createCaptainMessageThreadAtoms } from "@t3tools/client-runtime/state/captain-message-threads";
 import { createChildThreadApprovalsAtom } from "@t3tools/client-runtime/state/thread-requests";
 import { useAtomMount } from "@effect/atom-react";
 import {
@@ -151,7 +155,22 @@ const steadyNavigationShells = createEnvironmentThreadShellAtoms({
 });
 export const steadyNavigationThreadShellsAtom = steadyNavigationShells.navigationThreadShellsAtom;
 /** Search lists read the live rows, so a match that arrives while searching shows. */
-export const searchThreadShellsAtom = environmentThreadShells.liveNavigationThreadShellsAtom;
+export const searchThreadShellsAtom = environmentThreadShells.searchThreadShellsAtom;
+export const responsibilityThreadsAtom = createResponsibilityThreadsAtom({
+  threadShellAtom: environmentThreadShells.quietThreadShellAtom,
+});
+export const runningCaptainAtom = createRunningCaptainAtom({
+  threadShellAtom: environmentThreadShells.quietThreadShellAtom,
+});
+export const { captainMessageThreadsAtom, captainSentElsewhereAtom } =
+  createCaptainMessageThreadAtoms({
+    turnItemsAtom: environmentThreadDetails.isolatedTimelineVisibleTurnItemsAtom,
+    threadOutlineAtom: environmentThreadDetails.threadOutlineAtom,
+    threadStatusAtom: environmentThreadDetails.statusAtom,
+    threadShellAtom: environmentThreadShells.quietThreadShellAtom,
+    runningCaptainAtom,
+    serverConfigValueAtom: serverEnvironment.configValueAtom,
+  });
 export const childThreadApprovalsAtom = createChildThreadApprovalsAtom({
   childThreadInputsAtom: environmentThreadShells.childThreadInputsAtom,
   pendingRequestsAtom: environmentThreadDetails.pendingRequestsAtom,
@@ -198,3 +217,6 @@ export const installIdleThreadPages = () =>
         { reportFailure: false },
       ),
   });
+
+/** Keeps the messages that listed rows lead to ready to open. */
+export const keepMessagesReady = createThreadMessageKeeper(appAtomRegistry, threadEnvironment);

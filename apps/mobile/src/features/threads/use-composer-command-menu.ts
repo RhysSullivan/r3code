@@ -1,3 +1,5 @@
+import { matchAgentGroupMembers } from "@t3tools/client-runtime/agent-groups";
+import type { AgentGroupMember } from "@t3tools/contracts/agentGroups";
 import { threadPullRequestKeyOf } from "@t3tools/client-runtime/thread-pull-requests";
 import {
   composerSearchQuery,
@@ -17,19 +19,23 @@ import {
   type ComposerProjectCandidate,
   matchComposerEnvironmentItems,
   matchComposerProjectItems,
+  matchComposerProjectAndThreadItems,
   matchComposerThreadItems,
 } from "@t3tools/client-runtime/composerThreadItems";
 import { projectPanelPath } from "@t3tools/client-runtime/project-entry-path";
 import type { ForkLatest } from "@t3tools/client-runtime/state/composer-dispatch";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+import type { TopicProject } from "@t3tools/client-runtime/topic-projects";
 
 const EMPTY_THREAD_SHELLS: ReadonlyArray<EnvironmentThreadShell> = [];
 const EMPTY_ENVIRONMENTS: ReadonlyArray<ComposerEnvironmentCandidate> = [];
 const EMPTY_PROJECTS: ReadonlyArray<ComposerProjectCandidate> = [];
+const EMPTY_TOPIC_PROJECTS: ReadonlyArray<TopicProject> = [];
 const NO_LINKED_ENVIRONMENTS: ReadonlyMap<EnvironmentId, string> = new Map();
 import {
   formatComposerContextReference,
   isInsideMarkdownCode,
+  projectContextRecord,
   threadContextRecord,
 } from "@t3tools/shared/composerContextReferences";
 import { pullRequestComposerContext } from "@t3tools/client-runtime/pull-request-agent-tasks";
@@ -156,6 +162,7 @@ export function buildComposerSlashCommandItems(
     readonly offersUsageLimits?: boolean;
     /** T3's `/clear` replaces the provider's, which would clear a session T3 still treats as live. */
     readonly offersFreshSession?: boolean;
+    readonly offersCaptain?: boolean;
     readonly offersFork?: boolean;
     readonly offersSideChat?: boolean;
     readonly offersSecret?: boolean;
@@ -230,6 +237,15 @@ export function buildComposerSlashCommandItems(
       command: "clear",
       label: "/clear",
       description: resolve(msg("Start a fresh session")),
+    });
+  }
+  if (input.offersCaptain && "captain".includes(query)) {
+    items.push({
+      id: "cmd:captain",
+      type: "slash-command",
+      command: "captain",
+      label: "/captain",
+      description: resolve(msg("Make this thread a captain that runs other threads")),
     });
   }
   for (const command of input.selectedProviderStatus?.slashCommands ?? []) {
@@ -330,6 +346,7 @@ export function useComposerCommandMenu({
   environmentId,
   threadShells = EMPTY_THREAD_SHELLS,
   projects = EMPTY_PROJECTS,
+  topicProjects = EMPTY_TOPIC_PROJECTS,
   environments = EMPTY_ENVIRONMENTS,
   linkedEnvironments = NO_LINKED_ENVIRONMENTS,
   currentThreadId = null,
@@ -349,15 +366,20 @@ export function useComposerCommandMenu({
   modelOptions,
   modelProviders,
   onFreshSession,
+  onBecomeCaptain,
   onForkLatest,
   offersSideChat = false,
   onAddSecret,
+  groupMembers = null,
 }: {
   readonly draftMessage: string;
   readonly ownerKey: string | null;
   readonly environmentId: EnvironmentId | null;
   readonly threadShells?: ReadonlyArray<EnvironmentThreadShell>;
+  /** Repository folders. */
   readonly projects?: ReadonlyArray<ComposerProjectCandidate>;
+  /** The Claude Projects a message to `environmentId` can mention. */
+  readonly topicProjects?: ReadonlyArray<TopicProject>;
   readonly environments?: ReadonlyArray<ComposerEnvironmentCandidate>;
   /** The machines `environmentId` links to, by name, whose threads the picker also offers. */
   readonly linkedEnvironments?: ReadonlyMap<EnvironmentId, string>;
@@ -381,10 +403,14 @@ export function useComposerCommandMenu({
   readonly modelProviders?: ReadonlyArray<ServerProvider>;
   /** Arms a fresh session for the next message; absent where `/clear` is unavailable. */
   readonly onFreshSession?: () => void;
+  /** Makes this thread or draft a captain; absent where `/captain` is unavailable. */
+  readonly onBecomeCaptain?: (() => void) | undefined;
   readonly onForkLatest?: ForkLatest | undefined;
   readonly offersSideChat?: boolean;
   /** `/secret` opens the add-secret sheet, which inserts where the command was typed. */
   readonly onAddSecret?: (target: ComposerDraftInsertion) => void;
+  /** The agents of an open group chat, or null in any other chat. */
+  readonly groupMembers?: ReadonlyArray<AgentGroupMember> | null;
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -529,6 +555,7 @@ export function useComposerCommandMenu({
           offersUsageLimits,
           offersFork: onForkLatest !== undefined,
           offersFreshSession: onFreshSession !== undefined,
+          offersCaptain: onBecomeCaptain !== undefined,
           offersSideChat,
           offersSecret: onAddSecret !== undefined,
           offersWrapped: onOpenWrapped !== undefined,
@@ -648,9 +675,42 @@ export function useComposerCommandMenu({
       }));
     }
 
+    if (groupMembers !== null && trigger.kind === "path" && environmentId) {
+      // Nothing runs in a group chat: what it takes is words, files and agents to mention.
+      const members = matchAgentGroupMembers(
+        groupMembers,
+        environmentId,
+        pathQuery,
+        (member) =>
+          threadShells.find(
+            (shell) =>
+              shell.environmentId === (member.environmentId ?? environmentId) &&
+              shell.id === member.threadId,
+          )?.title,
+      );
+      const listed = new Set(members.map(({ id }) => id));
+      return [
+        ...members,
+        ...matchComposerThreadItems(
+          {
+            shells: threadShells,
+            environmentId,
+            // Only an agent on the group's own machine can be in it.
+            linkedEnvironments: NO_LINKED_ENVIRONMENTS,
+            excludeThreadId: currentThreadId,
+            query: pathQuery,
+            now,
+            threadOpens,
+            workspaces: projects,
+          },
+          messages,
+        ).filter(({ id }) => !listed.has(id)),
+      ];
+    }
+
     if (trigger.kind === "path") {
       const threadItems = environmentId
-        ? matchComposerThreadItems(
+        ? matchComposerProjectAndThreadItems(
             {
               shells: threadShells,
               environmentId,
@@ -659,6 +719,8 @@ export function useComposerCommandMenu({
               query: pathQuery,
               now,
               threadOpens,
+              workspaces: projects,
+              projects: topicProjects,
             },
             messages,
           )
@@ -678,7 +740,7 @@ export function useComposerCommandMenu({
         ...environmentItems,
         ...modelItems,
         ...(environmentId
-          ? matchComposerProjectItems({ projects, environmentId, query: pathQuery }).map(
+          ? matchComposerProjectItems({ projects, environmentId, query: pathQuery }, messages).map(
               (item) => ({ ...item, kind: "directory" as const }),
             )
           : []),
@@ -822,9 +884,12 @@ export function useComposerCommandMenu({
         });
       return;
     }
-    if (item.type === "environment") {
+    if (item.type === "environment" || item.type === "project") {
       if (!ownerKey || active.kind !== "path") return;
-      const record = environmentComposerContext(item.environmentId, item.label);
+      const record =
+        item.type === "project"
+          ? projectContextRecord(item.project)
+          : environmentComposerContext(item.environmentId, item.label);
       const existing = getComposerDraftSnapshot(ownerKey).context?.records ?? [];
       const alreadyAttached = existing.some((entry) => entry.contextId === record.contextId);
       if (!alreadyAttached && existing.length >= COMPOSER_CONTEXT_MAX_RECORDS) {
@@ -858,8 +923,8 @@ export function useComposerCommandMenu({
           candidate.environmentId === item.thread.environmentId &&
           candidate.id === item.thread.threadId,
       );
-      if (!shell) return;
-      const record = threadContextRecord(item.thread, shell.title);
+      // An agent of a group chat can have a thread this phone has not loaded.
+      const record = threadContextRecord(item.thread, shell?.title ?? item.label);
       const existing = getComposerDraftSnapshot(ownerKey).context?.records ?? [];
       const alreadyAttached = existing.some((entry) => entry.contextId === record.contextId);
       if (!alreadyAttached && existing.length >= COMPOSER_CONTEXT_MAX_RECORDS) {
@@ -961,6 +1026,11 @@ export function useComposerCommandMenu({
     if (item.type === "slash-command" && item.command === "clear" && onFreshSession) {
       clearTrigger();
       onFreshSession();
+      return;
+    }
+    if (item.type === "slash-command" && item.command === "captain" && onBecomeCaptain) {
+      clearTrigger();
+      onBecomeCaptain();
       return;
     }
     if (

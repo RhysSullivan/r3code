@@ -3,7 +3,7 @@ import { EnvironmentMachineSymbol } from "../../components/EnvironmentMachineSym
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import * as Option from "effect/Option";
 import * as Speech from "expo-speech";
-import { plural, part, T, useGT } from "gt-react-native";
+import { T, useGT } from "gt-react-native";
 import { ScrollView, TextInput, View } from "react-native";
 import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -612,9 +612,6 @@ export function ReadAloudSection() {
                 searchLabel={gt`Search speech models`}
                 placeholder={gt`Search speech models`}
                 empty={<T>No speech model matches.</T>}
-                showAllLabel={(count) =>
-                  gt`${plural({ count }, { one: part`Show all ${{ count }} models`, other: part`Show all ${{ count }} models` })}`
-                }
                 describe={(model) =>
                   model.install ? (model.recommended ? gt`Recommended` : undefined) : model.id
                 }
@@ -655,9 +652,6 @@ export function ReadAloudSection() {
                 searchLabel={gt`Search voices`}
                 placeholder={gt`Search voices`}
                 empty={<T>No voice matches.</T>}
-                showAllLabel={(count) =>
-                  gt`${plural({ count }, { one: part`Show all ${{ count }} voices`, other: part`Show all ${{ count }} voices` })}`
-                }
                 describe={() => undefined}
               />
             )}

@@ -25,13 +25,13 @@ import { scopedSwitch } from "@t3tools/client-runtime/scoped-switch";
 import * as Effect from "effect/Effect";
 import { getMessages, msg, useGT, useMessages } from "gt-react-native";
 import type { ReactNode } from "react";
-import { Linking } from "react-native";
 
 import type { AppSymbolName } from "../../../components/ui/AppSymbol";
 import * as Dialog from "../../../components/ui/Dialog";
 import { ListRow } from "../../../components/ui/ListRow";
 import { ScopedSwitchRow } from "../../../components/ui/ScopedSwitchRow";
 import { connectionAtomRuntime } from "../../../connection/runtime";
+import { openExternalLink } from "../../../lib/openExternalUrl";
 import { appAtomRegistry } from "../../../state/atom-registry";
 import { environmentPresentations } from "../../../state/presentation";
 import { relayEnvironmentDiscovery } from "../../../state/relay";
@@ -138,7 +138,7 @@ export function AccessSettingsSection(props: {
           onPress={() =>
             Dialog.alert(gt`Tunnel not working`, message, [
               { text: gt`Close`, style: "cancel" },
-              { text: gt`More info`, onPress: () => void Linking.openURL(helpUrl) },
+              { text: gt`More info`, onPress: () => void openExternalLink(helpUrl) },
             ])
           }
         />

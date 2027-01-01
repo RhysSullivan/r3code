@@ -45,7 +45,7 @@ function rowTitle(
   return promptTitle(prompt);
 }
 
-function rowTone(status: OrchestrationV2Subagent["status"]): SubagentRowTone {
+function rowTone(status: OrchestrationV2Subagent["status"]) {
   if (isActiveSubagentStatus(status)) return "working";
   if (status === "completed") return "completed";
   if (status === "failed") return "failed";

@@ -7,9 +7,9 @@ import { LegendList } from "@legendapp/list/react-native";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { AppBar } from "../../components/ui/AppBar";
 import type { AppBarMenuItem } from "../../components/ui/AppBar.types";
-import { getReviewSectionIdForCheckpoint, type ReviewSectionItem } from "./reviewModel";
+import { type ReviewSectionItem } from "./reviewModel";
 import { useReviewHeaderPresentation } from "./useReviewHeaderPresentation";
-import { T, useGT, Var, plural, part as gtPart } from "gt-react-native";
+import { T, useGT, plural, part as gtPart } from "gt-react-native";
 import {
   type Ref,
   type ReactElement,
@@ -82,8 +82,6 @@ function ReviewHeader(
     readonly showChangedFilesToggle: boolean;
     readonly gitChoices: ReturnType<typeof useReviewSections>["gitChoices"];
     readonly onSelectGitRepository: (path: string | null) => void;
-    readonly selectedRepositoryKey: string | null;
-    readonly onSelectRepository: (key: string | null) => void;
     readonly fileFilter: ReturnType<typeof useHideTestFilesPreference>;
     readonly onSelectSection: (sectionId: string) => void;
     readonly onReturnToThread: () => void;
@@ -143,7 +141,6 @@ function ReviewHeader(
                         props.sectionMenu.workingTree,
                         gt({ context: "diff section: working tree" })`Uncommitted`,
                       ),
-                      sectionAction(props.sectionMenu.latestTurn, gt`Latest turn`),
                     ],
                   },
                   {
@@ -159,22 +156,7 @@ function ReviewHeader(
                       },
                     ],
                   },
-                  ...(props.sectionMenu.turns.length > 0
-                    ? [
-                        {
-                          id: "turns",
-                          title: gt({ context: "agent turn, diff section menu" })`Turn`,
-                          items: props.sectionMenu.turns.map((section) => ({
-                            id: `section:${section.id}`,
-                            title: section.title,
-                            subtitle: section.subtitle ?? undefined,
-                            selected: section.id === props.selectedSection?.id,
-                            onPress: () => props.onSelectSection(section.id),
-                          })),
-                        },
-                      ]
-                    : []),
-                  ...(props.gitChoices.length > 0 && !props.selectedSection?.repositoryGroups
+                  ...(props.gitChoices.length > 0
                     ? [
                         {
                           id: "git-repositories",
@@ -182,32 +164,9 @@ function ReviewHeader(
                           items: props.gitChoices.map((choice) => ({
                             id: `git-repository:${choice.repositoryPath ?? ""}`,
                             title: choice.name,
-                            selected: choice.selected && props.selectedSection?.kind !== "turn",
+                            selected: choice.selected,
                             onPress: () => props.onSelectGitRepository(choice.repositoryPath),
                           })),
-                        },
-                      ]
-                    : []),
-                  ...(props.selectedSection?.repositoryGroups
-                    ? [
-                        {
-                          id: "repositories",
-                          title: gt`Repository`,
-                          items: [
-                            {
-                              id: "repository:all",
-                              title: gt`All repositories`,
-                              selected: props.selectedRepositoryKey === null,
-                              onPress: () => props.onSelectRepository(null),
-                            },
-                            ...props.selectedSection.repositoryGroups.map((group) => ({
-                              id: `repository:${group.key}`,
-                              title: group.name,
-                              subtitle: group.relativePath || undefined,
-                              selected: group.key === props.selectedRepositoryKey,
-                              onPress: () => props.onSelectRepository(group.key),
-                            })),
-                          ],
                         },
                       ]
                     : []),
@@ -511,9 +470,6 @@ type ReviewSheetProps = StaticScreenProps<{
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly repositoryPath?: string;
-  /** A turn's changed file to open at, from a chat file link's Open diff. */
-  readonly turnCount?: number;
-  readonly path?: string;
 }>;
 
 export function ReviewSheet(props: ReviewSheetProps) {
@@ -525,12 +481,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
   const selectDetail = useSelectWorkspaceDetail();
   const insets = useSafeAreaInsets();
   const { themeAppearance: selectedTheme } = useAppearancePreferences();
-  const {
-    environmentId,
-    threadId,
-    turnCount: initialTurnCount,
-    path: initialPath,
-  } = props.route.params;
+  const { environmentId, threadId } = props.route.params;
   const environment = useEnvironmentPresentation(environmentId);
   const retryEnvironment = useRetryEnvironment();
   const isEnvironmentReady = environment.presentation?.connection.phase === "connected";
@@ -555,34 +506,16 @@ export function ReviewSheet(props: ReviewSheetProps) {
   } = useReviewSections({
     enabled: isEnvironmentReady,
     environmentId,
-    threadId,
     reviewCache,
     repositoryPath: gitRepositoryPath,
   });
   const selectedSection =
     activeSection === null ? null : reviewSectionForRepository(activeSection, gitRepository);
-  const gitRepositoryName = activeSection?.kind === "turn" ? null : gitRepository?.name;
   useReviewDiffPrewarming({
     threadKey: reviewCache.threadKey,
     sections: reviewSections.map((section) => reviewSectionForRepository(section, gitRepository)),
     selectedSectionId: selectedSection?.id ?? null,
   });
-  const [repositorySelection, setRepositorySelection] = useState<{
-    readonly sectionId: string;
-    readonly key: string;
-  } | null>(null);
-  const repositoryGroups = selectedSection?.repositoryGroups;
-  const selectedRepository =
-    repositorySelection !== null && repositorySelection.sectionId === selectedSection?.id
-      ? (repositoryGroups?.find((group) => group.key === repositorySelection.key) ?? null)
-      : null;
-  // A file link's Open diff names a file of one turn; it stays shown even as a hidden test file.
-  const initialFilePath =
-    initialTurnCount !== undefined &&
-    selectedSection?.id ===
-      getReviewSectionIdForCheckpoint({ checkpointTurnCount: initialTurnCount })
-      ? initialPath
-      : undefined;
   const {
     headerDiffSummary,
     nativeReviewDiffData,
@@ -600,14 +533,6 @@ export function ReviewSheet(props: ReviewSheetProps) {
     selectedSection,
     draftMessage,
     draftContext,
-    includePath: initialFilePath,
-    repositoryFilter:
-      selectedRepository === null || repositoryGroups === undefined
-        ? null
-        : {
-            folder: selectedRepository.relativePath,
-            folders: repositoryGroups.map((group) => group.relativePath).join("\0"),
-          },
   });
   // Expo may return null before registration or in older binaries; use the fallback.
   const NativeReviewDiffView = resolveNativeReviewDiffView();
@@ -632,10 +557,6 @@ export function ReviewSheet(props: ReviewSheetProps) {
     if (isRefreshing) setFallbackScrollViewKey((key) => key + 1);
   }
   const reviewFileNavigatorRef = useRef<ReviewFileNavigatorHandle>(null);
-  const initialFileId =
-    initialFilePath === undefined
-      ? undefined
-      : nativeReviewDiffData.files.find((file) => file.path === initialFilePath)?.id;
   const reviewFiles = parsedDiff.kind === "files" ? parsedDiff.files : [];
   // Hidden files keep their viewed and expanded state for when they are shown again.
   const fileVisibility = useReviewFileVisibility({
@@ -650,7 +571,6 @@ export function ReviewSheet(props: ReviewSheetProps) {
       ? reviewCache.viewedFileIdsBySection[selectedSection.id]
       : undefined,
     startsFolded: useAtomValue(diffFilesCollapsedAtom),
-    openedPath: initialFilePath,
   });
   const { collapsedFileIds, toggleExpandedFile, toggleViewedFile, viewedFileIds } = fileVisibility;
   const [quotedToastCount, setQuotedToastCount] = useState(0);
@@ -674,9 +594,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
         ? 128
         : 80;
   const effectiveBottomContentInset = bottomContentInset + selectionBottomInset;
-  const reviewContentKey = selectedSection
-    ? `${selectedSection.id}:${selectedRepository?.key ?? ""}`
-    : null;
+  const reviewContentKey = selectedSection ? selectedSection.id : null;
   const nativeBridge = useNativeReviewDiffBridge({
     threadKey: reviewCache.threadKey,
     sectionId: reviewContentKey,
@@ -704,12 +622,6 @@ export function ReviewSheet(props: ReviewSheetProps) {
     reportShowcaseSceneRendered({ scene: "review", themeId: nativeBridge.themeId });
   };
 
-  const handleSelectRepository = (key: string | null) => {
-    commentSelection.clearSelection();
-    setRepositorySelection(
-      key === null || !selectedSection ? null : { sectionId: selectedSection.id, key },
-    );
-  };
   const handleSelectFile = async (fileId: string | null) => {
     loadVisibleFile(fileId, true);
     commentSelection.clearSelection();
@@ -785,7 +697,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
   };
   const androidHeaderSubtitle = [
     activeSection?.title,
-    selectedRepository?.name ?? gitRepositoryName,
+    gitRepository?.name,
     headerDiffSummary.additions,
     headerDiffSummary.deletions,
   ]
@@ -818,19 +730,6 @@ export function ReviewSheet(props: ReviewSheetProps) {
       children.push(<ReviewNotice key="review-notice" notice={parsedDiffNotice} />);
     }
 
-    if (selectedSection?.unlistedRepositories) {
-      children.push(
-        <ContentBand key="review-unlisted-repositories">
-          <Text className="text-xs leading-normal text-foreground-muted">
-            <T>
-              This turn's changes in <Var>{selectedSection.unlistedRepositories.join(", ")}</Var>{" "}
-              cannot be listed.
-            </T>
-          </Text>
-        </ContentBand>,
-      );
-    }
-
     if (allFilesHidden) {
       children.push(
         <EmptyState
@@ -852,7 +751,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
     return <>{children}</>;
   })();
   const headerSubtitle = [
-    selectedRepository?.name ?? gitRepositoryName,
+    gitRepository?.name,
     headerDiffSummary.additions,
     headerDiffSummary.deletions,
     pendingReviewCommentCount > 0
@@ -888,14 +787,12 @@ export function ReviewSheet(props: ReviewSheetProps) {
         onSelectGitRepository={(path) => {
           commentSelection.clearSelection();
           setGitRepositoryPath(path);
-          if (!activeSection || activeSection.kind === "turn") selectSection("git:working-tree");
+          if (!activeSection) selectSection("git:working-tree");
         }}
         sectionMenu={sectionMenu}
         selectedSection={activeSection}
         showSectionToolbar={showSectionToolbar}
         showChangedFilesToggle={showChangedFilesToggle}
-        selectedRepositoryKey={selectedRepository?.key ?? null}
-        onSelectRepository={handleSelectRepository}
         fileFilter={fileFilter}
         onRefresh={handlePullToRefresh}
         onSelectSection={selectSection}
@@ -956,7 +853,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
                     collapsedFileIdsJson={nativeBridge.collapsedFileIdsJson}
                     collapsedCommentIdsJson={nativeBridge.collapsedCommentIdsJson}
                     contentResetKey={`${reviewCache.threadKey}:${reviewContentKey}`}
-                    initialFileId={initialFileId ?? ""}
+                    initialFileId=""
                     contentWidth={NATIVE_REVIEW_DIFF_CONTENT_WIDTH}
                     contentInsetTop={listHeader ? 0 : topContentInset}
                     contentInsetBottom={effectiveBottomContentInset}
@@ -1008,7 +905,7 @@ export function ReviewSheet(props: ReviewSheetProps) {
                 error ? null : (
                   <ContentStatus
                     title={gt`No review diffs`}
-                    detail={gt`This thread has no ready turn diffs and the worktree diff is empty.`}
+                    detail={gt`There are no branch or uncommitted changes to review.`}
                   />
                 )
               ) : error && selectedSection.diff === null ? null : isFallbackLoadingStatus ? (

@@ -38,7 +38,10 @@ import { findLinkedRoute, findStackRoute, updateLinkedRoute } from "../../lib/ap
 import { rootNavigationRef } from "../../lib/rootNavigation";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { readNewThreadProject } from "../../state/new-thread-project";
+import {
+  readEnvironmentsForNewThreads,
+  readNewThreadProject,
+} from "../../state/new-thread-project";
 import { environmentProjects, projectEnvironment } from "../../state/projects";
 import { composerPullRequests } from "../../state/pull-requests";
 import { environmentServerConfigsAtom } from "../../state/server";
@@ -300,7 +303,10 @@ async function openScratchDraft(request: LinkedDraftRequest) {
   const m = await getMessages();
   const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
   const environmentId = promptLinkScratchEnvironmentId(
-    latestThreadEnvironmentIds(appAtomRegistry.get(environmentThreadShells.threadShellsAtom)),
+    [
+      ...readEnvironmentsForNewThreads(),
+      ...latestThreadEnvironmentIds(appAtomRegistry.get(environmentThreadShells.threadShellsAtom)),
+    ],
     appAtomRegistry
       .get(workspaceConnections.environmentsAtom)
       .filter(

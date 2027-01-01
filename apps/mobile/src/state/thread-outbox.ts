@@ -1,4 +1,5 @@
 import { appAtomRegistry } from "./atom-registry";
+import { noteMessageRestored } from "./message-send-attempts";
 import { createThreadOutboxManager } from "./thread-outbox-manager";
 import type { QueuedThreadMessage } from "./thread-outbox-model";
 import { expoThreadOutboxStorage, flushThreadOutboxWrites } from "./thread-outbox-storage";
@@ -7,7 +8,15 @@ export * from "./thread-outbox-model";
 
 export const threadOutboxManager = createThreadOutboxManager({
   registry: appAtomRegistry,
-  storage: expoThreadOutboxStorage,
+  warn: (message, error) => console.warn(message, error),
+  storage: {
+    ...expoThreadOutboxStorage,
+    load: async () => {
+      const result = await expoThreadOutboxStorage.load();
+      for (const message of result.messages) noteMessageRestored(message.messageId);
+      return result;
+    },
+  },
 });
 
 /** Drain queued mutations too; optimistic publication precedes the durable file write. */

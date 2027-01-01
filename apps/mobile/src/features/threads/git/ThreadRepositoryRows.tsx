@@ -7,7 +7,6 @@ import {
   addableTaskFolderRepositories,
   pinnableThreadRepositories,
   repositorySectionSummary,
-  THREAD_REPOSITORY_SECTIONS_VISIBLE,
   threadChangedRepositories,
   threadRepositorySections,
   type PinnedThreadRepository,
@@ -154,7 +153,6 @@ export function ThreadRepositoryRows(props: {
   const structure = useQuietThreadStructure(threadRef);
   const pinned = useThreadRepositoryPins(threadRef);
   const canReadFiles = useEnvironmentScope(threadRef.environmentId, AuthFilesystemReadScope);
-  const [showAll, setShowAll] = useState(false);
   const [isPickerOpen, setIsPickerOpen] = useState(false);
   const canAddWorktree = useAtomValue(
     filesystemEnvironment.addTaskFolderRepository.permissionAtom(threadRef.environmentId),
@@ -168,7 +166,7 @@ export function ThreadRepositoryRows(props: {
     changed: structure === null ? [] : threadChangedRepositories(structure.projection),
     pinned,
     threadCwd: props.threadCwd,
-    showAll,
+    showAll: true,
     taskFolder,
     reachesTracked: props.reachesTracked,
   });
@@ -191,16 +189,12 @@ export function ThreadRepositoryRows(props: {
       return;
     }
     props.onTaskFolderChange();
-    setShowAll(true);
   };
   const offersPicker =
     props.reachesTracked && canReadFiles && (taskFolder === null || canAddWorktree);
   const explainsEmpty =
     sections.visible.length === 0 && props.explainsEmpty && props.reachesTracked;
   if (sections.visible.length === 0 && !explainsEmpty && !offersPicker) return null;
-  const foldable =
-    sections.hidden.length > 0 ||
-    (showAll && sections.visible.length > THREAD_REPOSITORY_SECTIONS_VISIBLE);
 
   return (
     <ListSection title={gt`Repositories`}>
@@ -219,13 +213,6 @@ export function ThreadRepositoryRows(props: {
           onOpen={props.onOpen}
         />
       ))}
-      {foldable ? (
-        <ListRow
-          icon={showAll ? "chevron.up" : "chevron.down"}
-          label={showAll ? gt`Show fewer` : gt`Show ${{ count: sections.hidden.length }} more`}
-          onPress={() => setShowAll((current) => !current)}
-        />
-      ) : null}
       {offersPicker ? (
         <ListRow
           icon="folder.badge.plus"
@@ -259,7 +246,6 @@ export function ThreadRepositoryRows(props: {
             }
             pinRepositoryToThread(threadRef, repository);
             // Pins beyond the visible few would land folded away, out of sight.
-            if (pinned.length >= THREAD_REPOSITORY_SECTIONS_VISIBLE) setShowAll(true);
             setIsPickerOpen(false);
           }}
         />

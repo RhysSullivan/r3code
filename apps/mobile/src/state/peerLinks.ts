@@ -1,4 +1,6 @@
-import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { environmentThreadShells } from "./threads";
+import { createCaptainReachAtom } from "@t3tools/client-runtime/state/captain";
+import { useAtomValue } from "@effect/atom-react";
 import {
   linkableMachines,
   linkedEnvironmentName,
@@ -8,7 +10,7 @@ import {
 import { createPeerLinkEnvironmentAtoms } from "@t3tools/client-runtime/state/peerLinks";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Atom from "effect/reactivity/Atom";
-import { useContext, useEffect, useEffectEvent, useMemo } from "react";
+import { useEffect, useEffectEvent, useMemo } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime";
 import { useEnvironments } from "./environments";
@@ -20,8 +22,15 @@ import {
 import { relayEnvironmentDiscovery } from "./relay";
 import { useEnvironmentQuery } from "./query";
 import { useAtomCommand } from "./use-atom-command";
+import { useSourceRegistry } from "../native/useSourceRegistry";
 
 export const peerLinkEnvironment = createPeerLinkEnvironmentAtoms(connectionAtomRuntime);
+
+/** Where else the listed captains can take over threads. */
+export const captainReachAtom = createCaptainReachAtom({
+  listedCaptainsAtom: environmentThreadShells.listedCaptainsAtom,
+  linkNamesAtom: (environmentId) => peerLinkEnvironment.names({ environmentId, input: {} }),
+});
 
 const offersLinkedEnvironmentsAtom = Atom.family((environmentId: EnvironmentId) =>
   Atom.make((get) =>
@@ -74,7 +83,7 @@ export function useLinkedEnvironments(
         : wantedOthers.filter((id) => !connectedIds.includes(id)).join("\0"),
   );
   const refreshKey = queried === null || missingKey === "" ? "" : `${queried}\0${missingKey}`;
-  const registry = useContext(RegistryContext);
+  const registry = useSourceRegistry();
   const refreshLacking = useEffectEvent(() => {
     if (queried === null || wantedOthers.length === 0) return;
     const connectedIds = registry.get(connectedEnvironmentIdsAtom);
@@ -111,8 +120,9 @@ export function useLinkedEnvironments(
 }
 
 /**
- * Reads, when called, the name `environmentId` links `target` by, or `undefined`. Keeps the
- * names loaded without re-rendering on any machine's local name, for press handlers.
+ * Reads, when called, the name `environmentId` links `target` by, `undefined` without a link, or
+ * null while `environmentId` has not said. Keeps the names loaded without re-rendering on any
+ * machine's local name, for press handlers.
  */
 export function useLinkedEnvironmentNameReader(environmentId: EnvironmentId | null) {
   const offered = useAtomValue(
@@ -123,19 +133,26 @@ export function useLinkedEnvironmentNameReader(environmentId: EnvironmentId | nu
       ? peerLinkEnvironment.names({ environmentId, input: {} })
       : null,
   );
-  const registry = useContext(RegistryContext);
+  const registry = useSourceRegistry();
   const linkRows = offered ? links.data?.links : undefined;
-  return (target: EnvironmentId): string | undefined =>
-    linkRows === undefined
-      ? undefined
-      : linkedEnvironmentName({
-          links: linkRows,
-          environmentId: target,
-          localLabel:
-            registry
-              .get(environmentIdentitiesAtom)
-              .find((identity) => identity.environmentId === target)?.label ?? null,
-        });
+  return (target: EnvironmentId): string | null | undefined => {
+    if (linkRows === undefined) {
+      const saysNo =
+        environmentId === null ||
+        (!offered &&
+          (registry.get(environmentPresentations.presentationAtom(environmentId))?.serverConfig ??
+            null) !== null);
+      return saysNo ? undefined : null;
+    }
+    return linkedEnvironmentName({
+      links: linkRows,
+      environmentId: target,
+      localLabel:
+        registry
+          .get(environmentIdentitiesAtom)
+          .find((identity) => identity.environmentId === target)?.label ?? null,
+    });
+  };
 }
 
 /**

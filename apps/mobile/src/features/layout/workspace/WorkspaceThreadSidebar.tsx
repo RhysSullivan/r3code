@@ -16,6 +16,7 @@ import { useAdaptiveWorkspaceLayout, useWorkspacePaneState } from "../adaptive-w
 import { openSettings } from "../../settings/settings-navigation";
 import { ThreadNavigationSidebar } from "../../threads/ThreadNavigationSidebar";
 import { useOpenThreadPullRequests } from "../../threads/use-open-thread-pull-requests";
+import type { HomePage } from "./navigation-tab-order";
 import { useSelectWorkspaceDetail } from "./useSelectWorkspaceDetail";
 import { readNewThreadProject } from "../../../state/new-thread-project";
 
@@ -44,8 +45,8 @@ function selectedThreadKey(state: { readonly index: number; readonly routes: rea
   }
 }
 
-/** The thread list in the workspace's sidebar column. */
-export function WorkspaceThreadSidebar() {
+/** A page of Home in the workspace's sidebar column. */
+export function WorkspaceThreadSidebar(props: { readonly page: HomePage }) {
   const navigation = useNavigation();
   const { layout, setPrimarySidebarSearchQuery, revealPrimarySidebar, openWorkspaceTab } =
     useAdaptiveWorkspaceLayout();
@@ -60,6 +61,7 @@ export function WorkspaceThreadSidebar() {
   const tabActive = use(NativeWorkspaceTabActivityContext)?.active ?? true;
   return (
     <ThreadNavigationSidebar
+      page={props.page}
       width={layout.listPaneWidth ?? 0}
       visible={panes.primarySidebarVisible && tabActive}
       onRequestVisibility={revealPrimarySidebar}

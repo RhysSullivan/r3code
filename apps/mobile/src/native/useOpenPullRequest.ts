@@ -1,3 +1,5 @@
+import { githubWebUrl } from "@t3tools/client-runtime/change-request-links";
+import { personalClient } from "../lib/personalClient";
 import { useNavigation, useRoute, StackActions } from "@react-navigation/native";
 import { isStandaloneIssueLink, resolveIssueLinkTarget } from "@t3tools/client-runtime/issue-links";
 import {
@@ -7,7 +9,7 @@ import {
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { useProjects, useThreadShell } from "../state/entities";
-import { tryOpenWebLink } from "../lib/openExternalUrl";
+import { openExternalLink } from "../lib/openExternalUrl";
 import { appAtomRegistry } from "../state/atom-registry";
 import { environmentServerConfigsAtom } from "../state/server";
 import { issueTrackerEnvironment } from "../state/issueTrackers";
@@ -42,6 +44,9 @@ export function useNavigateToPullRequest(options?: { readonly replace?: boolean 
   });
   return async (url: string, context: PullRequestContext | null) => {
     const isLatestPress = takeLatestPress();
+    const github = personalClient && githubWebUrl(url);
+    if (github) return openExternalLink(github, "pull-request");
+    if (personalClient) return openExternalLink(url, "pull-request");
     // Read at press time so a config push does not hand every link a new handler.
     const serverConfigs = appAtomRegistry.get(environmentServerConfigsAtom);
     const destination = nativePullRequestDestination(url, context, projects, (environmentId) =>
@@ -68,7 +73,7 @@ export function useNavigateToPullRequest(options?: { readonly replace?: boolean 
               trackers: connections?._tag === "Success" ? connections.value : undefined,
             })
           : null;
-      if (!issue || !environmentId) return tryOpenWebLink(url, "pull-request");
+      if (!issue || !environmentId) return openExternalLink(url, "pull-request");
       const candidate = pullRequestCandidateForIssueLink(url, issue.ref);
       if (candidate) {
         const preview = await readPreview({ environmentId, input: candidate.target });
@@ -86,7 +91,7 @@ export function useNavigateToPullRequest(options?: { readonly replace?: boolean 
           return true;
         }
         // A dropped connection says nothing about what the link names; the browser knows.
-        if (isAtomCommandInterrupted(preview)) return tryOpenWebLink(url, "pull-request");
+        if (isAtomCommandInterrupted(preview)) return openExternalLink(url, "pull-request");
       }
       const issueParams = {
         environmentId,

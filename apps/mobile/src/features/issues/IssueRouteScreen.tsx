@@ -1,4 +1,8 @@
-import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { githubReferenceUrl } from "@t3tools/client-runtime/change-request-links";
+import { NearbyEnd, useLoadNearby } from "../../lib/useLoadNearby";
+import { personalClient } from "../../lib/personalClient";
+import { ExternalReferenceScreen } from "../../native/ExternalReferenceScreen";
+import { useAtomValue } from "@effect/atom-react";
 import { StackActions, useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { issueEventSentence } from "@t3tools/client-runtime/issue-presentation";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
@@ -17,9 +21,9 @@ import type {
 } from "@t3tools/contracts/issue";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { T, useGT, useMessages, plural, part } from "gt-react-native";
-import { useContext, useState } from "react";
+import { useState } from "react";
 import { Platform, Pressable, Share, View } from "react-native";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { KeyboardStickyView } from "react-native-keyboard-controller";
 
 import { RelativeTime } from "../../components/RelativeTime";
@@ -27,7 +31,6 @@ import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppBar } from "../../components/ui/AppBar";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { AppText as Text } from "../../components/ui/AppText";
-import { Button } from "../../components/ui/Button";
 import { Chip } from "../../components/ui/Chip";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { Menu } from "../../components/ui/Menu";
@@ -70,6 +73,7 @@ import {
   issueStatus,
   useIssueAccess,
 } from "./issuePresentation";
+import { useSourceRegistry } from "../../native/useSourceRegistry";
 
 type IssueAccess = NonNullable<ReturnType<typeof useIssueAccess>>;
 
@@ -257,7 +261,7 @@ function LinkedPullRequests(props: {
             accessibilityRole="button"
             accessibilityLabel={gt`${{ status: status.label }} pull request ${{ number: String(link.number) }}, ${{ title: link.title }}`}
             onPress={() =>
-              sameHost
+              sameHost && !personalClient
                 ? navigation.dispatch(
                     StackActions.push("PullRequest", {
                       environmentId: props.params.environmentId,
@@ -267,7 +271,7 @@ function LinkedPullRequests(props: {
                       ...(props.params.host ? { host: props.params.host } : {}),
                     }),
                   )
-                : void tryOpenExternalUrl(link.url)
+                : void openExternalLink(link.url)
             }
             className="flex-row items-center gap-2 rounded-2xl bg-grouped-card p-3 active:opacity-70"
           >
@@ -414,6 +418,10 @@ function IssueEventRow({
   const sameHost = sourceControlClients.find(params.tracker) !== undefined;
   const openSource = (target: IssueEventReference) => {
     const host = params.host ? { host: params.host } : {};
+    if (personalClient && (target.kind !== "issue" || params.tracker === "github")) {
+      void openExternalLink(target.url);
+      return;
+    }
     if (target.kind === "issue") {
       navigation.dispatch(
         StackActions.push("Issue", {
@@ -436,7 +444,7 @@ function IssueEventRow({
         }),
       );
     } else {
-      void tryOpenExternalUrl(target.url);
+      void openExternalLink(target.url);
     }
   };
   return (
@@ -500,6 +508,13 @@ function IssueLoadingBody() {
 
 // Selecting another issue reuses this route, so the draft, older comments and errors are keyed.
 export function IssueRouteScreen({ route }: StaticScreenProps<IssueParams>) {
+  const { tracker, host, scope, issueKey, initialSummary } = route.params;
+  if (personalClient && tracker === "github")
+    return (
+      <ExternalReferenceScreen
+        url={initialSummary?.url ?? githubReferenceUrl(host, scope, "issues", issueKey)}
+      />
+    );
   return <IssueRoute key={issueParamsKey(route.params)} params={route.params} />;
 }
 
@@ -525,7 +540,7 @@ function IssueRoute({ params }: { readonly params: IssueParams }) {
   const detailAtom = issueEnvironment.detail(target);
   const detailQuery = useEnvironmentQuery(detailAtom);
   const pullRefresh = usePullToRefresh(detailAtom);
-  const registry = useContext(RegistryContext);
+  const registry = useSourceRegistry();
   const [pager] = useState(() => createIssueCommentPager(detailAtom));
   const { comments, nextCursor, loadingOlder, canLoadOlder } = useAtomValue(pager.view);
   const detail = detailQuery.data;
@@ -579,6 +594,9 @@ function IssueRoute({ params }: { readonly params: IssueParams }) {
     });
     if (failure) setOlderCommentsError(gt`Older comments could not be read.`);
   };
+  const nearby = useLoadNearby(nextCursor, () => {
+    if (canLoadOlder) void loadOlder();
+  });
   const submitComment = (body: string, audience?: IssueCommentAudience) =>
     access?.comment === true
       ? run("comment", () => postComment({ ...target, input: { ...target.input, body, audience } }))
@@ -640,7 +658,7 @@ function IssueRoute({ params }: { readonly params: IssueParams }) {
                         id: "open-on-host",
                         title: gt`Open on the tracker`,
                         icon: "arrow.up.right",
-                        onPress: () => void tryOpenExternalUrl(url),
+                        onPress: () => void openExternalLink(url),
                       },
                       {
                         id: "copy-link",
@@ -670,6 +688,7 @@ function IssueRoute({ params }: { readonly params: IssueParams }) {
           ) : null}
           {/* Not a bare marker: Android wraps a refreshable scroll view, which the marker rejects. */}
           <NativeScrollView
+            {...nearby.scroll}
             className="flex-1"
             contentInsetAdjustmentBehavior="automatic"
             keyboardShouldPersistTaps="handled"
@@ -764,11 +783,7 @@ function IssueRoute({ params }: { readonly params: IssueParams }) {
                           : gt`Activity`}
                       </PullRequestSectionHeading>
                       {nextCursor !== null ? (
-                        <Button
-                          label={loadingOlder ? gt`Loading…` : gt`Load older comments`}
-                          disabled={busy !== null || !canLoadOlder}
-                          onPress={() => void loadOlder()}
-                        />
+                        <NearbyEnd {...nearby.end} loading={loadingOlder} />
                       ) : null}
                       {detail.commentsUnavailable ? (
                         <Text className="text-sm text-foreground-muted">

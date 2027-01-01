@@ -25,7 +25,7 @@ import { useMessages, useGT, select } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import type { MenuProps } from "../../components/ui/Menu.types";
 import type { EnvironmentRuntimeState } from "../../state/remote-runtime-types";
 import { useEnvironmentScope } from "../../state/session";
@@ -211,7 +211,7 @@ export function useLinkedPullRequestActions(input: {
   const onMenuAction = (link: ThreadPullRequestLink, action: string) => {
     if (action === "copy") copyTextWithHaptic(link.url, { target: "pull request link" });
     else if (action === "browser")
-      void tryOpenExternalUrl(link.url, "pull-request").then((opened) => {
+      void openExternalLink(link.url, "pull-request").then((opened) => {
         if (!opened) {
           const term = changeRequestTermKind(
             (

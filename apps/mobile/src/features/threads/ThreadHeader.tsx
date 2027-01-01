@@ -51,10 +51,15 @@ export function ThreadHeader(props: {
   readonly activityMenu?: AppBarMenu | null;
   readonly onReturnToThread?: () => void;
   readonly draft?: boolean;
+  readonly onNewChat?: () => void;
   readonly hasThreadCwd: boolean;
   readonly cwd: string | null;
   readonly inspectorMode: ThreadInspectorMode | null;
   readonly onOpenFilesInspector: () => void;
+  /** The Claude Project the thread belongs to. */
+  readonly onOpenProject?: (() => void) | undefined;
+  /** Only in a project's main chat. */
+  readonly onOpenResponsibilities?: (() => void) | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -144,6 +149,33 @@ export function ThreadHeader(props: {
   const openInEditor = useAtomCommand(shellEnvironment.openInEditor, { reportFailure: false });
   const filesVisible = props.inspectorMode === "files" && panes.auxiliaryPaneVisible;
   const actions: AppBarAction[] = [];
+  if (props.onOpenResponsibilities) {
+    actions.push({
+      accessibilityLabel: gt`Responsibilities`,
+      icon: "checkmark.circle",
+      visibilityPriority: "high",
+      onPress: props.onOpenResponsibilities,
+    });
+  }
+  if (props.onOpenProject) {
+    actions.push({
+      accessibilityLabel: gt({
+        context: "button, opens the project a chat belongs to",
+      })`Project`,
+      icon: "info.circle",
+      visibilityPriority: "high",
+      onPress: props.onOpenProject,
+    });
+  }
+  if (props.onNewChat) {
+    actions.push({
+      accessibilityLabel: gt`New chat`,
+      icon: "square.and.pencil",
+      // A project's main chat hands new work to its captain, and its bar has little room.
+      ...(props.onOpenResponsibilities ? {} : { visibilityPriority: "high" as const }),
+      onPress: props.onNewChat,
+    });
+  }
   if (props.hasThreadCwd) {
     actions.push({
       accessibilityLabel: filesVisible ? gt`Close files` : gt`Open files`,

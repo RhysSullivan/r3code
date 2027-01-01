@@ -407,6 +407,19 @@ it.each(["new", "saved"])("blocks a %s draft after its project is removed", asyn
   });
 });
 
+it("remembers a machine picked by hand when the draft changes to another project", async () => {
+  using screen = setup();
+  await screen.render(true, screen.projects[0]);
+  expect(screen.current.pickedEnvironmentId).toBeNull();
+  const other = screen.projects.find(
+    ({ environmentId }) => environmentId !== screen.projects[0]!.environmentId,
+  )!;
+  await act(async () => screen.current.switchEnvironment(other.environmentId));
+  expect(screen.current.pickedEnvironmentId).toBe(other.environmentId);
+  act(() => screen.current.setProject(other));
+  expect(screen.current.pickedEnvironmentId).toBe(other.environmentId);
+});
+
 it("selects the checkout an open draft moved to when its own was removed", async () => {
   using screen = setup();
   await screen.render(true, screen.projects[0]);

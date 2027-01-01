@@ -29,7 +29,7 @@ import * as Dialog from "../../components/ui/Dialog";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { cn } from "../../lib/cn";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentSessionId } from "../../state/session";
@@ -100,7 +100,7 @@ function QuestionCard(props: {
       {props.inline === true ? null : (
         <View className="flex-row items-center gap-2">
           <Text className="font-t3-medium text-xs text-warning-foreground">
-            {gt({ context: "workflow run status: it waits on a person" })`Needs you`}
+            {gt({ context: "workflow run status: it waits on a person" })`Waiting`}
           </Text>
           <Text className="text-xs text-foreground-muted">
             <RelativeTime timestamp={question.askedAt} sentence={askedAgo} />
@@ -116,7 +116,7 @@ function QuestionCard(props: {
           key={`${link.label}:${link.url}`}
           tone="text"
           label={link.label}
-          onPress={() => void tryOpenExternalUrl(link.url)}
+          onPress={() => void openExternalLink(link.url)}
         />
       ))}
       <View className="gap-2 pt-1">

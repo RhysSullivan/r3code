@@ -14,14 +14,15 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { useDeadlinePassed } from "../../lib/clock";
+import { LEGAL_URL } from "./lib/legal-document-url";
 import { openStorePage, storePlatform, storeUpdateAtom } from "../app-store/storeUpdate";
 import {
   type AppUpdateCheckState,
   registerHiddenUpdateTap,
-  runAppUpdateCheck,
-} from "../updates/app-updates";
+} from "@t3tools/client-runtime/app-updates";
+import { isAppUpdateCheckAvailable, runAppUpdateCheck } from "../updates/app-updates";
 import { SettingsRow } from "./components/SettingsRow";
 import { SettingsSection } from "./components/SettingsSection";
 import { SettingsScreen } from "./components/SettingsScreen";
@@ -146,7 +147,7 @@ function AppSettingsSection() {
       <SettingsRow
         icon="star"
         label={gt`Rate T3 Code`}
-        onPress={() => void tryOpenExternalUrl(storeReviewUrl(storePlatform))}
+        onPress={() => void openExternalLink(storeReviewUrl(storePlatform))}
       />
       <SettingsRow icon="internaldrive" label={gt`Client Storage`} target="SettingsClientStorage" />
       <SettingsRow icon="stethoscope" label={gt`Diagnostics`} target="SettingsDiagnostics" />
@@ -155,7 +156,19 @@ function AppSettingsSection() {
         label={gt`Open source licenses`}
         target="SettingsOpenSourceLicenses"
       />
-      <SettingsRow icon="doc.text" label={gt`Legal`} fullScreenTarget="SettingsLegal" />
+      <SettingsRow
+        icon="doc.text"
+        label={gt`Legal`}
+        onPress={() => void openExternalLink(LEGAL_URL, "external-link")}
+      />
+      {isAppUpdateCheckAvailable() && Constants.expoConfig?.extra?.personalPairing ? (
+        <SettingsRow
+          label={gt`Check for updates`}
+          icon="arrow.clockwise"
+          disabled={busy}
+          onPress={() => void checkForUpdate()}
+        />
+      ) : null}
       <Pressable
         accessibilityLabel={gt`Version ${{ version: versionLabel }}`}
         accessibilityRole="text"
@@ -169,7 +182,7 @@ function AppSettingsSection() {
           icon="git.commit"
           label={gt({ context: "a git commit" })`Commit`}
           value={commit}
-          onPress={() => void tryOpenExternalUrl(appCommitUrl(commit))}
+          onPress={() => void openExternalLink(appCommitUrl(commit))}
         />
       ) : null}
     </SettingsSection>

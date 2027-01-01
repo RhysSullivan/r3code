@@ -1,7 +1,15 @@
-import { act, type ReactNode } from "react";
+import type { LegendListRef } from "@legendapp/list/react-native";
+import { act, useSyncExternalStore, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vite-plus/test";
 
+import {
+  cancelReloadPosition,
+  reloadPosition,
+  subscribeReloadPosition,
+} from "@t3tools/client-runtime/reload-page";
+import { reloadNavigationState } from "../updates/reload-page";
+import { usePagedReloadScroll } from "./usePagedReloadScroll";
 import type { ThreadDetailScreenProps } from "./ThreadDetailScreen";
 import { ThreadScreenBinding, ThreadScreenHost } from "./ThreadScreenHost";
 
@@ -102,3 +110,58 @@ describe("ThreadScreenHost", () => {
     expect(sendOnB()).toBe("from b");
   });
 });
+
+it.each([false, true])(
+  "loads one detached page and honors intervening input (cancel=%s)",
+  async (cancel) => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    using _globals = { [Symbol.dispose]: () => vi.unstubAllGlobals() };
+    const root = createRoot(document.createElement("div"));
+    using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
+    const position = { rowId: "old", throughEntryId: "old", offsetWithinRow: 50 };
+    reloadNavigationState({
+      name: "Thread",
+      tab: "threads",
+      environmentId: "host",
+      threadId: "chat",
+      position,
+    });
+    const scrollToIndex = vi.fn(async () => {});
+    const listRef = { current: { scrollToIndex } as unknown as LegendListRef };
+    const history = { loading: false, error: null, onLoadThrough: vi.fn() };
+    function Feed({ loaded }: { loaded: boolean }) {
+      const openingPosition = useSyncExternalStore(subscribeReloadPosition, () =>
+        reloadPosition("host", "chat"),
+      );
+      const rows = loaded ? [{ id: "before" }, { id: "old" }, { id: "tail" }] : [{ id: "tail" }];
+      const landing = usePagedReloadScroll({
+        environmentId: "host",
+        threadId: "chat",
+        openingPosition,
+        rows,
+        feed: rows,
+        listRef,
+        history,
+        ready: true,
+        superseded: false,
+        contentTopInsetOffset: 116,
+      });
+      return <div>{landing ? "landing" : "normal"}</div>;
+    }
+    await act(async () => root.render(<Feed loaded={false} />));
+    await act(async () => root.render(<Feed loaded={false} />));
+    expect(history.onLoadThrough).toHaveBeenCalledExactlyOnceWith("old");
+    expect(scrollToIndex).not.toHaveBeenCalled();
+    if (cancel) act(cancelReloadPosition);
+    await act(async () => root.render(<Feed loaded />));
+    await act(async () => root.render(<Feed loaded />));
+    if (cancel) expect(scrollToIndex).not.toHaveBeenCalled();
+    else
+      expect(scrollToIndex).toHaveBeenCalledExactlyOnceWith({
+        index: 1,
+        viewOffset: -166,
+        animated: false,
+      });
+    expect(reloadPosition("host", "chat")).toBeUndefined();
+  },
+);

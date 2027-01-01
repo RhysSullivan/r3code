@@ -25,6 +25,7 @@ import { withKnownPullRequestSummary } from "../../state/use-thread-pr";
 import {
   currentWorkspaceSelections,
   workspaceSelectionCheck,
+  workspaceThreadReopening,
 } from "./workspace/workspace-selection-store";
 import { workspaceTabColumns, workspaceTabPage } from "./workspace/workspace-tab-navigation";
 import { Platform, StyleSheet, View } from "react-native";
@@ -37,8 +38,10 @@ import { scopedThreadKey } from "../../lib/scopedEntities";
 import { WorkspaceTabsProvider, useWorkspaceTabs } from "./workspace/WorkspaceTabsContext";
 import { WorkspaceNativeTabs } from "./workspace/WorkspaceNativeTabs.ios";
 import { WorkspaceTabDock } from "./workspace/WorkspaceTabDock";
-import { NAVIGATION_TAB_ORDER } from "./workspace/navigation-tab-order";
-import { workspaceUsesColumns } from "./workspace/workspace-tabs-state";
+import { isHomePage, NAVIGATION_TAB_ORDER } from "./workspace/navigation-tab-order";
+import type { WorkspaceTab } from "./workspace/workspace-tabs-state";
+import { threadRefOf } from "./workspace/homePage";
+import { workspaceTabOf, workspaceUsesColumns } from "./workspace/workspace-tabs-state";
 import { useWorkspaceCompose } from "./workspace/useWorkspaceCompose";
 import { selectedIssueKeyOf } from "../issues/issueParams";
 import { isSettingsRoute, settingsOpenIn } from "../settings/settings-navigation";
@@ -187,14 +190,28 @@ function ColumnScreen(props: {
   );
 }
 
-function EmptyDetailHeader() {
+function EmptyDetailHeader({ threads }: { threads: boolean }) {
+  const gt = useGT();
+  const compose = useWorkspaceCompose();
   const sidebarItem = useWorkspaceSidebarHeaderItem();
   return (
     <V5StackHeader
       options={{
         headerShown: true,
-        title: "",
+        title: threads ? gt({ context: "screen title, list of chat threads" })`Threads` : "",
         unstable_headerLeftItems: () => (sidebarItem ? [sidebarItem] : []),
+        unstable_headerRightItems: () =>
+          threads && compose
+            ? [
+                {
+                  type: "button",
+                  icon: { type: "sfSymbol", name: "square.and.pencil" },
+                  label: compose.label,
+                  accessibilityLabel: compose.label,
+                  onPress: compose.onPress,
+                },
+              ]
+            : [],
       }}
       canGoBack={false}
       column="detail"
@@ -210,6 +227,7 @@ function WorkspaceColumns(
     layout,
     setPrimarySidebarVisible,
     toggleAuxiliaryPane,
+    hideAuxiliaryPane,
     startNewTask,
     openWorkspaceTab,
     nativeInspectorWidth,
@@ -270,9 +288,7 @@ function WorkspaceColumns(
   const workspaceTabs = useWorkspaceTabs();
   const selectedTab = workspaceTabs?.state.selectedTab;
   const settingsOpen = workspaceTabs?.settingsOpen ?? false;
-  const openNewTask = startNewTask;
-  // The cover detail rail needs room for thread tools above the fixed tabs.
-  const compose = useWorkspaceCompose();
+
   // Animating a detail change during prewarm can leave the columns at their pre-rotation size.
   // The page a tab opens with should also appear in place on first selection.
   const tabActivity = use(NativeWorkspaceTabActivityContext);
@@ -305,9 +321,10 @@ function WorkspaceColumns(
     inspector.visible &&
     ownedRouteKey !== undefined &&
     ownedRouteKey === inspector.routeKey;
-  const hideInspector = () => {
+  const closeInspector = () => {
     if (showInspector) toggleAuxiliaryPane();
   };
+  const showEmptyDetail = layout.usesSplitView && !activeDetailKey;
   const compactColumn = activeDetailKey ? "secondary" : "primary";
   const hostRef = useRef<SplitHostCommands>(null);
   const { followAppearance, onCollapse, onExpand } = useCollapsedSplitColumn({
@@ -366,7 +383,10 @@ function WorkspaceColumns(
       preferredSplitBehavior={
         !sidebarByOrientation && layout.variant === "medium" ? "overlay" : "tile"
       }
-      portraitPreferredSplitBehavior={sidebarByOrientation ? "overlay" : undefined}
+      portraitPreferredSplitBehavior={
+        // An inspector takes the behavior on too, and would cover the page it belongs beside.
+        sidebarByOrientation ? (showInspector ? "tile" : "overlay") : undefined
+      }
       portraitPreferredDisplayMode={
         sidebarByOrientation ? sidebarDisplayMode(sidebarByOrientation.portrait, true) : undefined
       }
@@ -406,7 +426,9 @@ function WorkspaceColumns(
       displayModeButtonVisibility="never"
       presentsWithGesture
       showInspector={showInspector}
-      onInspectorHide={hideInspector}
+      onInspectorHide={() => {
+        if (showInspector) hideAuxiliaryPane();
+      }}
       columnMetrics={{
         minimumPrimaryColumnWidth: layout.variant === "medium" ? primaryColumnWidth : 280,
         maximumPrimaryColumnWidth:
@@ -438,19 +460,18 @@ function WorkspaceColumns(
         <Stack.Host>
           <Stack.Screen
             screenKey="workspace-empty"
-            activityMode={layout.usesSplitView && !activeDetailKey ? "attached" : "detached"}
+            activityMode={showEmptyDetail ? "attached" : "detached"}
           >
             <PaneContext value="content">
-              <EmptyDetailHeader />
+              <EmptyDetailHeader threads={!settingsOpen && isHomePage(selectedTab)} />
             </PaneContext>
             <ColumnContent column="empty-detail">
-              <WorkspaceEmptyDetail
-                tab={settingsOpen ? "settings" : selectedTab}
-                onStartNewTask={
-                  // The Duo's sidebar carries compose; iPad also offers the empty-state action.
-                  deviceType === "duo-unfolded" && compose ? undefined : openNewTask
-                }
-              />
+              {showEmptyDetail ? (
+                <WorkspaceEmptyDetail
+                  onStartNewTask={startNewTask}
+                  tab={settingsOpen ? "settings" : selectedTab}
+                />
+              ) : null}
             </ColumnContent>
           </Stack.Screen>
           {screens.routes.map((route) => {
@@ -473,7 +494,7 @@ function WorkspaceColumns(
       </Split.Column>
       <InspectorColumnScreens
         content={inspector.content}
-        onClose={hideInspector}
+        onClose={closeInspector}
         overlay={
           showInspector ? (
             <GestureHandlerRootView
@@ -689,10 +710,25 @@ function WorkspaceStackNavigator({
       return !isPresentedRoute(descriptors[route.key]?.options);
     }),
   );
+  const opened = state.routes.find((route) => route.name !== "Home");
+  const openedThread = threadRefOf(opened);
   return (
     <NativeWorkspaceModeContext value={usesNativeWorkspaceColumns}>
-      <NavigationContent>
-        <WorkspaceTabsProvider settingsOpen={settingsOpen}>
+      <WorkspaceTabsProvider
+        settingsOpen={settingsOpen}
+        initialTab={
+          (state.routes[0] as { reloadTab?: WorkspaceTab })?.reloadTab ??
+          workspaceTabOf(opened?.name)
+        }
+        // A chat the app reopened by itself stays beside the page it was left on.
+        initialThread={
+          openedThread !== null &&
+          workspaceThreadReopening(openedThread.environmentId, openedThread.threadId) === null
+            ? openedThread
+            : null
+        }
+      >
+        <NavigationContent>
           <WorkspaceStackView
             nativeColumns={usesNativeWorkspaceColumns}
             {...rest}
@@ -701,8 +737,8 @@ function WorkspaceStackNavigator({
             descriptors={descriptors}
             navigation={navigation}
           />
-        </WorkspaceTabsProvider>
-      </NavigationContent>
+        </NavigationContent>
+      </WorkspaceTabsProvider>
     </NativeWorkspaceModeContext>
   );
 }

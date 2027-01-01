@@ -1,3 +1,4 @@
+const fs = require("node:fs");
 const path = require("node:path");
 const { getDefaultConfig } = require("expo/metro-config");
 const { withUniwindConfig } = require("uniwind/metro");
@@ -55,8 +56,19 @@ config.transformer = {
   },
 };
 
+// Metro's cache does not see these files, though every module's text depends on them.
+config.cacheVersion = [
+  config.cacheVersion,
+  ...["product-name.ts", "product-name-babel.cjs"].map((file) =>
+    fs.readFileSync(path.join(workspaceRoot, "scripts/lib", file), "utf8"),
+  ),
+].join("\n");
+
 module.exports = withUniwindConfig(config, {
   cssEntryFile: "./global.css",
   extraThemes,
   polyfills: { rem: 14 },
 });
+
+// Uniwind sets its own transformer, which this one calls.
+module.exports.transformerPath = require.resolve("./product-name-transform-worker.cjs");

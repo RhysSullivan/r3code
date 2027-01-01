@@ -2,10 +2,15 @@ import { useAtomValue } from "@effect/atom-react";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import * as DateTime from "effect/DateTime";
 import { part, plural, useGT, useMessages } from "gt-react-native";
-import { Pressable } from "react-native";
+import { useState, type ReactNode } from "react";
+import { Pressable, ScrollView } from "react-native";
 import { StackActions, useNavigation } from "@react-navigation/native";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { isActiveSubagentStatus } from "@t3tools/client-runtime/state/subagentRuntime";
+import {
+  AGENT_ROWS_BEFORE_SCROLL,
+  AGENT_ROWS_PAGE,
+  isActiveSubagentStatus,
+} from "@t3tools/client-runtime/state/subagentRuntime";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
 import { AppText as Text } from "../../components/ui/AppText";
@@ -47,6 +52,37 @@ function AgentElapsed({
   ) : null;
 }
 
+/** Past a few agents, the rows scroll in an area of their own and load as it does. */
+function AgentRows(props: {
+  readonly children: ReactNode;
+  readonly continues: boolean | undefined;
+  readonly count: number;
+  readonly onEndNear: () => void;
+}) {
+  const scrolls = props.count > AGENT_ROWS_BEFORE_SCROLL;
+  return (
+    <WorkLogBlock continues={props.continues}>
+      {scrolls ? (
+        <ScrollView
+          nestedScrollEnabled
+          // At its edge, a drag moves the chat instead of bouncing here.
+          bounces={false}
+          style={{ maxHeight: 300 }}
+          scrollEventThrottle={100}
+          onScroll={({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }) => {
+            const left = contentSize.height - contentOffset.y - layoutMeasurement.height;
+            if (left < layoutMeasurement.height) props.onEndNear();
+          }}
+        >
+          {props.children}
+        </ScrollView>
+      ) : (
+        props.children
+      )}
+    </WorkLogBlock>
+  );
+}
+
 export function ThreadSubagentGroup(props: {
   readonly entry: Extract<ThreadFeedEntry, { type: "activity-group" }>;
   readonly onToggle: (groupId: string, anchorKey: string) => void;
@@ -79,9 +115,17 @@ export function ThreadSubagentGroup(props: {
     };
   });
   const reach = useLinkedThreadReach(props.environmentId, agents);
+  const [mounted, setMounted] = useState(AGENT_ROWS_PAGE);
+  // In launch order: this scroll view cannot hold its place if a finished agent moved down.
+  const rows = agents.slice(0, mounted);
   return (
-    <WorkLogBlock continues={props.entry.continuesWorkLog}>
-      {agents.map((agent) => {
+    <AgentRows
+      key={props.entry.id}
+      continues={props.entry.continuesWorkLog}
+      count={agents.length}
+      onEndNear={() => setMounted(rows.length + AGENT_ROWS_PAGE)}
+    >
+      {rows.map((agent) => {
         const presentation = resolveSubagentRowPresentation(agent, false, messages);
         // A task in a linked environment opens there, if this app is connected to it.
         const target = subagentThreadTarget(
@@ -163,6 +207,6 @@ export function ThreadSubagentGroup(props: {
           </Text>
         </Pressable>
       ) : null}
-    </WorkLogBlock>
+    </AgentRows>
   );
 }

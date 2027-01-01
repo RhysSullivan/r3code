@@ -8,7 +8,7 @@ import { useMemo, useCallback, type Dispatch, type SetStateAction } from "react"
 import { useProjects, useQuietThreadShell, useServerConfigs } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
 import { threadFamilies } from "../../state/threads";
-import { createDraft } from "./scheduledTaskDraft";
+import { createDraft } from "@t3tools/client-runtime/scheduled-task-draft";
 import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
 import { settingsTargetsForProject } from "./settings-environment-filter.logic";
 

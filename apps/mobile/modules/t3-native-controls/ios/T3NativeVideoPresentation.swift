@@ -5,6 +5,7 @@ final class T3NativeVideoPresentation: NSObject, AVPlayerViewControllerDelegate,
   UIAdaptivePresentationControllerDelegate {
   let identifier: String
   private let controller = AVPlayerViewController()
+  private let mediaDrag = T3MediaDrag()
   private let completion: (Error?) -> Void
   private var itemObservation: NSKeyValueObservation?
   private var playbackObservation: NSKeyValueObservation?
@@ -46,6 +47,8 @@ final class T3NativeVideoPresentation: NSObject, AVPlayerViewControllerDelegate,
         onPlaybackChange(player.timeControlStatus == .playing)
       }
     }
+    mediaDrag.source = { T3MediaDrag.provider(url: url, name: title, mime: "video/*") }
+    mediaDrag.attach(to: controller.view)
     controller.delegate = self
     controller.overrideUserInterfaceStyle = .dark
     controller.allowsPictureInPicturePlayback = false

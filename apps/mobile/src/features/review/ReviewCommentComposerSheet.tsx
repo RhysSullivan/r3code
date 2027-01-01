@@ -151,7 +151,10 @@ export function ReviewCommentComposerSheet(props: ReviewCommentComposerSheetProp
         return null;
       });
       if (result === null) return;
-      appendImages(result.attachments, addition);
+      appendImages(
+        result.attachments.filter((attachment) => attachment.type === "image"),
+        addition,
+      );
       if (result.error && isMountedRef.current) {
         Dialog.alert(gt`Could not paste image`, result.error);
       }

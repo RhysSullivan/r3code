@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { StyleSheet, View } from "react-native";
 
+import { RestWhileHidden } from "../../../native/RestWhileHidden";
 import { NativeWorkspaceTabActivityContext } from "../../../native/v5-workspace-context";
 
 /**
@@ -55,7 +56,7 @@ function WorkspaceTabPane<Tab extends string>(props: {
         importantForAccessibility={props.active ? "auto" : "no-hide-descendants"}
         accessibilityElementsHidden={!props.active}
       >
-        {props.renderTab(props.tab)}
+        <RestWhileHidden isHidden={!props.active}>{props.renderTab(props.tab)}</RestWhileHidden>
       </View>
     </NativeWorkspaceTabActivityContext>
   );

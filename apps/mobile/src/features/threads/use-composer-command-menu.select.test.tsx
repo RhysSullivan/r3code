@@ -1,6 +1,11 @@
 import { RegistryContext } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
+import type { TopicProject } from "@t3tools/client-runtime/topic-projects";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  formatComposerContextReference,
+  projectContextRecord,
+} from "@t3tools/shared/composerContextReferences";
 import * as Atom from "effect/reactivity/Atom";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -64,6 +69,7 @@ import {
   composerContextImportsAtom,
   getComposerDraftSnapshot,
   setComposerContextImporting,
+  setComposerDraftContext,
 } from "../../state/use-composer-drafts";
 import { useComposerCommandMenu } from "./use-composer-command-menu";
 
@@ -412,6 +418,60 @@ it("gates visible thread shell subscriptions until @ is typed and reflects live 
     act(() => root.unmount());
     appAtomRegistry.set(visibleThreadShellsAtom, []);
   }
+});
+
+it("mentions a Claude Project as one chip with its identity and main chat", async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const environmentId = EnvironmentId.make("env-1");
+  const coordinatorThreadId = ThreadId.make("main");
+  const copy = {
+    environmentId,
+    project: { slug: "evergreen", name: "Evergreen", coordinatorThreadId, threadIds: [] },
+  } as unknown as TopicProject["primary"];
+  const project: TopicProject = {
+    slug: "evergreen",
+    name: "Evergreen",
+    primary: copy,
+    copies: [copy],
+    assignedThreadIds: [],
+  };
+  vi.mocked(getComposerDraftSnapshot).mockReturnValue({ text: "to @ever", attachments: [] });
+  const onChangeDraftMessage = vi.fn();
+  let menu: ReturnType<typeof useComposerCommandMenu> | undefined;
+  function Probe() {
+    menu = useComposerCommandMenu({
+      draftMessage: "to @ever",
+      ownerKey: "draft",
+      environmentId,
+      threadShells: [threadShell("main", "Evergreen", 1, 0)],
+      topicProjects: [project],
+      projectCwd: null,
+      selectedProviderStatus: null,
+      hasThread: true,
+      hasCompactableConversation: false,
+      onChangeDraftMessage,
+      onOpenModelPicker: vi.fn(),
+    });
+    return null;
+  }
+  const root = createRoot(document.createElement("div"));
+  await act(async () => root.render(<Probe />));
+  // The project stands for its main chat, which is not offered again as a thread.
+  expect(menu?.items.filter(({ type }) => type !== "path")).toMatchObject([
+    { type: "project", label: "Evergreen", description: "Project" },
+  ]);
+  await act(async () => menu?.onSelect(menu.items[0]!));
+  const record = projectContextRecord({
+    environmentId,
+    slug: "evergreen",
+    name: "Evergreen",
+    mainThreadId: coordinatorThreadId,
+  });
+  expect(onChangeDraftMessage).toHaveBeenCalledWith(
+    `to ${formatComposerContextReference(record)} `,
+  );
+  expect(setComposerDraftContext).toHaveBeenCalledWith("draft", { version: 1, records: [record] });
+  act(() => root.unmount());
 });
 
 it.each([

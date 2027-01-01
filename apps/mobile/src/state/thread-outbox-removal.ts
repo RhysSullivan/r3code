@@ -1,6 +1,7 @@
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 
 import { appAtomRegistry } from "./atom-registry";
+import { forgetMessageSend } from "./message-send-attempts";
 import { threadOutboxManager } from "./thread-outbox";
 import type { QueuedThreadMessage } from "./thread-outbox-model";
 import {
@@ -68,6 +69,7 @@ export async function removeThreadOutboxMessage(
   if (removed === null) {
     return false;
   }
+  forgetMessageSend(message.messageId);
   // Clean the removed payload; accepted updates may contain files absent from the caller's snapshot.
   await cleanUpRemovedMessages([removed]);
   return true;

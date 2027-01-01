@@ -42,7 +42,7 @@ import type { SecretTextInputHandle } from "../../components/ui/SecretTextInput.
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { Button } from "../../components/ui/Button";
 import { Chip } from "../../components/ui/Chip";
 
@@ -226,7 +226,7 @@ function PendingSecretRequestForm(props: {
             label={gt`Open ${{ host: link.host }}`}
             tone="secondary"
             fullWidth
-            onPress={() => void tryOpenExternalUrl(link.href, "secret-request")}
+            onPress={() => void openExternalLink(link.href, "secret-request")}
           />
           {/* A link found in the reason is already shown there. */}
           {item.url !== undefined ? (

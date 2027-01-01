@@ -11,7 +11,7 @@ import * as Atom from "effect/reactivity/Atom";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 
 import type { FileBackedComposerAttachment } from "./composerImages";
-import { resolveOwnedComposerAttachmentFileUri } from "./composerAttachmentFiles";
+import { resolveOwnedComposerAttachmentFileUri } from "@t3tools/client-runtime/state/composer-attachment-files";
 import { shareLocalAttachment, type AttachmentPreviewFile } from "./attachmentDownload";
 import { retainComposerAttachmentFileForPreview } from "./composerAttachmentPreviewRetention";
 

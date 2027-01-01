@@ -1,3 +1,4 @@
+import type { ComposerPickedFile } from "../lib/composerImages";
 import { PASTED_TEXT_ATTACHMENT_THRESHOLD_BYTES } from "@t3tools/client-runtime/text-paste";
 import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
 import { collectComposerInlineTokens } from "@t3tools/shared/composerInlineTokens";
@@ -9,6 +10,7 @@ import { requireNativeView } from "expo";
 import { useGT, useMessages } from "gt-react-native";
 import {
   useEffect,
+  useEffectEvent,
   useImperativeHandle,
   useLayoutEffect,
   useMemo,
@@ -104,6 +106,10 @@ interface NativeComposerEditorProps extends ViewProps {
   readonly spellCheck: boolean;
   readonly onComposerChange: (event: NativeEditorEvent) => void;
   readonly onComposerSelectionChange?: (event: NativeEditorEvent) => void;
+  readonly acceptsFileDrops: boolean;
+  readonly onComposerDropFiles?: (
+    event: NativeSyntheticEvent<{ files: readonly ComposerPickedFile[] }>,
+  ) => void;
   readonly onComposerPasteImages?: (event: NativePasteImagesEvent) => void;
   readonly onComposerPasteImagesPending?: (event: NativePasteImagesPendingEvent) => void;
   readonly onComposerContextPress?: (
@@ -141,6 +147,7 @@ export function ComposerEditor({
   textStyle,
   onChangeText,
   onSelectionChange,
+  onDropFiles,
   onPasteImages,
   onPasteImagesPending,
   onPasteText,
@@ -156,6 +163,13 @@ export function ComposerEditor({
   const messages = useMessages();
   const locale = useFormattingLocale();
   const nativeRef = useRef<NativeComposerEditorRef>(null);
+  const pendingAttachments = useRef(0);
+  const releasePendingAttachments = useEffectEvent(() => {
+    if (pendingAttachments.current) onPasteImagesPending?.(-pendingAttachments.current);
+    pendingAttachments.current = 0;
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- hiding the editor replaces its native view and discards in-flight provider callbacks
+  useEffect(() => () => releasePendingAttachments(), []);
   const mostRecentEventCountRef = useRef(0);
   const [mostRecentEventCount, setMostRecentEventCount] = useState(0);
   const [, forceNativeEventRender] = useState(0);
@@ -405,6 +419,8 @@ export function ComposerEditor({
       onComposerSelectionChange={(event) => {
         applyNativeChange(event.nativeEvent, true);
       }}
+      acceptsFileDrops={!!onDropFiles}
+      onComposerDropFiles={(event) => onDropFiles?.(event.nativeEvent.files)}
       onComposerPasteImages={({ nativeEvent }) => {
         if (
           nativeEvent.resetGeneration !== undefined &&

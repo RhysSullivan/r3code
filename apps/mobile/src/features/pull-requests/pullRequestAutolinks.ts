@@ -4,7 +4,7 @@ import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
 
-import { splitLeadingBom } from "../../lib/markdownDocument";
+import { splitLeadingBom } from "@t3tools/shared/markdownHtmlTags";
 
 type MarkdownNode = {
   readonly type: string;

@@ -201,6 +201,8 @@ type NewTaskFlowContextValue = {
     readonly draftId: string;
     readonly kind: "missing" | "pickProject";
   } | null;
+  /** The machine the draft keeps when it changes to another project. */
+  readonly pickedEnvironmentId: EnvironmentId | null;
   readonly selectEnvironment: (environmentId: EnvironmentId) => void;
   readonly switchEnvironment: (environmentId: EnvironmentId) => Promise<boolean>;
   readonly switchingToEnvironmentId: EnvironmentId | null;
@@ -624,6 +626,7 @@ export function NewTaskFlowProvider(
     updateFlow({
       draftKey,
       environmentId,
+      environmentPicked: true,
       projectKey: match ? scopedProjectKey(match.environmentId, match.id) : null,
     });
     const base =
@@ -695,6 +698,7 @@ export function NewTaskFlowProvider(
         const nextText = replaceTriagePlaybookLink(text, triage.value.prompt);
         if (nextText !== text) setComposerDraftText(draftKey, nextText);
       }
+      updateFlow({ environmentPicked: true });
       return true;
     }
     if (!isAtomCommandInterrupted(result)) {
@@ -878,6 +882,9 @@ export function NewTaskFlowProvider(
           ? { startFromOrigin: true }
           : {}),
         ...(mode === "worktree" ? worktreeCreation(workspaceSelection.repositories) : {}),
+        ...(draft.captain && selectedEnvironmentServerConfig?.settings.captainsEnabled
+          ? { captain: true }
+          : {}),
         ...(draft.group ? { group: draft.group } : {}),
       },
       sourceDraftKey: selectedProjectDraftKey,
@@ -1021,6 +1028,7 @@ export function NewTaskFlowProvider(
       (routeDraftResolution.kind === "missing" || routeDraftResolution.kind === "pickProject")
         ? { flowKey, draftId, kind: routeDraftResolution.kind }
         : null,
+    pickedEnvironmentId: flowState.environmentPicked ? selectedEnvironmentId : null,
     selectEnvironment,
     switchEnvironment,
     switchingToEnvironmentId,

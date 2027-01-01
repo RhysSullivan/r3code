@@ -41,15 +41,34 @@ function externalUrlMetadata(url: string): { readonly scheme: string; readonly h
   }
 }
 
-export async function tryOpenExternalUrl(
+/** Only web and contact links may leave the app; anything else is refused before the OS sees it. */
+export function isExternalLink(url: string): boolean {
+  const trimmed = url.trim();
+  if (!/^(?:https?:\/\/|mailto:|tel:)/i.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed.hostname !== "";
+    if (parsed.protocol === "mailto:" || parsed.protocol === "tel:") {
+      return parsed.pathname.trim().length > 0;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/** Opens a link in the phone's own browser, so its password manager and sessions apply. */
+export async function openExternalLink(
   url: string,
   target: ExternalUrlTarget = "external-link",
 ): Promise<boolean> {
+  const trimmed = url.trim();
+  if (!isExternalLink(trimmed)) return false;
   try {
-    await Linking.openURL(url);
+    await Linking.openURL(trimmed);
     return true;
   } catch (cause) {
-    const error = new ExternalUrlOpenError({ target, ...externalUrlMetadata(url), cause });
+    const error = new ExternalUrlOpenError({ target, ...externalUrlMetadata(trimmed), cause });
     console.error(error.message, {
       _tag: error._tag,
       target: error.target,
@@ -59,15 +78,4 @@ export async function tryOpenExternalUrl(
     });
     return false;
   }
-}
-
-/**
- * For a link in rendered text, such as a pull request body: opens web, mail and phone links
- * only.
- */
-export async function tryOpenWebLink(
-  url: string,
-  target: ExternalUrlTarget = "external-link",
-): Promise<boolean> {
-  return /^(?:https?|mailto|tel):/i.test(url) && (await tryOpenExternalUrl(url, target));
 }

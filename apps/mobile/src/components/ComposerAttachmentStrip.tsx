@@ -4,6 +4,7 @@ import { FilePreviewGallery, useFilePreviewGallery } from "./ui/FilePreviewGalle
 import { composerImageGallery } from "../lib/composerImageGallery";
 import { SymbolView } from "./ui/AppSymbol";
 import { wholeUploadPercent } from "@t3tools/client-runtime/upload-progress";
+import { composerAttachmentUploadKey } from "../lib/composerAttachmentUploadQueue";
 import { imageMimeType } from "@t3tools/shared/image";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { ThreadInlineFilePreview } from "../features/threads/ThreadInlineFilePreview";
@@ -24,7 +25,7 @@ import {
   type DraftComposerFileAttachment,
   type DraftComposerImageAttachment,
 } from "../lib/composerImages";
-import { resolveOwnedComposerAttachmentFileUri } from "../lib/composerAttachmentFiles";
+import { resolveOwnedComposerAttachmentFileUri } from "@t3tools/client-runtime/state/composer-attachment-files";
 import { rememberDraftImage } from "../lib/sentImageHandoff";
 import { VideoAttachmentTile } from "./VideoAttachmentTile";
 import { type MediaActionsSource } from "../lib/mediaActionsSource";
@@ -33,6 +34,7 @@ import type { FilePreviewSource } from "./ui/FilePreviewModal";
 import { isPdfFile } from "../lib/filePreview";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
+  composerAttachmentUploadsAtom,
   retryComposerAttachmentUpload,
   useComposerAttachmentUploadState,
 } from "../state/composer-attachment-uploads";
@@ -175,7 +177,14 @@ function ComposerImageAttachment(
   const previewUri = useComposerImagePreviewUri(attachment);
   const sourceIdentifier = `draft-image:${attachment.id}`;
   return (
-    <PresentationSource identifier={sourceIdentifier}>
+    <PresentationSource
+      identifier={sourceIdentifier}
+      dragMedia={
+        previewUri
+          ? { uri: previewUri, name: attachment.name, mimeType: attachment.mimeType }
+          : undefined
+      }
+    >
       <Pressable
         accessibilityRole="imagebutton"
         accessibilityLabel={gt`Open ${{ name: attachment.name }}`}
@@ -310,12 +319,29 @@ function ComposerVideoAttachment(props: {
       name={attachment.name}
       sourceIdentifier={sourceIdentifier}
       thumbnailSource={attachment}
+      dragUri={
+        resolveOwnedComposerAttachmentFileUri(attachment.fileUri, Paths.document.uri) ??
+        attachment.fileUri
+      }
       compact={props.compact}
       onPress={() => props.onPressVideo(attachment, sourceIdentifier)}
       actionsSource={actionsSource}
       style={style}
     />
   );
+}
+
+/** Why the server refused one of these: it has no room, so a retry alone won't help. */
+function useNoRoomReason(props: ComposerAttachmentStripProps): string | null {
+  const { environmentId, attachments } = props;
+  return useAtomValue(composerAttachmentUploadsAtom, (uploads) => {
+    if (environmentId === undefined) return null;
+    for (const { id } of attachments) {
+      const upload = uploads[composerAttachmentUploadKey(environmentId, id)];
+      if (upload?.status === "failed" && upload.noRoom) return upload.reason;
+    }
+    return null;
+  });
 }
 
 export function ComposerAttachmentStrip(props: ComposerAttachmentStripProps) {
@@ -328,6 +354,7 @@ export function ComposerAttachmentStrip(props: ComposerAttachmentStripProps) {
   const removeButtonGutter = removeButtonPlacement === "gutter" ? 10 : 0;
 
   const pendingImageCount = props.pendingImageCount ?? 0;
+  const noRoomReason = useNoRoomReason(props);
   if (props.attachments.length === 0 && pendingImageCount === 0) {
     return null;
   }
@@ -397,6 +424,11 @@ export function ComposerAttachmentStrip(props: ComposerAttachmentStripProps) {
           ))}
         </View>
       </ScrollView>
+      {noRoomReason === null ? null : (
+        <Text accessibilityRole="alert" className="text-xs text-danger-foreground">
+          {noRoomReason}
+        </Text>
+      )}
     </FilePreviewGallery>
   );
 }

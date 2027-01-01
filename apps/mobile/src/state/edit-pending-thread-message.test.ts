@@ -12,6 +12,7 @@ const state = vi.hoisted(() => ({
   },
   confirm: vi.fn(async () => true),
   remove: vi.fn(async () => true),
+  takeBack: vi.fn(async () => {}),
   flush: vi.fn(async () => {}),
 }));
 vi.mock("./atom-registry", () => ({
@@ -33,6 +34,7 @@ vi.mock("./thread-outbox", () => ({
   confirmThreadOutboxMessageQueued: state.confirm,
   threadOutboxRevision: () => 1,
 }));
+vi.mock("./take-back-message", () => ({ takeBackMessage: state.takeBack }));
 vi.mock("./thread-outbox-removal", () => ({ removeThreadOutboxMessage: state.remove }));
 vi.mock("./use-composer-drafts", () => ({
   waitForComposerDraftsLoaded: async () => {},
@@ -103,6 +105,13 @@ describe("editing a pending message", () => {
     expect(await editPendingThreadMessage(message)).toBe(false);
     expect(state.confirm).not.toHaveBeenCalled();
     expect(state.draft.text).toBe("Existing draft");
+  });
+  it("stays queued when the server may already have the message", async () => {
+    state.takeBack.mockRejectedValueOnce(new Error("sent"));
+    await expect(editPendingThreadMessage(message)).rejects.toThrow("sent");
+    expect(state.draft.text).toBe("Existing draft");
+    expect(state.remove).not.toHaveBeenCalled();
+    expect(state.held).toEqual({});
   });
   it("rolls back when a newer queue revision wins", async () => {
     state.remove.mockResolvedValueOnce(false);

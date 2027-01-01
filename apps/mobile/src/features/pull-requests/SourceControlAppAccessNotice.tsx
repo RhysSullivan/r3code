@@ -5,7 +5,7 @@ import {
 } from "@t3tools/client-runtime/source-control-clients";
 import { T, Var } from "gt-react-native";
 import { Pressable, View } from "react-native";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { useEnvironmentPresentation } from "../../state/presentation";
@@ -54,7 +54,7 @@ export function SourceControlAppAccessNotice(props: {
       </Text>
       <Pressable
         accessibilityRole="link"
-        onPress={() => void tryOpenExternalUrl(appSignIn.installUrl, "provider-auth")}
+        onPress={() => void openExternalLink(appSignIn.installUrl, "provider-auth")}
       >
         <Text className="text-sm font-t3-bold text-foreground">
           <T>

@@ -1,4 +1,8 @@
-import { tokenizeCode, type HighlightScheme, type TokenizedCode } from "../../lib/highlights";
+import type {
+  HighlightScheme,
+  TokenizedCode,
+} from "@t3tools/client-runtime/work-log/code-highlighter";
+import { tokenizeCode } from "../../lib/highlights";
 import type { NativeReviewDiffFile, NativeReviewDiffSource } from "./nativeReviewDiffTypes";
 import type { NativeReviewDiffRow, NativeReviewDiffToken } from "./nativeReviewDiffSurface";
 import { diffHighlightTraceId, traceDiffHighlight } from "./nativeReviewDiffTrace";

@@ -5,7 +5,7 @@ import {
   pullRequestPendingEditsAtom,
   pullRequestPendingEditsFor,
 } from "@t3tools/client-runtime/state/pull-requests";
-import { RegistryContext, useAtomMount, useAtomSubscribe, useAtomValue } from "@effect/atom-react";
+import { useAtomMount, useAtomSubscribe, useAtomValue } from "@effect/atom-react";
 import {
   executeAtomQuery,
   isAwaitingAnswer,
@@ -20,7 +20,7 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { type M, getMessages, msg, useMessages } from "gt-react-native";
-import { use, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { environmentCatalog } from "../../connection/catalog";
 import {
   composerPullRequests,
@@ -41,6 +41,7 @@ import {
   type EnvironmentPullRequestListEntry,
   type PullRequestListPages,
 } from "./pullRequestList";
+import { useSourceRegistry } from "../../native/useSourceRegistry";
 
 type ListTarget = { readonly environmentId: EnvironmentId; readonly input: PullRequestListInput };
 type Read = <A>(atom: Atom.Atom<A>) => A;
@@ -200,7 +201,7 @@ const settledError = (result: AsyncResult.AsyncResult<string | null, never>) =>
 
 export function usePullRequestList(targets: readonly ListTarget[]) {
   const messages = useMessages();
-  const registry = use(RegistryContext);
+  const registry = useSourceRegistry();
   const scopeKey = JSON.stringify(targets);
   const sources = useAtomValue(sourcesFamily(scopeKey));
   const pageAtom = pageLoadFamily(scopeKey);
@@ -382,6 +383,10 @@ export function usePullRequestList(targets: readonly ListTarget[]) {
     () => ({ ...data, entries, errors: [...data.errors, ...errors] }),
     [data, entries, errors],
   );
+  const nextInputs = sources.flatMap(({ pages, target }) => {
+    const input = pages && nextPullRequestListInput(pages, target.input);
+    return input ? [[target.environmentId, input]] : [];
+  });
   return {
     data: listing,
     entries,
@@ -396,9 +401,8 @@ export function usePullRequestList(targets: readonly ListTarget[]) {
     refreshing: refresh.waiting,
     loadingMore: page.waiting,
     loadMoreError: loadError,
-    hasMore: sources.some(
-      ({ pages, target }) => pages && nextPullRequestListInput(pages, target.input),
-    ),
+    /** Names what `loadMore` reads next, or null at the end of the list. */
+    nextPage: nextInputs.length > 0 ? JSON.stringify(nextInputs) : null,
   };
 }
 

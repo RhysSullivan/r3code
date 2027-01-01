@@ -83,19 +83,7 @@ export function withProviderRuntimeModeLimits(
   });
 }
 
-/**
- * A new thread's mode: the draft's choice unless the managed ceiling refuses it, then the
- * default, which the server already reads back at or below the ceiling.
- */
-export function resolveNewThreadRuntimeMode(
-  draftMode: RuntimeMode | undefined,
-  defaultMode: RuntimeMode,
-  policy: ManagedPolicySummary | undefined,
-): RuntimeMode {
-  return draftMode !== undefined && managedRuntimeModeDenial(policy, draftMode) === undefined
-    ? draftMode
-    : defaultMode;
-}
+export { resolveNewThreadRuntimeMode } from "@t3tools/client-runtime/contract-labels";
 
 export function compatibleRuntimeModeForChoices(
   runtimeMode: RuntimeMode,

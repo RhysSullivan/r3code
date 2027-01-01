@@ -1,8 +1,10 @@
 import type { NavigationState } from "@react-navigation/native";
 import { createContext, use, type ReactNode } from "react";
 import { Platform } from "react-native";
+import { HomePageMarks } from "../../home/HomePageMarks";
 import { androidWorkspaceSettingsOpen } from "./android-workspace-tabs";
-import { WorkspaceTabsProvider } from "./WorkspaceTabsContext";
+import { useWorkspaceTabsSelector, WorkspaceTabsProvider } from "./WorkspaceTabsContext";
+import { threadRefOf } from "./homePage";
 import { workspaceTabOf } from "./workspace-tabs-state";
 
 interface AndroidWorkspaceRoot {
@@ -23,6 +25,10 @@ export function useAndroidWorkspaceRoot() {
   return use(AndroidWorkspaceRootContext);
 }
 
+function AndroidHomePageMarks() {
+  return <HomePageMarks selectedTab={useWorkspaceTabsSelector((state) => state.selectedTab)!} />;
+}
+
 /** Android keeps one tab controller above the root navigator and split sidebar. */
 export function AndroidWorkspaceTabsProvider(props: {
   readonly state: NavigationState;
@@ -34,12 +40,15 @@ export function AndroidWorkspaceTabsProvider(props: {
   const settingsRoute = settingsIndex < 0 ? undefined : props.state.routes[settingsIndex];
   const settingsPage =
     settingsIndex < 0 ? null : (props.state.routes[settingsIndex + 1]?.name ?? null);
+  const opened = props.state.routes.find((route) => route.name !== "Home");
   const root = { key, settingsOpen, settingsRoute, settingsPage };
   return Platform.OS === "android" ? (
     // A cold-start link lands on a page with no list selection; start on that page's list.
     <WorkspaceTabsProvider
-      initialTab={workspaceTabOf(props.state.routes.find((route) => route.name !== "Home")?.name)}
+      initialTab={workspaceTabOf(opened?.name)}
+      initialThread={threadRefOf(opened)}
     >
+      <AndroidHomePageMarks />
       <AndroidWorkspaceRootContext value={root}>{props.children}</AndroidWorkspaceRootContext>
     </WorkspaceTabsProvider>
   ) : (

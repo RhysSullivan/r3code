@@ -6,7 +6,7 @@ import type {
 import { appSignInTargetForRemote } from "@t3tools/client-runtime/source-control-clients";
 import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import { getMessages, msg } from "gt-react-native";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 
 import * as Dialog from "../../components/ui/Dialog";
 
@@ -37,7 +37,7 @@ export async function suggestAppAccessForRemote(
       { text: m(msg("Not now")), style: "cancel" },
       {
         text: m(msg({ context: "verb, installs the GitHub app" })`Install`),
-        onPress: () => void tryOpenExternalUrl(target.appSignIn.installUrl, "provider-auth"),
+        onPress: () => void openExternalLink(target.appSignIn.installUrl, "provider-auth"),
       },
     ],
   );

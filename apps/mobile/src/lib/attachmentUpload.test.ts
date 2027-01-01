@@ -5,6 +5,9 @@ import { describe, expect, it } from "@effect/vitest";
 import { beforeEach, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({
+  config: Symbol("config"),
+  direct: false,
+  copied: [] as Array<[number, number]>,
   canOperate: true,
   fileExists: true,
   fileReadable: true,
@@ -76,7 +79,9 @@ vi.mock("../state/attachments", async () => {
   };
 });
 
+vi.mock("../state/server", () => ({ serverEnvironment: { configValueAtom: () => mocks.config } }));
 vi.mock("../state/session", () => ({
+  readDirectUploadRoute: () => mocks.direct,
   readEnvironmentScope: () => mocks.canOperate,
   environmentSession: {
     preparedConnectionValueAtom: () => mocks.preparedConnection,
@@ -115,7 +120,24 @@ vi.mock("expo-file-system", () => ({
 
     open() {
       if (!mocks.fileReadable) throw new Error("EACCES: permission denied");
-      return { close() {} };
+      const copied = mocks.copied;
+      return {
+        close() {},
+        offset: 0,
+        async readBytes(length: number) {
+          const bytes = { byteLength: length, from: this.offset };
+          this.offset += length;
+          return bytes;
+        },
+        async writeBytes(bytes: { byteLength: number; from: number }) {
+          copied.push([bytes.from, bytes.byteLength]);
+        },
+      };
+    }
+  },
+  Directory: class {
+    list() {
+      return [];
     }
   },
   Paths: {
@@ -124,7 +146,7 @@ vi.mock("expo-file-system", () => ({
       return { uri: mocks.documentUri };
     },
   },
-  FileMode: { ReadOnly: "r" },
+  FileMode: { ReadOnly: "r", WriteOnly: "w" },
   UploadType: { BINARY_CONTENT: 0 },
 }));
 
@@ -132,6 +154,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import {
+  discardUnfinishedUpload,
   prepareTurnAttachments as prepareWithUploads,
   uploadComposerAttachment,
 } from "./attachmentUpload";
@@ -312,6 +335,38 @@ describe("prepareTurnAttachments", () => {
           sizeBytes: 3,
         },
       ]);
+    }),
+  );
+
+  it.effect("streams a large ZIP only while the active route is still direct", () =>
+    Effect.gen(function* () {
+      const zip = {
+        ...file,
+        name: "scan.zip",
+        sizeBytes: 67_200_000,
+        mimeType: "application/zip",
+        fileUri: "file:///documents/scan.zip",
+      };
+      const input = { environmentId, attachments: [zip] };
+      mocks.readAtom.mockImplementation((atom) =>
+        atom === mocks.config
+          ? { environment: { capabilities: { fileAttachments: { maxUploadBytes: 2 ** 31 } } } }
+          : Option.some({ httpBaseUrl: "https://workstation.tailnet.ts.net/" }),
+      );
+      expect((yield* Effect.flip(prepare(input))).message).toContain("50 MB");
+      expect(mocks.upload).not.toHaveBeenCalled();
+      mocks.direct = true;
+      const prepared = yield* prepare(input);
+      expect(prepared).toMatchObject({
+        status: "ready",
+        attachments: [{ type: "file", name: zip.name, sizeBytes: zip.sizeBytes }],
+      });
+      expect(mocks.upload).toHaveBeenCalledExactlyOnceWith(
+        zip.fileUri,
+        "https://workstation.tailnet.ts.net/api/attachments/upload/signed",
+        expect.objectContaining({ headers: { "Content-Type": "application/zip" } }),
+      );
+      expect(mocks.readBase64).not.toHaveBeenCalled();
     }),
   );
 
@@ -571,5 +626,77 @@ describe("prepareTurnAttachments", () => {
           expect.anything(),
         );
       }),
+  );
+
+  it.effect("sends a large file in pieces and keeps them until the file is removed", () =>
+    Effect.gen(function* () {
+      const MB = 1024 * 1024;
+      const video = { ...file, id: "video-1", name: "trip.mp4", sizeBytes: 300 * MB };
+      mocks.direct = true;
+      mocks.copied.length = 0;
+      let receivedBytes = 0;
+      mocks.readAtom.mockImplementation((atom: unknown) =>
+        atom === mocks.config
+          ? {
+              environment: {
+                capabilities: { fileAttachments: { maxUploadBytes: 1e15, resumable: true } },
+              },
+            }
+          : Option.some({ httpBaseUrl: "https://environment.example/" }),
+      );
+      mocks.runAtomCommand.mockImplementation(async (_registry: unknown, command: unknown) =>
+        command === mocks.createUploadUrl
+          ? {
+              _tag: "Success",
+              value: {
+                attachmentId: MINTED_ID,
+                relativeUrl: "/api/attachments/upload/signed",
+                expiresAt: 1,
+                receivedBytes,
+              },
+            }
+          : { _tag: "Success", value: undefined },
+      );
+      mocks.upload.mockImplementationOnce(async () => {
+        receivedBytes = 256 * MB;
+        return { status: 200, body: JSON.stringify({ receivedBytes }), headers: {} };
+      });
+      const secondPiece = Promise.withResolvers<void>();
+      mocks.upload.mockImplementationOnce(
+        (_uri: string, _url: string, options: { signal: AbortSignal }) =>
+          new Promise((_, reject) => {
+            options.signal.addEventListener("abort", () => reject(new Error("cancelled")));
+            secondPiece.resolve();
+          }),
+      );
+      const upload = uploadComposerAttachment(environmentId, video);
+      const paused = yield* Effect.forkChild(upload);
+      yield* Effect.promise(() => secondPiece.promise);
+      expect(mocks.copied.slice(0, 2)).toEqual([
+        [0, 4 * MB],
+        [4 * MB, 4 * MB],
+      ]);
+      expect(mocks.copied.at(-1)).toEqual([296 * MB, 4 * MB]);
+      expect(mocks.upload.mock.calls[1]?.slice(0, 2)).toEqual([
+        "file:///cache/t3-upload-piece-uuid",
+        `https://environment.example/api/attachments/upload/signed?offset=${256 * MB}`,
+      ]);
+
+      // A connection that moves to another address restarts the upload, which goes on.
+      yield* Fiber.interrupt(paused);
+      expect(removeCallsFor(MINTED_ID)).toBe(0);
+      mocks.upload.mockResolvedValueOnce({
+        status: 200,
+        body: JSON.stringify({ receivedBytes: 300 * MB }),
+        headers: {},
+      });
+      expect(yield* upload).toBe(MINTED_ID);
+      expect(mocks.upload.mock.calls[2]?.[1]).toContain(`?offset=${256 * MB}`);
+
+      // Its file is a finished attachment now, so a late removal leaves it alone.
+      discardUnfinishedUpload(environmentId, video.id);
+      expect(removeCallsFor(MINTED_ID)).toBe(0);
+      mocks.direct = false;
+    }),
   );
 });

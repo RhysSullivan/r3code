@@ -11,7 +11,7 @@ import {
   editDraft,
   hasScheduledTaskDraftChanges,
   type ScheduledTaskDraft,
-} from "./scheduledTaskDraft";
+} from "@t3tools/client-runtime/scheduled-task-draft";
 
 export type ScheduledTaskEditor = {
   readonly environmentId: EnvironmentId;

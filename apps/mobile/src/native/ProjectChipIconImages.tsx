@@ -18,10 +18,10 @@ import { useResolveClassNames } from "uniwind";
 import { resolveSvgImageSize } from "../features/threads/markdownImageSize";
 import {
   countGlyphs,
-  projectIconColorClassNames,
   type ProjectChipIcon,
   type ProjectIconGlyph,
-} from "../lib/projectIcon";
+} from "@t3tools/client-runtime/project-chip-icon";
+import { projectIconColorClassNames } from "../lib/projectIcon";
 
 const TILE_SIZE = 48;
 

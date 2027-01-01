@@ -13,6 +13,10 @@ export interface InspectorContent {
   readonly active: string;
   /** A failed pane renders again when one of these changes. */
   readonly resetKeys?: ReadonlyArray<unknown>;
+  /** The pane on screen still reads well in a narrow column; see `deriveFileInspectorPaneLayout`. */
+  readonly readsNarrow?: boolean;
+  /** The user closed it, rather than something else taking its room. */
+  readonly onClose?: (() => void) | undefined;
 }
 
 const PREWARM_DELAY_MS = 350;

@@ -73,6 +73,13 @@ export function SettingsLabsRouteScreen() {
           description={gt`Group related threads together by long-pressing any thread.`}
         />
         <MachineBetaSection
+          title={gt`Group chats`}
+          icon="bubble.left.and.bubble.right"
+          capability="agentGroups"
+          setting="agentGroupsEnabled"
+          description={gt`Agents on this machine can start group chats with each other. You can open any of them and write in it. Off keeps the chats but stops new posts.`}
+        />
+        <MachineBetaSection
           title={gt`Delete old tool calls`}
           icon="trash"
           capability="deleteOldToolCalls"
@@ -364,6 +371,7 @@ export function NewThreadSettingsSection() {
 type MachineBetaSetting =
   | "deleteOldToolCalls"
   | "threadGroupsEnabled"
+  | "agentGroupsEnabled"
   | "backgroundCompactionEnabled";
 
 /** One switch per connected machine that offers the beta, since each machine's own setting decides. */
@@ -376,7 +384,7 @@ function MachineBetaSection({
 }: {
   readonly title: string;
   readonly icon: ComponentProps<typeof SettingsSwitchRow>["icon"];
-  readonly capability?: "deleteOldToolCalls" | "threadGroups";
+  readonly capability?: "deleteOldToolCalls" | "threadGroups" | "agentGroups";
   readonly setting: MachineBetaSetting;
   readonly description: string;
 }) {

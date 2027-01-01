@@ -39,6 +39,8 @@ import {
   pruneIncomingShareImports,
   startIncomingShareInbox,
 } from "./features/sharing/IncomingShareProvider";
+import { installDirectPush } from "./features/agent-awareness/directPush";
+import { noteUserTouch } from "./features/agent-awareness/userPresence";
 import {
   installAgentNotificationNavigation,
   setAgentNotificationPathname,
@@ -58,7 +60,7 @@ import { RootStack, rootPathnameFromState, workspaceLocationFromState } from "./
 import { I18nProvider } from "./i18n/I18nProvider";
 import { appAtomRegistry } from "./state/atom-registry";
 import {
-  moveComposerDraftContent,
+  moveThreadDrafts,
   subscribeComposerDraftModelReconciliation,
   unsentComposerDraftKeysAtom,
 } from "./state/use-composer-drafts";
@@ -131,8 +133,16 @@ import {
   markWorkspaceThreadReopened,
   recordWorkspaceSelections,
   settingsLinkPage,
+  workspaceSelectionCheck,
 } from "./features/layout/workspace/workspace-selection-store";
+import {
+  homePageOfThread,
+  showWorkspaceTab,
+  threadRefOf,
+} from "./features/layout/workspace/homePage";
+import type { WorkspaceTab } from "./features/layout/workspace/workspace-tabs-state";
 import { workspaceDetailLinkAction } from "./features/layout/workspace/workspace-detail-selection";
+import { startWithConversation } from "./features/topicProjects/projectList";
 import { NativeLayoutMetricsProvider } from "./native/native-layout-metrics";
 import {
   attachRootNavigation,
@@ -143,6 +153,14 @@ import {
 } from "./lib/rootNavigation";
 import { pruneNewTaskFlowStates } from "./features/threads/new-task-flow-state";
 import { pruneNewTaskBranchCheckouts } from "./features/threads/NewTaskDraftRouteScreen";
+import * as Updates from "expo-updates";
+import { File, Paths } from "expo-file-system";
+import { cancelReloadPosition, registerReloadCapture } from "@t3tools/client-runtime/reload-page";
+import {
+  reloadNavigationState,
+  saveReloadPage,
+  takeReloadPage,
+} from "./features/updates/reload-page";
 import { installAppUpdateChecks } from "./features/updates/app-updates";
 import { installStoreUpdateChecks } from "./features/app-store/storeUpdate";
 import { enableIdleFrames } from "./lib/idleFrames";
@@ -180,6 +198,45 @@ function getAppStateFromPath(path: string, options: Parameters<typeof getStateFr
   );
 }
 
+const personalReload = Updates.runtimeVersion?.startsWith("t3-personal-ios-") === true;
+const reloadContext = {
+  get restartCount() {
+    return Updates.latestContext.restartCount;
+  },
+  file: () => new File(Paths.cache, "personal-reload-v1.json"),
+};
+if (personalReload) {
+  registerReloadCapture(() =>
+    saveReloadPage(reloadContext, () =>
+      rootNavigationRef.isReady() ? rootNavigationRef.getRootState() : undefined,
+    ),
+  );
+}
+
+// Only the initial URL resolver can arm this path. A link cannot supply navigation state.
+let initialReloadState: ReturnType<typeof reloadNavigationState> | undefined;
+
+/** The page an update restarted the app on. Undefined without one, null where it must not reopen. */
+function openReloadPage(launchURL: string | null): string | null | undefined {
+  const page = personalReload ? takeReloadPage(reloadContext, launchURL) : undefined;
+  if (launchURL || !page || Updates.isEmergencyLaunch) return undefined;
+  try {
+    if ("threadId" in page) {
+      if (!workspaceSelectionCheck.thread(page)) return null;
+      markWorkspaceThreadReopened({
+        environmentId: page.environmentId,
+        threadId: page.threadId,
+      });
+    }
+    initialReloadState = reloadNavigationState(page);
+    return Linking.createURL("/personal-reload");
+  } catch {
+    initialReloadState = undefined;
+    cancelReloadPosition();
+    return undefined;
+  }
+}
+
 const launchOpensHome = (url: string | null) =>
   url === null ? launchOpensOnList() : !shouldHandleAppLink(url, hasCloudPublicConfig());
 
@@ -192,7 +249,9 @@ async function readInitialURL(): Promise<string | null> {
     cloudConfigured: hasCloudPublicConfig(),
     isAndroid: Platform.OS === "android",
   });
-  return url ?? (await launchWorkspaceURL());
+  const reloaded = openReloadPage(url);
+  if (url) return url;
+  return reloaded === undefined ? launchWorkspaceURL() : reloaded;
 }
 
 const appLinking = {
@@ -218,20 +277,29 @@ const appLinking = {
   getInitialURL: () => {
     const launch = knownLaunchURL();
     // A link that came after the launch URL was read shows up in the second one.
-    return launch !== undefined &&
-      launch.url === Linking.getLinkingURL() &&
-      launchOpensHome(launch.url)
-      ? launch.url
-      : readInitialURL();
+    if (
+      launch === undefined ||
+      launch.url !== Linking.getLinkingURL() ||
+      !launchOpensHome(launch.url)
+    ) {
+      return readInitialURL();
+    }
+    return openReloadPage(launch.url) ?? launch.url;
   },
   getActionFromState: (
     state: Parameters<typeof getActionFromState>[0],
     options: Parameters<typeof getActionFromState>[1],
   ): ReturnType<typeof getActionFromState> => {
+    cancelReloadPosition();
     const current = rootNavigationRef.isReady() ? rootNavigationRef.getRootState() : undefined;
     const selection = workspaceDetailLinkAction(state);
     // A link to a chat is a choice of that chat, also when the app had reopened that same chat.
-    if (selection?.payload.detail.name === "Thread") markWorkspaceThreadReopened(undefined);
+    if (selection?.payload.detail.name === "Thread") {
+      markWorkspaceThreadReopened(undefined);
+      startWithConversation();
+    }
+    const thread = threadRefOf(selection?.payload.detail);
+    if (thread !== null) showWorkspaceTab(homePageOfThread(thread));
     return (
       // Our router handles the selection; React Navigation's type only lists its own actions.
       (selection as ReturnType<typeof getActionFromState>) ??
@@ -240,7 +308,14 @@ const appLinking = {
       getActionFromState(state, options)
     );
   },
-  getStateFromPath: getAppStateFromPath,
+  getStateFromPath: (path: string, options: Parameters<typeof getStateFromPath>[1]) => {
+    if (initialReloadState && path.replace(/^\/+/, "") === "personal-reload") {
+      const state = initialReloadState;
+      initialReloadState = undefined;
+      return state;
+    }
+    return getAppStateFromPath(path, options);
+  },
 };
 
 function appLinkAction(href: string): NavigationAction {
@@ -249,8 +324,13 @@ function appLinkAction(href: string): NavigationAction {
   return appLinking.getActionFromState(state, linkingConfig) ?? CommonActions.reset(state);
 }
 
-function linkToAppPath(href: string): void {
-  linkToRootPath(href, appLinkAction);
+/** `tab` is where Back leads, unless what opens decides that by itself. */
+function linkToAppPath(href: string, tab?: WorkspaceTab): void {
+  linkToRootPath(href, (path) => {
+    const action = appLinkAction(path);
+    if (tab !== undefined) showWorkspaceTab(tab);
+    return action;
+  });
 }
 
 const Navigation = createStaticNavigation(RootStack);
@@ -294,6 +374,7 @@ function installForegroundReturns(): () => void {
       state === "background" ? null : (openedAt ?? Date.now()),
     );
     if (state === "background") backgrounded = true;
+    if (state === "active") noteUserTouch();
     if (state !== "active" || !backgrounded) return;
     backgrounded = false;
     appAtomRegistry.update(foregroundReturnsAtom, (count) => count + 1);
@@ -317,7 +398,7 @@ const appServiceDisposers = [
     threadShellAtom: environmentThreadShells.quietThreadShellAtom,
     threadRefsAtom: environmentThreadShells.threadRefsAtom,
     catalogValueAtom: environmentCatalog.catalogValueAtom,
-    move: (from, to) => moveComposerDraftContent(scopedThreadKey(from), scopedThreadKey(to)),
+    move: (from, to) => moveThreadDrafts(scopedThreadKey(from), scopedThreadKey(to)),
   }),
   installAppearanceRuntime(),
   installAgentThreadRowLayout(),
@@ -327,8 +408,9 @@ const appServiceDisposers = [
   installIdleThreadPages(),
   installComposerAttachmentUploads(),
   startIncomingShareInbox(),
-  installAgentNotificationNavigation(linkToAppPath),
-  installAppShortcuts(linkToAppPath),
+  installAgentNotificationNavigation((href) => linkToAppPath(href, "notifications")),
+  installDirectPush(),
+  installAppShortcuts((href) => linkToAppPath(href)),
   installAppUpdateChecks(),
   installStoreUpdateChecks(),
   installShowcaseCapture(rootPathnameFromState),
@@ -505,7 +587,11 @@ function AppContent() {
             ? { flex: 1, backgroundColor: navigationTheme.colors.background }
             : undefined
         }
-        onTouchStartCapture={perfProbe?.touchStart}
+        onTouchStartCapture={() => {
+          cancelReloadPosition();
+          noteUserTouch();
+          perfProbe?.touchStart();
+        }}
         onTouchEndCapture={perfProbe?.touchEnd}
         onTouchCancelCapture={perfProbe?.touchEnd}
       >
@@ -520,7 +606,10 @@ function AppContent() {
                   linking={appLinking}
                   onReady={handleNavigationReady}
                   theme={navigationTheme}
-                  onStateChange={handleNavigationStateChange}
+                  onStateChange={(state) => {
+                    cancelReloadPosition();
+                    handleNavigationStateChange(state);
+                  }}
                 />
                 <Dialog.Host />
                 <ThreadArrangementHost />

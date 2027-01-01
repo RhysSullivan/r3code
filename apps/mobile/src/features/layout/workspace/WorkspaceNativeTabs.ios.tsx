@@ -2,6 +2,7 @@ import { useGT, useMessages } from "gt-react-native";
 import {
   WORKSPACE_TAB_LABELS,
   NAVIGATION_TAB_ICONS,
+  SELECTED_NAVIGATION_TAB_ICONS,
   useEnabledNavigationTabs,
 } from "./navigation-tabs";
 import {
@@ -17,6 +18,7 @@ import {
 import { View, type NativeSyntheticEvent } from "react-native";
 import { Tabs, type TabSelectedEvent, type TabSelectionRejectedEvent } from "react-native-screens";
 
+import { HomePageMarks, useNavigationTabMarks } from "../../home/HomePageMarks";
 import { WorkspaceTabsContext, useWorkspaceTabs } from "./WorkspaceTabsContext";
 import type { NavigationTab } from "./navigation-tab-order";
 import {
@@ -30,6 +32,7 @@ import {
   WorkspaceColumnMetricsContext,
   WorkspaceSlotOptionsContext,
 } from "../../../native/v5-workspace-context";
+import { RestWhileHidden } from "../../../native/RestWhileHidden";
 import type { NativeLayoutMetrics } from "../../../lib/reserved-regions";
 import { useCompactWorkspaceTabs, useSystemWorkspaceTabBar } from "./useSystemWorkspaceTabBar";
 import { useControlTheme } from "../../../components/ui/useControlTheme";
@@ -144,7 +147,10 @@ function RetainedWorkspaceTab(props: {
   return content ? (
     <NativeWorkspaceTabActivityContext value={activity}>
       <WorkspaceSlotOptionsContext value={slotOptions}>
-        <WorkspaceTabsContext value={content.workspace}>{body}</WorkspaceTabsContext>
+        <WorkspaceTabsContext value={content.workspace}>
+          {/* A slot not shown yet still follows along, so that its header is right on the first visit. */}
+          <RestWhileHidden isHidden={!props.active && !headerOnly}>{body}</RestWhileHidden>
+        </WorkspaceTabsContext>
       </WorkspaceSlotOptionsContext>
     </NativeWorkspaceTabActivityContext>
   ) : null;
@@ -164,7 +170,8 @@ export function WorkspaceNativeTabs(props: {
   const workspace = useWorkspaceTabs()!;
   const order = useEnabledNavigationTabs();
   const primaryTabs = order.slice(0, 4);
-  const overflow = order[4];
+  const overflow = order.slice(4);
+  const isMarked = useNavigationTabMarks();
   const selectTab = useSelectWorkspaceTab();
   const [provenance, setProvenance] = useState(0);
   const systemTabBar = useSystemWorkspaceTabBar();
@@ -214,6 +221,7 @@ export function WorkspaceNativeTabs(props: {
   const request = { selectedScreenKey, baseProvenance: provenance };
   return (
     <View style={{ flex: 1 }}>
+      <HomePageMarks selectedTab={selectedTab} />
       <WorkspaceColumnMetricsContext value={sharedColumnMetrics}>
         <Tabs.Host
           navStateRequest={request}
@@ -237,7 +245,12 @@ export function WorkspaceNativeTabs(props: {
         >
           {NATIVE_WORKSPACE_TAB_SLOTS.map((slot, index) => {
             const settings = slot === "settings";
-            const tab = settings ? (overflow ?? selectedTab) : primaryTabs[index];
+            // Of the sections the bar has no room for, the one that is open.
+            const tab = settings
+              ? overflow.includes(selectedTab)
+                ? selectedTab
+                : (overflow[0] ?? selectedTab)
+              : primaryTabs[index];
             if (!tab) return null;
             return (
               <Tabs.Screen
@@ -245,8 +258,14 @@ export function WorkspaceNativeTabs(props: {
                 key={slot}
                 screenKey={slot}
                 title=""
+                // UIKit draws a dot for a badge without a word, and none at all for an empty one.
+                badgeValue={!settings && isMarked(tab) ? " " : undefined}
                 tabBarItemAccessibilityLabel={
-                  settings ? gt`Settings` : m(WORKSPACE_TAB_LABELS[tab])
+                  settings
+                    ? gt`Settings`
+                    : isMarked(tab)
+                      ? gt`${{ section: m(WORKSPACE_TAB_LABELS[tab]) }}, new`
+                      : m(WORKSPACE_TAB_LABELS[tab])
                 }
                 ios={{
                   prewarmRequest: prewarmRequests.get(slot) ?? 0,
@@ -267,9 +286,9 @@ export function WorkspaceNativeTabs(props: {
                           }
                         : { type: "sfSymbol", name: NAVIGATION_TAB_ICONS[tab] },
                   selectedIcon:
-                    !settings && tab === "threads"
-                      ? { type: "sfSymbol", name: "text.bubble.fill" }
-                      : undefined,
+                    settings || SELECTED_NAVIGATION_TAB_ICONS[tab] === undefined
+                      ? undefined
+                      : { type: "sfSymbol", name: SELECTED_NAVIGATION_TAB_ICONS[tab] },
                   overrideScrollViewContentInsetAdjustmentBehavior: false,
                 }}
               >

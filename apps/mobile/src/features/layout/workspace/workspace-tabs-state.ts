@@ -1,23 +1,14 @@
 import * as Atom from "effect/reactivity/Atom";
-import {
-  NAVIGATION_TAB_ORDER,
-  navigationCustomizationAvailable,
-  resolveNavigationTabOrder,
-  type NavigationTab,
-} from "./navigation-tab-order";
-
-export function resolveWorkspaceTabOrder(saved: readonly unknown[] | undefined) {
-  return navigationCustomizationAvailable()
-    ? resolveNavigationTabOrder(saved)
-    : NAVIGATION_TAB_ORDER;
-}
+import { NAVIGATION_TAB_ORDER, type NavigationTab } from "./navigation-tab-order";
 
 export type WorkspaceTab = NavigationTab;
 /** Lists with their own search: the searchable tabs and the Settings list. */
 export type WorkspaceSearchTab = WorkspaceTab | "settings";
+/** Lists that remember where the user left them. The sidebar has all of Home in one. */
+export type WorkspaceScrollKey = WorkspaceSearchTab | "sidebar";
 export type WorkspaceSearchMode = "resting" | "active" | "expanded";
 
-/** Settings, Chats, pull requests and issues pair a list with a detail column; the others are one page. */
+/** Settings, the pages of Home, pull requests and issues pair a list with a detail column; the others are one page. */
 export function workspaceUsesColumns(tab: WorkspaceTab, settingsOpen = false) {
   return settingsOpen || (tab !== "usage" && tab !== "workflows");
 }
@@ -47,10 +38,11 @@ function emptyTab(): WorkspaceTabState {
   return { query: "", searchMode: "resting", scrollOffset: 0, searchEntryOffset: 0 };
 }
 
-/** The list a workspace page belongs to. */
-export function workspaceTabOf(routeName: string | undefined): WorkspaceTab {
-  if (routeName === "Issue") return "issues";
-  return routeName === "PullRequest" ? "pullRequests" : "threads";
+/** The list a workspace page belongs to. Undefined for a chat, which can be from any page of Home. */
+export function workspaceTabOf(routeName: string | undefined): WorkspaceTab | undefined {
+  if (routeName?.startsWith("Issue")) return "issues";
+  if (routeName?.startsWith("PullRequest")) return "pullRequests";
+  return undefined;
 }
 
 export function initialWorkspaceTabsState(
@@ -59,14 +51,12 @@ export function initialWorkspaceTabsState(
   return {
     selectedTab,
     selectionRevision: 0,
-    tabs: {
-      threads: emptyTab(),
-      pullRequests: emptyTab(),
-      issues: emptyTab(),
-      workflows: emptyTab(),
-      usage: emptyTab(),
-      settings: emptyTab(),
-    },
+    tabs: Object.fromEntries(
+      [...NAVIGATION_TAB_ORDER, "workflows" as const, "settings" as const].map((tab) => [
+        tab,
+        emptyTab(),
+      ]),
+    ) as Record<WorkspaceSearchTab, WorkspaceTabState>,
   };
 }
 

@@ -71,8 +71,25 @@ function postTheme(view: WebView<object> | null, theme: HtmlRenderTheme) {
 }
 
 const OVERFLOW_MESSAGE_TYPE = "t3-html-render-overflow";
+const OPEN_LINK_MESSAGE_TYPE = "t3-html-render-open-link";
 
 const OVERFLOW_SCRIPT = `(function(){var last;function report(){var d=document.documentElement,b=document.body;var x=Math.max(d.scrollWidth,b?b.scrollWidth:0)>window.innerWidth+1,y=Math.max(d.scrollHeight,b?b.scrollHeight:0)>window.innerHeight+1,o=x+","+y;if(o===last)return;last=o;window.ReactNativeWebView.postMessage(JSON.stringify({type:${JSON.stringify(OVERFLOW_MESSAGE_TYPE)},x:x,y:y}));}report();if(window.ResizeObserver){var r=new ResizeObserver(report);r.observe(document.documentElement);if(document.body)r.observe(document.body);}window.addEventListener("resize",report);})();true;`;
+
+// Only a trusted tap on a link leaves the rendered page; automatic navigations stay blocked.
+const OPEN_LINK_SCRIPT = `(function(){document.addEventListener("click",function(event){if(!event.isTrusted||event.button!==0||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;var path=event.composedPath?event.composedPath():[],link=null;for(var i=0;i<path.length;i++){var node=path[i];if(node&&typeof node.matches==="function"&&node.matches("a[href]")){link=node;break;}}if(!link)return;var url;try{url=new URL(link.getAttribute("href"),document.baseURI)}catch(error){return}if(url.href.split("#",1)[0]===location.href.split("#",1)[0])return;event.preventDefault();event.stopPropagation();window.ReactNativeWebView.postMessage(JSON.stringify({type:${JSON.stringify(OPEN_LINK_MESSAGE_TYPE)},url:url.href}));},true);})();true;`;
+
+function readOpenLinkMessage(message: unknown): string | null {
+  return typeof message === "object" &&
+    message !== null &&
+    "type" in message &&
+    message.type === OPEN_LINK_MESSAGE_TYPE &&
+    "url" in message &&
+    typeof message.url === "string" &&
+    message.url.length > 0 &&
+    message.url.length <= 8192
+    ? message.url
+    : null;
+}
 
 type Overflow = { readonly x: boolean; readonly y: boolean };
 
@@ -191,15 +208,19 @@ export function HtmlRenderWebView(props: {
         // with vertical overflow hold vertical drags until they reach an edge.
         nestedScrollEnabled={props.nested && overflow.y}
         overScrollMode={props.nested ? "never" : "always"}
-        // iOS asks about subframes too, and the default list cancels srcdoc iframes.
-        originWhitelist={["http://*", "https://*", "about:srcdoc"]}
-        onShouldStartLoadWithRequest={(request) =>
-          request.isTopFrame === false ||
-          withoutFragment(request.url) === withoutFragment(props.uri)
-        }
-        onOpenWindow={(event) => {
-          const url = event.nativeEvent.targetUrl;
-          if (/^https?:/i.test(url)) void openLink(url);
+        // Every top-frame navigation reaches the handler below, never react-native-webview's own
+        // Linking.openURL path for schemes outside the whitelist.
+        originWhitelist={["*"]}
+        onShouldStartLoadWithRequest={(request) => {
+          if (
+            request.isTopFrame === false ||
+            request.url === "about:blank" ||
+            withoutFragment(request.url) === withoutFragment(props.uri)
+          )
+            return true;
+          // iOS reports link taps; Android says "other" for everything and uses the script below.
+          if (request.navigationType === "click") void openLink(request.url);
+          return false;
         }}
         onLoadStart={cutLoad.handleLoadStart}
         onLoadProgress={cutLoad.handleLoadProgress}
@@ -216,11 +237,17 @@ export function HtmlRenderWebView(props: {
         onRenderProcessGone={restart}
         injectedJavaScript={
           (props.nested ? OVERFLOW_SCRIPT : "") +
+          OPEN_LINK_SCRIPT +
           HTML_RENDER_NATIVE_OPEN_IMAGE_SCRIPT +
           HTML_RENDER_NATIVE_SELECTION_SCRIPT
         }
         onMessage={(event: WebViewMessageEvent) => {
           const message = parseMessage(event.nativeEvent.data);
+          const link = readOpenLinkMessage(message);
+          if (link !== null) {
+            void openLink(link);
+            return;
+          }
           const image = imagePreviewSource(message);
           if (image !== null) {
             setPreview(image);

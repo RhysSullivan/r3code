@@ -1,4 +1,4 @@
-import type { HighlightScheme } from "../../lib/highlights";
+import type { HighlightScheme } from "@t3tools/client-runtime/work-log/code-highlighter";
 
 // A pull request's diff grows by a page at a time, so the next hash carries on from the last one.
 let lastHashed = { diff: "", hash: 5381 };

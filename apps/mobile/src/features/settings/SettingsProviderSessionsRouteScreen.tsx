@@ -20,7 +20,6 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { AppText as Text } from "../../components/ui/AppText";
 import * as Dialog from "../../components/ui/Dialog";
-import { ListActionRow } from "../../components/ui/ListActionRow";
 import { Menu } from "../../components/ui/Menu";
 import { RefreshControl } from "../../components/ui/RefreshControl";
 import { RowPressable } from "../../components/ui/RowPressable";
@@ -36,6 +35,7 @@ import { ProblemRow, useReasonAlert } from "./components/ProblemRow";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
 import { SettingsSelectRow } from "./components/SettingsSelectRow";
+import { NearbyEnd, useLoadNearby } from "../../lib/useLoadNearby";
 
 /** Conversations an agent keeps itself, which can continue as threads. */
 export function SettingsProviderSessionsRouteScreen({
@@ -97,11 +97,13 @@ export function SettingsProviderSessionsRouteScreen({
 
 function SessionsPage(props: {
   readonly refresh?: { readonly refreshing: boolean; readonly onRefresh: () => void };
+  readonly scroll?: ReturnType<typeof useLoadNearby>["scroll"];
   readonly children: ReactNode;
 }) {
   const insets = useSafeAreaInsets();
   return (
     <ScreenScrollView
+      {...props.scroll}
       contentInsetAdjustmentBehavior="automatic"
       className="flex-1"
       contentContainerClassName="gap-6 px-5 pt-4"
@@ -137,6 +139,9 @@ function SessionList(props: {
     useSyncExternalStore(list.subscribe, list.getState);
   const problem = failure === null ? null : acpSessionFailure(failure, m);
   const load = (cursor?: string) => void list.load(listSessions, cursor);
+  const nearby = useLoadNearby(nextCursor, () => {
+    if (nextCursor !== null && !loading) load(nextCursor);
+  });
   const loadFirst = useEffectEvent(() => load());
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Opening the page is the request, and listing starts the agent on the environment.
   useEffect(() => loadFirst(), []);
@@ -166,7 +171,10 @@ function SessionList(props: {
       },
     });
   return (
-    <SessionsPage refresh={{ refreshing: loading && loaded, onRefresh: () => load() }}>
+    <SessionsPage
+      refresh={{ refreshing: loading && loaded, onRefresh: () => load() }}
+      scroll={nearby.scroll}
+    >
       {props.picker}
       <SettingsSection separated>
         {problem === null ? null : (
@@ -201,15 +209,7 @@ function SessionList(props: {
             onDelete={() => deleteOne(session)}
           />
         ))}
-        {nextCursor === null ? null : (
-          <ListActionRow
-            key="more"
-            icon="arrow.down.circle"
-            label={gt`Load more`}
-            loading={loading}
-            onPress={() => load(nextCursor)}
-          />
-        )}
+        {nextCursor === null ? null : <NearbyEnd key="more" {...nearby.end} loading={loading} />}
       </SettingsSection>
     </SessionsPage>
   );

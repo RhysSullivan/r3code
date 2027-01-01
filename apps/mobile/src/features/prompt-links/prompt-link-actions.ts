@@ -3,6 +3,7 @@ import { buildNewThreadLink, type LinkedPrompt } from "@t3tools/shared/promptLin
 import { getMessages, msg, type M } from "gt-react-native";
 
 import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
+import { closeReply } from "../../state/open-reply";
 import { appAtomRegistry } from "../../state/atom-registry";
 import {
   getComposerDraftSnapshot,
@@ -18,6 +19,8 @@ export function showPromptLinkNotice(m: M, notice: string): void {
 }
 
 function replaceDraftWithPrompt(draftKey: string, text: string): void {
+  // The prompt is the chat's own draft, which has to show for the user to read it.
+  closeReply();
   replaceComposerDraftAttachments(draftKey, []);
   setComposerDraftText(draftKey, text);
 }

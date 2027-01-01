@@ -18,6 +18,7 @@ import {
   AuthSettingsWriteScope,
 } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { DEFAULT_QUIET_HOURS, type QuietHours } from "@t3tools/contracts/quietHours";
 import { useEnvironments } from "../../state/environments";
 import { readEnvironmentScope, useEnvironmentsWithScope } from "../../state/session";
 import { appAtomRegistry } from "../../state/atom-registry";
@@ -53,6 +54,11 @@ import {
   LiveActivityEnvironmentUpdateError,
   setLiveActivityUpdatesEnabled,
 } from "../agent-awareness/liveActivityPreferences";
+import {
+  directPushEnvironmentIdsAtom,
+  directPushRegisteredAtom,
+  registerForDirectPush,
+} from "../agent-awareness/directPush";
 import { requestAgentNotificationPermission } from "../agent-awareness/notificationPermissions";
 import {
   agentAwarenessNotificationsReady,
@@ -72,10 +78,12 @@ import { hasCloudPublicConfig, resolveRelayClerkTokenOptions } from "../cloud/pu
 import { makePermissionStatusAtom } from "../../lib/permissionStatusAtom";
 import { runtime } from "../../lib/runtime";
 import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
+import { environmentPresentations } from "../../state/presentation";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useSavedRemoteConnections } from "../../state/use-remote-environment-registry";
 import { SettingsRow } from "./components/SettingsRow";
 import { SettingsSection } from "./components/SettingsSection";
+import { SettingsSelectRow } from "./components/SettingsSelectRow";
 import { SettingsSwitchRow } from "./components/SettingsSwitchRow";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { resolveAgentAwarenessPlatformPresentation } from "./SettingsRouteScreen.logic";
@@ -202,6 +210,143 @@ function useNotificationsReady(): boolean {
   );
 }
 
+const HOURS = Array.from({ length: 24 }, (_, hour) => `${String(hour).padStart(2, "0")}:00`);
+const hourLabel = (time: string) =>
+  new Date(2000, 0, 1, Number(time.slice(0, 2)), Number(time.slice(3))).toLocaleTimeString([], {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+
+/** When alerts wait for the morning, in the time of wherever the phone is. */
+function QuietHoursSection({
+  environmentIds,
+}: {
+  readonly environmentIds: ReadonlyArray<EnvironmentId>;
+}) {
+  const gt = useGT();
+  const configs = useAtomValue(environmentPresentations.serverConfigsAtom);
+  const updateSettings = useAtomCommand(serverEnvironment.updateSettings);
+  const quiet =
+    environmentIds
+      .map((id) => configs.get(id)?.settings.phoneQuietHours)
+      .find((hours) => hours !== undefined) ?? null;
+  const save = (phoneQuietHours: QuietHours | null) => {
+    for (const environmentId of environmentIds) {
+      void updateSettings({ environmentId, input: { patch: { phoneQuietHours } } });
+    }
+  };
+  const actions = (picked: string, other: string) =>
+    HOURS.filter((time) => time !== other).map((time) => ({
+      id: time,
+      title: hourLabel(time),
+      state: time === picked ? ("on" as const) : undefined,
+    }));
+  return (
+    <SettingsSection title={gt`Night`}>
+      <SettingsSwitchRow
+        icon="moon"
+        label={gt`Quiet at night`}
+        subtitle={gt`Only problems that can't wait get through. The rest comes as one alert in the morning.`}
+        value={quiet !== null}
+        onValueChange={(on) => save(on ? DEFAULT_QUIET_HOURS : null)}
+      />
+      {quiet === null ? null : (
+        <>
+          <SettingsSelectRow
+            borderTop
+            label={gt({ context: "start of a time range" })`From`}
+            value={hourLabel(quiet.from)}
+            actions={actions(quiet.from, quiet.to)}
+            onSelect={(from) => save({ ...quiet, from })}
+          />
+          <SettingsSelectRow
+            borderTop
+            label={gt({ context: "end of a time range" })`Until`}
+            value={hourLabel(quiet.to)}
+            actions={actions(quiet.to, quiet.from)}
+            onSelect={(to) => save({ ...quiet, to })}
+          />
+        </>
+      )}
+    </SettingsSection>
+  );
+}
+
+/** For machines that alert this phone themselves, which needs nothing but the user's consent. */
+function DirectNotificationsScreen({
+  environmentIds,
+}: {
+  readonly environmentIds: ReadonlyArray<EnvironmentId>;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const status = useAtomValue(notificationStatusAtom);
+  const setStatus = useAtomSet(notificationStatusAtom);
+  const registered = useAtomValue(directPushRegisteredAtom);
+  const configs = useAtomValue(environmentPresentations.serverConfigsAtom);
+  const isOn = status === "enabled" && environmentIds.some((id) => registered[id] === true);
+  const names = environmentIds.map((id) => configs.get(id)?.environment.label ?? id).join(", ");
+
+  const change = async (enabled: boolean) => {
+    if (enabled) {
+      const result = await settleAsyncResult(() =>
+        runtime.runPromiseExit(requestAgentNotificationPermission),
+      );
+      if (result._tag === "Success" && result.value.type === "granted") {
+        setStatus("enabled");
+        const sent = await settlePromise(registerForDirectPush);
+        if (sent._tag === "Success") return;
+        Dialog.alert(
+          gt`Couldn't finish enabling notifications`,
+          gt`T3 Code tries again the next time you open it.`,
+        );
+        return;
+      }
+      if (result._tag === "Failure") {
+        if (isAtomCommandInterrupted(result)) return;
+        const error = squashAtomCommandFailure(result);
+        Dialog.alert(
+          gt`Notifications unavailable`,
+          (error instanceof Error ? errorDisplayMessage(error, m) : null) ??
+            gt`Could not request notification permission.`,
+        );
+        return;
+      }
+    }
+    Dialog.alert(
+      enabled ? gt`Notifications disabled` : gt`Disable notifications`,
+      enabled
+        ? gt`Notifications were denied for this app. Open Settings to enable them.`
+        : gt`Open system Settings to disable notifications for ${{ product: "T3 Code" }}.`,
+      [
+        { text: gt`Cancel`, style: "cancel" },
+        { text: gt`Open Settings`, onPress: () => void Linking.openSettings() },
+      ],
+    );
+  };
+
+  return (
+    <SettingsScreen title={gt`Push notifications`}>
+      <ScrollView
+        contentInsetAdjustmentBehavior="automatic"
+        contentContainerClassName="gap-6 px-5 pt-4"
+      >
+        <SettingsSection title={gt`Agent activity`}>
+          <SettingsSwitchRow
+            icon="bell.badge"
+            label={gt`Device Notifications`}
+            disabled={status === "checking" || status === "unsupported"}
+            subtitle={gt`What comes into Notifications on ${{ machines: names }}.`}
+            value={isOn}
+            onValueChange={(enabled) => void change(enabled)}
+          />
+        </SettingsSection>
+        <QuietHoursSection environmentIds={environmentIds} />
+      </ScrollView>
+    </SettingsScreen>
+  );
+}
+
 function PhoneAlertHoldRow() {
   const m = useMessages();
   const { environments } = useEnvironments();
@@ -234,9 +379,13 @@ function PhoneAlertHoldRow() {
 
 export function SettingsNotificationsRouteScreen() {
   const gt = useGT();
+  const directIds = useAtomValue(directPushEnvironmentIdsAtom);
+  if (!hasCloudPublicConfig() && directIds.length > 0) {
+    return <DirectNotificationsScreen environmentIds={directIds} />;
+  }
   if (!hasCloudPublicConfig()) {
     return (
-      <SettingsScreen title={gt`Notifications`}>
+      <SettingsScreen title={gt`Push notifications`}>
         <ScrollView
           contentInsetAdjustmentBehavior="automatic"
           contentContainerClassName="px-5 pt-4"
@@ -610,7 +759,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
   };
 
   return (
-    <SettingsScreen title={gt`Notifications`}>
+    <SettingsScreen title={gt`Push notifications`}>
       <ScrollView
         contentInsetAdjustmentBehavior="automatic"
         showsVerticalScrollIndicator={false}
@@ -638,7 +787,7 @@ function ConfiguredSettingsNotificationsRouteScreen() {
           />
           <SettingsSwitchRow
             icon="person.badge.clock"
-            label={gt`Only when a thread needs you`}
+            label={gt`Only questions and problems`}
             subtitle={gt`Approvals, questions and failures. Finished turns stay quiet.`}
             disabled={
               !agentAwarenessPlatform.supported ||

@@ -1,28 +1,21 @@
-import { useGT } from "gt-react-native";
-import { useEffect, useRef, useState } from "react";
+import { use, useEffect, useRef, useState } from "react";
 import { useNavigation, useNavigationState } from "@react-navigation/native";
 import { BackHandler, Keyboard, type TextInputInstance } from "react-native";
 
 import { AppBar } from "../../../components/ui/AppBar";
-import { useWorkspaceConnectionState } from "../../../state/workspace";
+import { NativeWorkspaceTabActivityContext } from "../../../native/v5-workspace-context";
 import { useHardwareKeyboardCommand } from "../../keyboard/hardwareKeyboardCommands";
 import { WorkspaceBrandTitle } from "./WorkspaceBrandTitle";
-import { useWorkspaceTabControls, useWorkspaceTabsSelector } from "./WorkspaceTabsContext";
 import { useRememberThreadSearch } from "../../home/useThreadSearchHistory";
-import {
-  workspaceListFilterIcon,
-  type WorkspaceListHeaderProps,
-} from "./WorkspaceListHeader.types";
+import type { WorkspaceListHeaderProps } from "./WorkspaceListHeader.types";
 
 export function WorkspaceListHeader(props: WorkspaceListHeaderProps) {
-  const gt = useGT();
   const navigation = useNavigation();
-  const workspace = useWorkspaceTabControls();
-  const threadsSelected = useWorkspaceTabsSelector((state) => state.selectedTab === "threads");
-  const isTabActive = workspace?.isTabActive;
+  // Every page of Home has a header of its own.
+  const pane = use(NativeWorkspaceTabActivityContext);
+  const isPaneActive = pane?.isActive;
   const homeFocused = useNavigationState((state) => state.routes[state.index]?.name === "Home");
-  const listFocused = homeFocused && (workspace === null || threadsSelected === true);
-  const connectionState = useWorkspaceConnectionState();
+  const listFocused = homeFocused && pane?.active !== false;
   const { search, sidebar } = props;
   const onSearchQueryChange = search.onChangeText;
   const searchInputRef = useRef<TextInputInstance>(null);
@@ -51,18 +44,14 @@ export function WorkspaceListHeader(props: WorkspaceListHeaderProps) {
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
       // Frozen Home screens can keep effects alive after a detail route opens.
       const state = navigation.getState();
-      if (
-        !state ||
-        state.routes[state.index]?.name !== "Home" ||
-        isTabActive?.("threads") === false
-      )
+      if (!state || state.routes[state.index]?.name !== "Home" || isPaneActive?.() === false)
         return false;
       if (Keyboard.isVisible()) Keyboard.dismiss();
       else closeSearch();
       return true;
     });
     return () => subscription.remove();
-  }, [closeSearch, searching, listFocused, navigation, isTabActive]);
+  }, [closeSearch, searching, listFocused, navigation, isPaneActive]);
 
   return (
     <AppBar
@@ -95,17 +84,6 @@ export function WorkspaceListHeader(props: WorkspaceListHeaderProps) {
           search.onActiveChange?.(true);
         },
       }}
-      menus={
-        connectionState.hasConnections
-          ? [
-              {
-                title: gt`Filter threads`,
-                icon: workspaceListFilterIcon(props.filter.customized),
-                items: props.filter.items,
-              },
-            ]
-          : undefined
-      }
     />
   );
 }

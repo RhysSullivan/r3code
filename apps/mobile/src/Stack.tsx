@@ -1,3 +1,5 @@
+import { personalClient } from "./lib/personalClient";
+import { ExternalPullRequestScreen } from "./native/ExternalReferenceScreen";
 import { isDraftThreadRoute } from "./features/threads/thread-route-state";
 import { ComponentCatalogScreen } from "./features/development/ComponentCatalogScreen";
 import { PullRequestGuideStopScreen } from "./features/pull-requests/guide/PullRequestGuideScreen";
@@ -72,6 +74,10 @@ import { GitOverviewSheet } from "./features/threads/git/GitOverviewSheet";
 import { ThreadPullRequestsSheet } from "./features/threads/ThreadPullRequestsSheet";
 import { ThreadGroupEditSheet } from "./features/threads/ThreadGroupEditSheet";
 import { ThreadAgentsSheet } from "./features/threads/ThreadAgentsSheet";
+import { NewTopicProjectForm } from "./features/topicProjects/NewTopicProjectForm";
+import { TopicProjectForm } from "./features/topicProjects/TopicProjectForm";
+import { TopicProjectModal } from "./features/topicProjects/TopicProjectModal";
+import { TopicProjectModelScreen } from "./features/topicProjects/TopicProjectModelScreen";
 import { LinkedThreadSheet } from "./features/threads/LinkedThreadSheet";
 import { ThreadGuestShareSheet } from "./features/threads/ThreadGuestShareSheet";
 import { ThreadWorkspaceSheet } from "./features/threads/ThreadWorkspaceSheet";
@@ -166,7 +172,6 @@ import {
 import { SettingsModelPickerRouteScreen } from "./features/settings/SettingsModelPickerRouteScreen";
 import { SettingsModelRouteScreen } from "./features/settings/ModelSetting";
 import { SettingsKeyboardRouteScreen } from "./features/settings/SettingsKeyboardRouteScreen";
-import { SettingsLegalRouteScreen } from "./features/settings/SettingsLegalRouteScreen";
 import {
   SettingsVoiceAdvancedRouteScreen,
   SettingsVoiceRouteScreen,
@@ -241,7 +246,7 @@ const ROUTE_TITLES: Readonly<Record<string, string | Msg>> = {
   SettingsProviderSessions: msg("Native sessions"),
   SettingsProvider: msg({ context: "settings page of one coding agent provider" })`Provider`,
   SettingsEnvironmentMaintenance: msg("Maintenance"),
-  SettingsNotifications: msg("Notifications"),
+  SettingsNotifications: msg("Push notifications"),
   SettingsThreads: msg("Threads"),
   SettingsAbout: msg("About"),
   SettingsEnvironmentNew: msg("Add Environment"),
@@ -278,7 +283,6 @@ const ROUTE_TITLES: Readonly<Record<string, string | Msg>> = {
   AddProject: msg("Add project"),
   ThreadFiles: msg("Files"),
   WorkflowRun: msg({ context: "noun, page title for one workflow run" })`Run`,
-  SettingsLegal: msg("Legal"),
   ConnectOnboarding: msg`Set up ${{ product: "T3 Connect" }}`,
   Connections: msg("Environments"),
   ConnectionsNew: msg("Add Environment"),
@@ -760,7 +764,7 @@ const RootStackConfig = createWorkspaceStackNavigator({
       },
     }),
     PullRequest: createNativeStackScreen({
-      screen: PullRequestRouteScreen,
+      screen: personalClient ? ExternalPullRequestScreen : PullRequestRouteScreen,
       linking: {
         path: "pull-requests/:environmentId/:projectId/:repository/:number",
         parse: { number: Number },
@@ -978,6 +982,22 @@ const RootStackConfig = createWorkspaceStackNavigator({
       screen: ThreadGroupEditSheet,
       options: sheetRoute({ detent: 0.82, itemStyle: "editor" }),
     }),
+    TopicProject: createNativeStackScreen({
+      screen: TopicProjectModal,
+      options: sheetRoute({ detent: 0.92, android: "fullScreen" }),
+    }),
+    TopicProjectModel: createNativeStackScreen({
+      screen: TopicProjectModelScreen,
+      options: THREAD_SETTINGS_ROUTE,
+    }),
+    NewTopicProjectForm: createNativeStackScreen({
+      screen: NewTopicProjectForm,
+      options: sheetRoute({ detent: 0.75, itemStyle: "editor", androidFit: true }),
+    }),
+    TopicProjectForm: createNativeStackScreen({
+      screen: TopicProjectForm,
+      options: sheetRoute({ detent: 0.75, itemStyle: "editor", androidFit: true }),
+    }),
     ThreadAgents: createNativeStackScreen({
       screen: ThreadAgentsSheet,
       options: sheetRoute({ detent: 0.5, androidMaxDetent: 0.9 }),
@@ -1033,11 +1053,6 @@ const RootStackConfig = createWorkspaceStackNavigator({
       options: sheetRoute({ detent: 0.55, maxDetent: 0.7, androidFit: true }),
     }),
     ...SETTINGS_SCREENS,
-    SettingsLegal: createNativeStackScreen({
-      screen: SettingsLegalRouteScreen,
-      linking: "settings/legal",
-      options: modalRoute({ header: "solid" }),
-    }),
     Wrapped: createNativeStackScreen({
       screen: WrappedRouteScreen,
       linking: "wrapped",

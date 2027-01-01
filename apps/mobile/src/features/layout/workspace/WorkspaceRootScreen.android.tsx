@@ -3,7 +3,7 @@ import { AndroidHomeFabLayout } from "../../home/AndroidHomeFab";
 import { useAndroidFloatingTabs } from "../../settings/appearance/AppearancePreferencesProvider";
 import { WorkspaceNoTabs } from "./WorkspaceNoTabs";
 import { useEnabledNavigationTabs } from "./navigation-tabs";
-import { NAVIGATION_TAB_ORDER } from "./navigation-tab-order";
+import { isHomePage, NAVIGATION_TAB_ORDER } from "./navigation-tab-order";
 import { WorkspaceExtraTab } from "./WorkspaceExtraTab";
 import { useLayoutEffect, useMemo, type ReactNode } from "react";
 import { View } from "react-native";
@@ -74,17 +74,15 @@ function WorkspaceRoot() {
   const selectTab = useSelectWorkspaceTab();
   // Tabs are panes of Home, not routes, so Back has nothing to pop and would leave the app.
   // An open search keeps Back for itself.
-  useHardwareBack(
-    tab !== "threads" && enabled.includes("threads") && searchResting === true,
-    () => {
-      selectTab("threads");
-      return true;
-    },
-  );
+  const first = enabled[0];
+  useHardwareBack(first !== undefined && tab !== first && searchResting === true, () => {
+    if (first !== undefined) selectTab(first);
+    return true;
+  });
 
   const renderPane = (tab: WorkspaceTab) =>
-    tab === "threads" ? (
-      <HomeRouteScreen />
+    isHomePage(tab) ? (
+      <HomeRouteScreen page={tab} />
     ) : tab === "usage" || tab === "workflows" ? (
       <WorkspacePageFrame width={workspacePageWidth ?? null}>
         <WorkspaceExtraTab tab={tab} />

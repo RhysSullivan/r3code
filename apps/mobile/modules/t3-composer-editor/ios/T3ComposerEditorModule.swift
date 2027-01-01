@@ -136,6 +136,9 @@ public class T3ComposerEditorModule: Module {
       Prop("contentInsetVertical") { (view: T3ComposerEditorView, contentInsetVertical: Double) in
         view.setContentInsetVertical(CGFloat(contentInsetVertical))
       }
+      Prop("acceptsFileDrops") { (view: T3ComposerEditorView, accepts: Bool) in
+        view.setAcceptsFileDrops(accepts)
+      }
       Prop("editable") { (view: T3ComposerEditorView, editable: Bool) in
         view.setEditable(editable)
       }
@@ -176,6 +179,7 @@ public class T3ComposerEditorModule: Module {
         "onComposerFocus",
         "onComposerBlur",
         "onComposerSubmit",
+        "onComposerDropFiles",
         "onComposerPasteImages",
         "onComposerPasteImagesPending",
         "onComposerContextPress",

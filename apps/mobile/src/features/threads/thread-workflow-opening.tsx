@@ -23,7 +23,7 @@ import { useMarkdownCodeHighlight } from "./markdownCodeHighlightState";
 import { SubagentRow } from "./SubagentRow";
 import { WorkLogBlock } from "./work-log-layout";
 import { useOpenLinkedThread } from "./useOpenLinkedThread";
-import { withTokenStarts } from "../../lib/highlights";
+import { withTokenStarts } from "@t3tools/client-runtime/work-log/code-highlighter";
 
 const FOLDED_SCRIPT_LINES = 10;
 

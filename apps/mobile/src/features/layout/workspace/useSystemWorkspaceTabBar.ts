@@ -1,9 +1,11 @@
 import { isDuoDevice } from "../../../lib/device-type";
 import { Platform } from "react-native";
 import { NATIVE_LIQUID_GLASS_SUPPORTED } from "../../../native/native-glass";
+import { useNativeWorkspaceColumnsSupported } from "../../../native/NativeWorkspaceColumns";
 import { useAdaptiveWorkspaceLayout } from "../adaptive-workspace-context";
 import { useDeviceType, useNativeLayoutMetrics } from "../../../native/native-layout-metrics";
 import { useWorkspaceTabControls, useWorkspaceTabsSelector } from "./WorkspaceTabsContext";
+import { isHomePage } from "./navigation-tab-order";
 import { workspaceUsesColumns } from "./workspace-tabs-state";
 
 function useWorkspacePage() {
@@ -14,12 +16,25 @@ function useWorkspacePage() {
   );
 }
 
+/**
+ * The sidebar beside the open chat lists all of Home, as on the desktop. It then has no tabs: what
+ * else they lead to is at its bottom.
+ */
+export function useShowsHomeSidebar() {
+  const { layout } = useAdaptiveWorkspaceLayout();
+  const hasColumns = useNativeWorkspaceColumnsSupported();
+  const settingsOpen = useWorkspaceTabControls()?.settingsOpen ?? false;
+  const isHome = useWorkspaceTabsSelector((state) => isHomePage(state.selectedTab)) === true;
+  return Platform.OS === "ios" && hasColumns && layout.usesSplitView && isHome && !settingsOpen;
+}
+
 export function useSidebarWorkspaceTabs(): "picker" | "toolbar" | null {
   const { layout } = useAdaptiveWorkspaceLayout();
   const deviceType = useDeviceType();
   const metrics = useNativeLayoutMetrics();
   const page = useWorkspacePage();
-  if (Platform.OS !== "ios" || !layout.usesSplitView || page) return null;
+  const homeSidebar = useShowsHomeSidebar();
+  if (Platform.OS !== "ios" || !layout.usesSplitView || page || homeSidebar) return null;
   if (deviceType === "pad") return null;
   // Portrait Duo has no system rail; keep its tabs in the sidebar like iPad.
   if (deviceType === "duo-unfolded" && (metrics?.verticalBarEdge ?? "none") === "none")
@@ -56,10 +71,12 @@ export function useSystemWorkspaceTabBar() {
   const { layout } = useAdaptiveWorkspaceLayout();
   const sidebarTabs = useSidebarWorkspaceTabs();
   const compactTabs = useCompactWorkspaceTabs();
+  const homeSidebar = useShowsHomeSidebar();
   return (
     Platform.OS === "ios" &&
     deviceType !== "pad" &&
     layout.variant !== "medium" &&
+    !homeSidebar &&
     sidebarTabs === null &&
     !compactTabs
   );

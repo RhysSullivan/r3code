@@ -9,6 +9,11 @@ import {
   type Ref,
 } from "react";
 import { createRoot } from "react-dom/client";
+import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  serializeAssistantCitation,
+  withAssistantCitationComment,
+} from "@t3tools/shared/assistantCitations";
 import { expect, it, vi } from "vite-plus/test";
 
 interface NativeEvent {
@@ -118,6 +123,9 @@ vi.mock("./ui/AppText", () => ({ AppText: ({ children }: { children?: ReactNode 
 vi.mock("./ComposerContextSheet", () => ({ ComposerContextSheet: () => null }));
 vi.mock("./AssistantCitationSheet", () => ({ AssistantCitationSheet: () => null }));
 vi.mock("../features/threads/useOpenThreadLink", () => ({ useOpenThreadLink: () => vi.fn() }));
+vi.mock("../features/topicProjects/useOpenMentionedProject", () => ({
+  useOpenMentionedProject: () => vi.fn(),
+}));
 vi.mock("../state/peerLinks", () => ({ useLinkedEnvironments: () => [] }));
 vi.mock("../state/model-mentions", () => ({ useModelMentions: () => [] }));
 vi.mock("../state/preferences", async () => {
@@ -150,10 +158,14 @@ vi.mock("@t3tools/client-runtime/state/runtime", () => ({
   settlePromise: vi.fn(),
   squashAtomCommandFailure: vi.fn(),
 }));
+import { RestWhileHidden } from "../native/RestWhileHidden";
 import { appAtomRegistry } from "../state/atom-registry";
 import {
+  captureComposerDraftInsertion,
+  changeComposerCitation,
   clearComposerDraftContent,
   getComposerDraftSnapshot,
+  insertComposerCitation,
   setComposerDraftText,
   useComposerDraft,
 } from "../state/use-composer-drafts";
@@ -165,8 +177,10 @@ const DRAFT_KEY = "environment:thread";
 function ThreadComposer({
   draftKey = DRAFT_KEY,
   editorRef,
+  quoteShownAbove,
 }: {
   draftKey?: string;
+  quoteShownAbove?: boolean;
   editorRef?: Ref<ComposerEditorHandle>;
 }) {
   const draft = useComposerDraft(draftKey);
@@ -174,6 +188,7 @@ function ThreadComposer({
     <ComposerEditor
       ref={editorRef}
       draftKey={draftKey}
+      quoteShownAbove={quoteShownAbove}
       value={draft.text}
       onChangeText={(text) => setComposerDraftText(draftKey, text)}
     />
@@ -209,6 +224,37 @@ it("keeps a sent draft cleared when an autocorrection lands in the same batch as
   expect(native.text).toBe("n");
 });
 
+it("keeps an unsent reply while its tab is hidden, and shows what another tab made of it", async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const draftKey = "hidden-tab:chat";
+  Object.assign(native, { text: "", eventCount: 0, resetGeneration: 0, props: null });
+  const root = createRoot(document.createElement("div"));
+  await using _root = { [Symbol.asyncDispose]: async () => act(() => root.unmount()) };
+  const composer = <ThreadComposer draftKey={draftKey} />;
+  const show = (isHidden: boolean) =>
+    act(async () =>
+      root.render(
+        <RegistryContext.Provider value={appAtomRegistry}>
+          <RestWhileHidden isHidden={isHidden}>{composer}</RestWhileHidden>
+        </RegistryContext.Provider>,
+      ),
+    );
+  await show(false);
+  await act(async () => emit("Half a reply"));
+
+  await show(true);
+  expect(getComposerDraftSnapshot(draftKey).text).toBe("Half a reply");
+  await show(false);
+  expect(native.text).toBe("Half a reply");
+
+  await show(true);
+  await act(async () => setComposerDraftText(draftKey, "Half a reply, finished elsewhere"));
+  await show(false);
+  expect(native.text).toBe("Half a reply, finished elsewhere");
+  await act(async () => emit("Half a reply, finished elsewhere!"));
+  expect(getComposerDraftSnapshot(draftKey).text).toBe("Half a reply, finished elsewhere!");
+});
+
 it("keeps a pending event from the previous native editor out of the selected draft", async () => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   const first = "switch-draft:first";
@@ -239,6 +285,69 @@ it("keeps a pending event from the previous native editor out of the selected dr
   );
   expect(getComposerDraftSnapshot(second).text).toBe("Draft B");
   expect(native.text).toBe("Draft B");
+});
+
+it("keeps the quote above its text out of the native editor while the user types", async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const draftKey = "quote:above";
+  const cite = (text: string) => ({
+    version: 1 as const,
+    environmentId: EnvironmentId.make("environment"),
+    threadId: ThreadId.make("thread"),
+    messageId: MessageId.make("message"),
+    text,
+    start: 0,
+    end: text.length,
+    prefix: "",
+    suffix: "",
+  });
+  const [first, second] = [cite("Order the hoses?"), cite("The barrel is full")];
+  const [one, two] = [first, second].map(serializeAssistantCitation);
+  const text = () => getComposerDraftSnapshot(draftKey).text;
+  const root = createRoot(document.createElement("div"));
+  await using _root = { [Symbol.asyncDispose]: async () => act(() => root.unmount()) };
+  // A draft from before quotes showed above begins the same way.
+  setComposerDraftText(draftKey, `${one} Yes`);
+  await act(async () =>
+    root.render(
+      <RegistryContext.Provider value={appAtomRegistry}>
+        <ThreadComposer draftKey={draftKey} quoteShownAbove />
+      </RegistryContext.Provider>,
+    ),
+  );
+  const { mounts } = native;
+  expect(native.text).toBe("Yes");
+  await act(async () => emit("Yes, both"));
+  expect(text()).toBe(`${one} Yes, both`);
+
+  // The key typed right before the quote arrives reaches the draft after it.
+  const lateKey = pend("Yes, both!");
+  await act(async () => {
+    expect(insertComposerCitation(draftKey, second)).toBe(true);
+    native.deliver!(lateKey);
+  });
+  expect(text()).toBe(`${two} Yes, both!`);
+  expect(native.text).toBe("Yes, both!");
+  const caret = text().length;
+  expect(captureComposerDraftInsertion(draftKey)).toMatchObject({ start: caret, end: caret });
+
+  // What the user wrote about a quote outlives it, as text they can see and edit.
+  await act(
+    async () =>
+      void changeComposerCitation(draftKey, withAssistantCitationComment(second, "Full by noon")),
+  );
+  await act(async () => void insertComposerCitation(draftKey, first));
+  expect(text()).toBe(`${one} Full by noon\nYes, both!`);
+  expect(native.text).toBe("Full by noon\nYes, both!");
+
+  await act(async () => emit(""));
+  expect(text()).toBe(`${one} `);
+  await act(async () => void changeComposerCitation(draftKey, null));
+  expect(text()).toBe("");
+  // Several quotes can still come from an older draft or pasted text.
+  await act(async () => setComposerDraftText(draftKey, `${one} Yes ${two} please`));
+  expect(text()).toBe(`${two} Yes please`);
+  expect(native).toMatchObject({ text: "Yes please", mounts });
 });
 
 async function renderFlushableComposer() {

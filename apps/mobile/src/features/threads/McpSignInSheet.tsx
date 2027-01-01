@@ -23,7 +23,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppText as Text, AppTextInput as TextInput } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { Sheet } from "../../components/ui/Sheet";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { threadEnvironment } from "../../state/threads";
@@ -138,7 +138,7 @@ export function McpSignInSheet(props: {
       setUrl(page);
     }
     setBusy(false);
-    if (!(await tryOpenExternalUrl(page, "provider-auth"))) {
+    if (!(await openExternalLink(page, "provider-auth"))) {
       setError(gt`Could not open the sign-in page.`);
     }
   };

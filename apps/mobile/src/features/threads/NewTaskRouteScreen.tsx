@@ -1,3 +1,5 @@
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import { environmentsForNewThreads } from "@t3tools/client-runtime/state/new-thread-project";
 import { isDraftThreadRoute } from "./thread-route-state";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages, plural, part } from "gt-react-native";
@@ -35,10 +37,14 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { ProjectFavicon } from "../../components/ProjectFavicon";
 import { useProjects, useServerConfigs } from "../../state/entities";
 import { readNewThreadProject } from "../../state/new-thread-project";
+import { readEnvironmentScope } from "../../state/session";
 import { projectEnvironment } from "../../state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { uuidv4 } from "../../lib/uuid";
-import { retargetSavedNewTaskDraft } from "../../state/use-composer-drafts";
+import {
+  getComposerDraftSnapshot,
+  retargetSavedNewTaskDraft,
+} from "../../state/use-composer-drafts";
 import { useRemoteConnectionStatus } from "../../state/use-remote-environment-registry";
 import type { WorkspaceState } from "../../state/workspaceModel";
 import type { MessageResolver } from "../../i18n/messages";
@@ -177,7 +183,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
   const m = useMessages();
   const projects = useProjects();
   const [searchText, setSearchText] = useState("");
-  const { selectedEnvironmentId, setProject } = useNewTaskFlow();
+  const { pickedEnvironmentId, selectedEnvironmentId, setProject } = useNewTaskFlow();
   const projectScopes = useNewTaskProjectScopes();
   const { state: catalogState } = useWorkspaceState();
   const navigation = useNavigation();
@@ -240,12 +246,24 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
   const openScratch = useAtomCommand(projectEnvironment.openScratch, {
     reportFailure: false,
   });
+  // A saved draft that lost its project keeps its machine.
+  const picked =
+    (routeDraftId === undefined
+      ? undefined
+      : getComposerDraftSnapshot(routeDraftId).project?.environmentId) ?? pickedEnvironmentId;
+  const scratchEnvironmentId =
+    environmentsForNewThreads([...connectedEnvironmentIds], serverConfigs, (id) =>
+      readEnvironmentScope(id, AuthOrchestrationOperateScope),
+    )
+      // A machine picked by hand comes first, but only while another one asks for new threads.
+      .flatMap((id, index) => (index === 0 && picked !== null ? [picked, id] : [id]))
+      .find((id) => serverConfigs.get(id)?.scratchWorkspaceRoot != null) ?? selectedEnvironmentId;
   const scratchOption =
     reservedDestinationProject === null
       ? resolveNewTaskScratchOption({
           environments: connectedEnvironments,
           serverConfigs,
-          selectedEnvironmentId,
+          selectedEnvironmentId: scratchEnvironmentId,
         })
       : null;
   const canStartScratch = scratchOption?.ready === true;
@@ -315,7 +333,7 @@ export function NewTaskRouteScreen({ route }: StaticScreenProps<NewTaskRoutePara
 
   function chooseProject(project: EnvironmentProject): void {
     cancelPendingScratch();
-    void selectProject(readNewThreadProject(project));
+    void selectProject(readNewThreadProject(project, picked));
   }
 
   async function startScratch(): Promise<void> {

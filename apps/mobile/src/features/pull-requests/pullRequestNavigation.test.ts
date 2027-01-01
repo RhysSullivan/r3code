@@ -1,3 +1,4 @@
+import { githubWebUrl } from "@t3tools/client-runtime/change-request-links";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import { describe, expect, it } from "vite-plus/test";
@@ -28,6 +29,13 @@ const nativePullRequestDestination = (
 ) => destination(url, linkContext, linkProjects, configLoaded);
 
 describe("native PR entry points", () => {
+  it("preserves a GitHub review link for external handoff even with a matching project", () => {
+    const url = "https://github.com/org/repo/pull/12/files?diff=split&w=1#discussion_r123";
+    expect(nativePullRequestDestination(url, context, projects)?.number).toBe(12);
+    expect(githubWebUrl(url)).toBe(url);
+    expect(githubWebUrl("https://github.com.example.org/org/repo/pull/12")).toBeNull();
+  });
+
   it("keeps a thread link in its own environment and handles renamed host path shapes", () => {
     expect(
       nativePullRequestDestination(

@@ -13,7 +13,7 @@ import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import Constants from "expo-constants";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { View } from "react-native";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
@@ -104,7 +104,7 @@ export function ConnectionDiagnosisDetails(props: {
           label={gt`More info`}
           icon="safari"
           tone="secondary"
-          onPress={() => void tryOpenExternalUrl(moreInfoUrl)}
+          onPress={() => void openExternalLink(moreInfoUrl)}
         />
       ) : null}
     </View>

@@ -14,7 +14,7 @@ import type { IssueTrackerConnection, IssueTrackerConnectionList } from "@t3tool
 import { useGT, useMessages } from "gt-react-native";
 import { useState } from "react";
 import { View } from "react-native";
-import { tryOpenExternalUrl } from "../../../lib/openExternalUrl";
+import { openExternalLink } from "../../../lib/openExternalUrl";
 import Svg, { Path } from "react-native-svg";
 import { withUniwind } from "uniwind";
 
@@ -161,7 +161,7 @@ export function IssueTrackerCredentialForm(props: {
             label={gt`Create one`}
             tone="text"
             size="compact"
-            onPress={() => void tryOpenExternalUrl(helpUrl)}
+            onPress={() => void openExternalLink(helpUrl)}
           />
         ) : null}
         {replacing ? (

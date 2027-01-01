@@ -275,6 +275,7 @@ private extension Array {
 private final class T3ImageViewerPage: UIView, UIScrollViewDelegate {
   let scroll = UIScrollView()
   let imageView = UIImageView()
+  let mediaDrag = T3MediaDrag()
   private let spinner = UIActivityIndicatorView(style: .large)
   private let failure = UIStackView()
   private var spinnerDelay: DispatchWorkItem?
@@ -534,6 +535,12 @@ final class T3ImageViewerController: UIViewController, UIScrollViewDelegate, UIG
     for index in titles.indices {
       let page = T3ImageViewerPage()
       page.imageView.accessibilityLabel = titles[index]
+      page.imageView.isUserInteractionEnabled = true
+      page.mediaDrag.source = { [weak self] in
+        guard let file = self?.fileForPage(index) else { return nil }
+        return T3MediaDrag.provider(url: file, name: file.lastPathComponent, mime: "image/*")
+      }
+      page.mediaDrag.attach(to: page.imageView)
       page.onRetry = { [weak self] in self?.onRetry(index) }
       page.scroll.panGestureRecognizer.require(toFail: dismissPan)
       page.setLoading()

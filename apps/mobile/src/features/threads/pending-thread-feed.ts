@@ -2,20 +2,20 @@ import type { RunId } from "@t3tools/contracts/baseSchemas";
 import type { ThreadGuestMessage, ThreadGuestShare } from "@t3tools/contracts/guestShare";
 import { isCompactionCommandMessage } from "@t3tools/contracts/orchestrationV2";
 import {
-  LIVE_ACTIVITY_ROW_ID,
   terminalAnswerIds,
   type ThreadFeedEntry,
 } from "@t3tools/client-runtime/work-log/thread-feed";
-import { scopedThreadKey } from "../../lib/scopedEntities";
-import { threadHasCaughtUpTo } from "@t3tools/client-runtime/state/threads";
+import {
+  createPendingTurnRows,
+  type PendingFoldFeedEntry,
+} from "@t3tools/client-runtime/work-log/pending-turn";
+export { selectPendingAcknowledgedMessages } from "@t3tools/client-runtime/state/outbox-delivery";
+
 import { resolveUserMessageGrouping } from "@t3tools/client-runtime/user-message";
 import { mSource, msg } from "gt-react-native";
 
 import type { MessageResolver } from "../../i18n/messages";
-import type {
-  AcknowledgedThreadMessage,
-  QueuedThreadMessage,
-} from "../../state/thread-outbox-model";
+import type { QueuedThreadMessage } from "../../state/thread-outbox-model";
 
 /**
  * A guest's message waiting for the owner's Send or Dismiss. It is a feed row, not the list
@@ -33,39 +33,6 @@ export type PendingThreadFeedEntry = ThreadFeedEntry & {
   readonly pendingMessage?: QueuedThreadMessage;
   readonly acknowledged?: boolean;
 };
-
-// An acknowledged row stops being pending once the thread catches up to it,
-// even when the feed hides that message (a rolled-back or cancelled run).
-export function selectPendingAcknowledgedMessages(
-  acknowledged: ReadonlyArray<AcknowledgedThreadMessage>,
-  thread: {
-    readonly threadKey: string | null;
-    readonly queuedMessages: ReadonlyArray<QueuedThreadMessage>;
-    readonly sequence: number;
-    readonly projectedMessages: ReadonlyArray<{ readonly id: string }> | undefined;
-  },
-): ReadonlyArray<AcknowledgedThreadMessage> {
-  return acknowledged.filter(
-    (message) =>
-      scopedThreadKey(message.environmentId, message.threadId) === thread.threadKey &&
-      !thread.queuedMessages.some((queued) => queued.messageId === message.messageId) &&
-      !threadHasCaughtUpTo(message, {
-        sequence: thread.sequence,
-        messages: thread.projectedMessages,
-      }),
-  );
-}
-
-/**
- * Holds the turn's fold slot while a sent message waits for its run, so the live "Working for"
- * row replaces it in place instead of being inserted.
- */
-export interface PendingFoldFeedEntry {
-  readonly type: "pending-fold";
-  readonly id: string;
-  readonly createdAt: string;
-  readonly messageId: string;
-}
 
 /** A row of the thread feed's list. */
 export type ThreadFeedRow = PendingThreadFeedEntry | GuestPendingFeedEntry | PendingFoldFeedEntry;
@@ -215,14 +182,9 @@ export function appendAcceptedThreadMessages(
   );
 }
 
-/**
- * Ends the feed with the rows a starting run will fill, while its last row is a sent message no
- * run has picked up: the fold slot and the live activity row, under the activity row's own key.
- * The run's rows then replace them in place instead of being inserted.
- */
+/** Ends the feed with the rows a starting run will fill, once its last row is a sent message. */
 export function createPendingTurnAppender() {
-  let fold: PendingFoldFeedEntry | null = null;
-  let activity: Extract<ThreadFeedEntry, { readonly type: "thinking" }> | null = null;
+  const pendingTurnRows = createPendingTurnRows();
   return (
     feed: ReadonlyArray<PendingThreadFeedEntry>,
     options: { readonly zen: boolean },
@@ -233,36 +195,17 @@ export function createPendingTurnAppender() {
       last?.type !== "message" ||
       last.message.role !== "user" ||
       last.pendingMessage === undefined ||
-      last.pendingMessage.creation !== undefined ||
-      isCompactionCommandMessage(last.message) ||
-      feed.some(
-        (entry) =>
-          (entry.type === "run-fold" && entry.workingSince !== undefined) ||
-          entry.type === "thinking",
-      )
+      last.pendingMessage.creation !== undefined
     ) {
       return feed;
     }
-    const label = last.acknowledged ? resolve(msg("Starting…")) : resolve(msg("Sending…"));
-    if (activity?.createdAt !== last.createdAt || activity.label !== label) {
-      activity = {
-        type: "thinking",
-        id: LIVE_ACTIVITY_ROW_ID,
-        createdAt: last.createdAt,
-        runId: null,
-        label,
-      };
-    }
-    if (options.zen) return [...feed, activity];
-    if (fold?.messageId !== last.id) {
-      fold = {
-        type: "pending-fold",
-        id: `pending-fold:${last.id}`,
-        createdAt: last.createdAt,
-        messageId: last.id,
-      };
-    }
-    return [...feed, fold, activity];
+    const rows = pendingTurnRows(
+      last.message,
+      feed,
+      { acknowledged: last.acknowledged === true, zen: options.zen },
+      resolve,
+    );
+    return rows.length === 0 ? feed : [...feed, ...rows];
   };
 }
 

@@ -22,7 +22,7 @@ import { environmentServerConfigsAtom } from "../../state/server";
 import { startupListSettingsAtom } from "../../state/startup-shells";
 import { connectedEnvironmentIdsAtom } from "../../state/presentation";
 import { readEnvironmentScope, readEnvironmentScopeDenied } from "../../state/session";
-import { clearComposerDraft } from "../../state/use-composer-drafts";
+import { clearThreadDrafts } from "../../state/use-composer-drafts";
 import {
   environmentThreadShells,
   showLatestThreadRows,
@@ -251,7 +251,7 @@ function useThreadActionExecutor(
       if (action === "archive" || action === "unarchive" || action === "delete") {
         refreshArchivedThreadsForEnvironment(thread.environmentId);
       }
-      if (action === "delete") clearComposerDraft(key);
+      if (action === "delete") clearThreadDrafts(key);
       onCompleted?.(action, thread);
       return true;
     })();
@@ -1724,7 +1724,7 @@ export function useThreadListActions(): {
                   return;
                 }
                 for (const kind of ["settle", "snooze", "pin"]) ThreadUndo.invalidate(kind, key);
-                clearComposerDraft(key);
+                clearThreadDrafts(key);
                 refreshedEnvironments.add(thread.environmentId);
                 deletedKeys.add(key);
               }),

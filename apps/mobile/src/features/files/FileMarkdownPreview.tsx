@@ -13,7 +13,7 @@ import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { RefreshControl } from "../../components/ui/RefreshControl";
 import { useUnadjustedBottomInset } from "../../components/ui/useBarInset";
 
-import { tryOpenWebLink } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { resolveNativeMarkdownTypography } from "../../lib/appearancePreferences";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import {
@@ -241,6 +241,8 @@ export function FileMarkdownPreview(props: {
     captured: props.captured,
   });
   const openMedia = (href: string, imageEmbed = false) => {
+    // Ordinary taps on outside links leave for the browser; embedded images may still preview.
+    if (!imageEmbed && /^https?:\/\//i.test(href)) return false;
     const media = resolvePreview(href, imageEmbed);
     if (!media || media.kind === "file") {
       const fileLink = resolveMarkdownLinkPresentation(href);
@@ -272,7 +274,7 @@ export function FileMarkdownPreview(props: {
     openMedia(href, true);
   };
   const onLinkPress = (href: string) => {
-    if (!openMedia(href)) void tryOpenWebLink(href, "markdown-link");
+    if (!openMedia(href)) void openExternalLink(href, "markdown-link");
   };
 
   const refreshControl = props.onRefresh ? (

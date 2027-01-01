@@ -2,7 +2,7 @@ import { act, createContext, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vite-plus/test";
 
-const header = vi.hoisted(() => ({ options: {} as Record<string, unknown> }));
+const header = vi.hoisted(() => ({ options: {} as Record<string, unknown>, duo: false }));
 
 vi.mock("react-native", () => ({
   View: (props: { readonly children?: ReactNode }) => props.children,
@@ -25,17 +25,27 @@ vi.mock("../../native/StackHeader", () => ({
   useScreenOptionsWriter: () => null,
 }));
 vi.mock("./Toolbar", () => {
-  const Toolbar = () => null;
+  const Toolbar = (props: { children?: ReactNode }) => props.children;
   return { Toolbar: Object.assign(Toolbar, { Button: () => null, Custom: () => null }) };
 });
 vi.mock("./AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
-vi.mock("./nativeHeaderMenu.ios", () => ({ createNativeHeaderMenu: () => null }));
-vi.mock("./ScreenHeaderButton", () => ({ ScreenHeaderButton: () => null }));
+vi.mock("./nativeHeaderMenu.ios", () => ({
+  createNativeHeaderMenu: (menu: { items: { title: string }[] }) => (
+    <aside key="more">{menu.items.map((item) => item.title).join(",")}</aside>
+  ),
+}));
+vi.mock("./ScreenHeaderButton", () => ({
+  ScreenHeaderButton: (props: { accessibilityLabel: string; onPress: () => void }) => (
+    <button onClick={props.onPress}>{props.accessibilityLabel}</button>
+  ),
+}));
 vi.mock("./useControlTheme", () => ({ useControlTheme: () => ({ colors: {} }) }));
 vi.mock("../../native/NativeWorkspaceColumns", () => ({
-  useNativeWorkspaceColumnsSupported: () => false,
+  useNativeWorkspaceColumnsSupported: () => header.duo,
 }));
-vi.mock("../../native/native-layout-metrics", () => ({ useDeviceType: () => "phone" }));
+vi.mock("../../native/native-layout-metrics", () => ({
+  useDeviceType: () => (header.duo ? "duo-unfolded" : "phone"),
+}));
 vi.mock("../../native/TitleMenuTapArea.ios", () => ({ TitleMenuTapArea: () => null }));
 vi.mock("../../native/use-native-mail-search-toolbar", () => ({
   useNativeMailSearchToolbar: () => false,
@@ -63,6 +73,7 @@ afterEach(() => {
   if (root) act(() => root?.unmount());
   root = null;
   header.options = {};
+  header.duo = false;
 });
 
 it("turns swipe-back on again when a guarded form has nothing left to lose", () => {
@@ -79,4 +90,34 @@ it("turns swipe-back on again when a guarded form has nothing left to lose", () 
 
   render(false);
   expect(header.options).toMatchObject({ gestureEnabled: true, headerBackVisible: true });
+});
+
+it("keeps New chat beside the compact overflow and out of its menu", () => {
+  header.duo = true;
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  const app = createRoot(container);
+  root = app;
+  const open = vi.fn();
+  act(() =>
+    app.render(
+      <AppBar
+        title="Chat"
+        actions={[
+          {
+            accessibilityLabel: "New chat",
+            icon: "square.and.pencil",
+            visibilityPriority: "high",
+            onPress: open,
+          },
+          { accessibilityLabel: "Files", icon: "folder", onPress: vi.fn() },
+          { accessibilityLabel: "Agents", icon: "person.2", onPress: vi.fn() },
+        ]}
+      />,
+    ),
+  );
+  expect(container.querySelector("aside")?.textContent).toBe("Files,Agents");
+  expect(container.querySelector("button")?.textContent).toBe("New chat");
+  container.querySelector("button")?.click();
+  expect(open).toHaveBeenCalledOnce();
 });

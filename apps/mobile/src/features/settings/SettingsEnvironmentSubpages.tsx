@@ -13,7 +13,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { ListActionRow } from "../../components/ui/ListActionRow";
 import { ListRowLayout } from "../../components/ui/ListRowLayout";
 import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useEnvironmentServerConfig } from "../../state/entities";
 import { linkDraftAtom } from "../../state/linkDraft";
@@ -178,7 +178,7 @@ function Diagnosis({ presentation }: { readonly presentation: EnvironmentPresent
           <ListActionRow
             icon="safari"
             label={gt`More info`}
-            onPress={() => void tryOpenExternalUrl(moreInfoUrl)}
+            onPress={() => void openExternalLink(moreInfoUrl)}
           />
         )}
       </SettingsSection>

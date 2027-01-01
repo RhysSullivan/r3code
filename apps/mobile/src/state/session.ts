@@ -1,13 +1,11 @@
+import { isDirectUploadConnection } from "@t3tools/client-runtime/connection";
 import { useAtomValue } from "@effect/atom-react";
 import {
   createEnvironmentSessionAtoms,
   sessionDeniesScope,
+  sessionHasScope,
 } from "@t3tools/client-runtime/state/session";
-import {
-  type AuthEnvironmentScope,
-  type AuthSessionState,
-  sessionGrantsScope,
-} from "@t3tools/contracts/auth";
+import type { AuthEnvironmentScope, AuthSessionState } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -31,13 +29,7 @@ export function useEnvironmentSessionId(environmentId: EnvironmentId | null): st
   );
 }
 
-export function sessionHasScope(
-  result: AsyncResult.AsyncResult<AuthSessionState, unknown>,
-  scope: AuthEnvironmentScope,
-): boolean {
-  const session = AsyncResult.getOrElse(result, () => null);
-  return result._tag !== "Failure" && session !== null && sessionGrantsScope(session, scope);
-}
+export { sessionHasScope };
 
 function sessionStateAtomFor(environmentId: EnvironmentId | null) {
   return environmentId === null
@@ -84,6 +76,16 @@ export function useEnvironmentsWithScope(
     [environments, scope],
   );
   return useAtomValue(permittedEnvironments);
+}
+
+export function readDirectUploadRoute(
+  environmentId: EnvironmentId,
+  tailscalePeer?: boolean,
+): boolean {
+  const connection = appAtomRegistry.get(
+    environmentSession.preparedConnectionValueAtom(environmentId),
+  );
+  return isDirectUploadConnection(Option.getOrNull(connection), tailscalePeer);
 }
 
 export function readEnvironmentScope(

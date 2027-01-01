@@ -552,10 +552,6 @@ describe("makeRelayDeviceRegistrationRequest", () => {
 
   it.effect("registers the APNs device when cloud auth becomes available", () => {
     const fetchMock = stubRelayFetch();
-    environmentConfigsMock.selected = undefined;
-    vi.mocked(loadPreferences).mockResolvedValue({
-      threadListFilters: { environmentId: "removed" as EnvironmentId, projectKey: null },
-    });
     Constants.expoConfig!.extra = {
       relay: {
         url: "https://relay.example.test/",
@@ -573,7 +569,6 @@ describe("makeRelayDeviceRegistrationRequest", () => {
         requestUrl(request).endsWith("/v1/mobile/devices"),
       );
       expect(deviceCalls).toHaveLength(1);
-      expect(registrationRecordStore.current?.signature).not.toContain("removed");
       const [request, init] = deviceCalls[0] as unknown as [unknown, RequestInit | undefined];
       const url = requestUrl(request);
       const method = request instanceof Request ? request.method : init?.method;
@@ -596,26 +591,6 @@ describe("makeRelayDeviceRegistrationRequest", () => {
         }),
       ).toMatchObject({ ok: true });
       expect(getAgentAwarenessRegistrationStatus()).toBe("registered");
-    }).pipe(Effect.provide(layerRelayTest));
-  });
-
-  it.effect("rechecks a provisional registration when the catalog loads before preferences", () => {
-    stubRelayFetch();
-    Constants.expoConfig!.extra = { relay: { url: "https://relay.example.test/" } };
-    environmentConfigsMock.selected = undefined;
-    environmentConfigsMock.catalogReady = false;
-    vi.mocked(loadPreferences).mockResolvedValue({
-      threadListFilters: { environmentId: "removed" as EnvironmentId, projectKey: null },
-    });
-    setAgentAwarenessRelayTokenProvider(() => Promise.resolve("clerk-token-user-a"));
-    return Effect.gen(function* () {
-      yield* runBackgroundOperations();
-      expect(registrationRecordStore.current?.signature).toContain("removed");
-      environmentConfigsMock.catalogReady = true;
-      environmentConfigsMock.selected = null;
-      environmentConfigsMock.listener?.(null);
-      yield* runBackgroundOperations();
-      expect(registrationRecordStore.current?.signature).not.toContain("removed");
     }).pipe(Effect.provide(layerRelayTest));
   });
 

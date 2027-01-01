@@ -1,13 +1,15 @@
 import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@t3tools/contracts/chatAttachment";
 import { getMessages, msg } from "gt-react-native";
 
-import { scopedThreadKey } from "../lib/scopedEntities";
 import { appAtomRegistry } from "./atom-registry";
 import {
   confirmThreadOutboxMessageQueued,
   threadOutboxRevision,
   type QueuedThreadMessage,
 } from "./thread-outbox";
+import { showReplyDraft } from "./open-reply";
+import { takeBackMessage } from "./take-back-message";
+import { draftKeyOfQueuedMessage } from "./thread-outbox-model";
 import { removeThreadOutboxMessage } from "./thread-outbox-removal";
 import {
   flushComposerDrafts,
@@ -34,13 +36,14 @@ export async function editPendingThreadMessage(message: QueuedThreadMessage): Pr
     return false;
   }
   holdEditingQueuedMessage(message.messageId);
-  const draftKey = scopedThreadKey(message.environmentId, message.threadId);
+  const draftKey = draftKeyOfQueuedMessage(message);
   let rollback: {
     snapshot: ReturnType<typeof getComposerDraftSnapshot>;
     merged: ReturnType<typeof getComposerDraftSnapshot>;
   } | null = null;
   try {
     if (!(await confirmThreadOutboxMessageQueued(message))) return false;
+    await takeBackMessage(message);
     const revision = threadOutboxRevision(message.messageId);
     await waitForComposerDraftsLoaded();
     const snapshot = getComposerDraftSnapshot(draftKey);
@@ -68,6 +71,7 @@ export async function editPendingThreadMessage(message: QueuedThreadMessage): Pr
     await flushComposerDrafts();
     if (!(await removeThreadOutboxMessage(message, revision))) return false;
     rollback = null;
+    showReplyDraft(draftKey);
     return true;
   } finally {
     try {

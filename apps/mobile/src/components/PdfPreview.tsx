@@ -1,9 +1,10 @@
 import { useGT } from "gt-react-native";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { View } from "react-native";
 import { WebView } from "react-native-webview";
 
 import { FilePreviewLoading, FilePreviewNotice } from "../features/files/FilePreviewFeedback";
+import { openExternalLink } from "../lib/openExternalUrl";
 import { webViewDecelerationRate } from "../lib/webViewDecelerationRate";
 
 export interface PdfPreviewProps {
@@ -17,6 +18,8 @@ export interface PdfPreviewProps {
 export function PdfPreview(props: PdfPreviewProps) {
   const gt = useGT();
   const [error, setError] = useState<string | null>(null);
+  // The PDF loads first; every later top-frame navigation from it is a tapped link.
+  const loadedUrl = useRef<string | null>(null);
   return (
     <View className="flex-1 bg-card">
       {error ? <FilePreviewNotice title={gt`Could not load PDF`}>{error}</FilePreviewNotice> : null}
@@ -27,6 +30,25 @@ export function PdfPreview(props: PdfPreviewProps) {
         decelerationRate={webViewDecelerationRate}
         contentInsetAdjustmentBehavior="never"
         startInLoadingState
+        onShouldStartLoadWithRequest={(request) => {
+          if (request.isTopFrame === false) return true;
+          const current = loadedUrl.current;
+          if (
+            current === null ||
+            request.url === props.uri ||
+            request.url.split("#", 1)[0] === current.split("#", 1)[0]
+          ) {
+            return true;
+          }
+          void openExternalLink(request.url, "file-preview");
+          return false;
+        }}
+        onOpenWindow={(event) => {
+          void openExternalLink(event.nativeEvent.targetUrl, "file-preview");
+        }}
+        onLoadEnd={(event) => {
+          loadedUrl.current = event.nativeEvent.url;
+        }}
         onError={(event) =>
           setError(event.nativeEvent.description || gt`The PDF could not be loaded.`)
         }

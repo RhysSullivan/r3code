@@ -7,29 +7,17 @@ import { Menu } from "../components/ui/Menu";
 import { CopyTextButton } from "../features/threads/CopyTextButton";
 import { useMarkdownCodeHighlight } from "../features/threads/markdownCodeHighlightState";
 import { copyTextWithHaptic } from "../lib/copyTextWithHaptic";
-import { type HighlightScheme, withTokenStarts } from "../lib/highlights";
+import {
+  codeFenceDisplayName,
+  fencedCodeMarkdown,
+} from "@t3tools/client-runtime/markdown-code-fences";
+import {
+  type HighlightScheme,
+  withTokenStarts,
+} from "@t3tools/client-runtime/work-log/code-highlighter";
 import { themeColorWithAlpha } from "../lib/mobileTheme";
 import { CodeBlockFrame, CodeBlockHeaderButton } from "./CodeBlockFrame";
-import { fencedCodeMarkdown } from "./codeBlockMarkdown";
 import type { NativeMarkdownTextStyle } from "./SelectableMarkdownText.types";
-
-// Header names from enriched-markdown's CodeBlockLanguages.cpp that are not the fence capitalized.
-const FENCE_DISPLAY_NAMES: Readonly<Record<string, string>> = {
-  cc: "C++",
-  cpp: "C++",
-  cxx: "C++",
-  cs: "C#",
-  csharp: "C#",
-  graphql: "GraphQL",
-  objc: "Objective-C",
-  objectivec: "Objective-C",
-  php: "PHP",
-  rb: "Ruby",
-  scss: "SCSS",
-  sql: "SQL",
-  toml: "TOML",
-  xml: "XML",
-};
 
 // The native block's long-press menu, with its labels and iOS symbols.
 const CODE_MENU_ACTIONS = [
@@ -62,7 +50,6 @@ export function HighlightedCodeBlock(props: {
     theme: props.scheme,
     enabled: props.complete,
   });
-  const fence = props.fence.toLowerCase();
   const text = (
     // Not selectable: as in the native block, a long-press opens the copy menu instead.
     <Text
@@ -105,7 +92,7 @@ export function HighlightedCodeBlock(props: {
   );
   return (
     <CodeBlockFrame
-      label={FENCE_DISPLAY_NAMES[fence] ?? fence.charAt(0).toUpperCase() + fence.slice(1)}
+      label={codeFenceDisplayName(props.fence)}
       textStyle={textStyle}
       actions={
         <>

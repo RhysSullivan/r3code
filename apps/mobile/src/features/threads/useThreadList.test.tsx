@@ -65,8 +65,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
     shelfPreferencesLoaded: true,
     workingShelfEnabled: true,
     workingShelfExpanded: false,
-    snoozedShelfExpanded: false,
-    settledShelfExpanded: true,
+    wantsPutAway: false,
     selectedThreadKey: null,
   };
   const seen: Array<ReturnType<typeof useThreadList>> = [];
@@ -89,7 +88,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   using _root = { [Symbol.dispose]: () => act(() => root.unmount()) };
   await act(async () => root.render(<Probe input={{ ...input }} tab="chats" />));
   const initial = seen.at(-1)!;
-  expect(initial.layout.items).toHaveLength(160);
+  expect(initial.layout.items).toHaveLength(150);
   expect(initial.layout.settledCount).toBe(1050);
 
   for (const tab of ["pullRequests", "chats", "settings", "chats"]) {
@@ -114,7 +113,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   ).toEqual([]);
 
   await act(async () => root.render(<Probe input={{ ...input, environmentId }} tab="chats" />));
-  expect(seen.at(-1)!.layout.items).toHaveLength(85);
+  expect(seen.at(-1)!.layout.items).toHaveLength(75);
   expect(seen.at(-1)!.layout.settledCount).toBe(525);
   expect(
     seen.at(-1)!.layout.items.every((item) => item.thread.environmentId === environmentId),
@@ -123,7 +122,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   const queuedThreadKeys = new Set([`${environmentId}:thread-150`]);
   await act(async () => root.render(<Probe input={{ ...input, queuedThreadKeys }} tab="chats" />));
   const queued = seen.at(-1)!;
-  expect(queued.layout.items).toHaveLength(161);
+  expect(queued.layout.items).toHaveLength(151);
   expect(queued.layout.settledCount).toBe(1049);
   expect(
     queued.items.find(
@@ -131,8 +130,11 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
     ),
   ).toMatchObject({ hasQueuedMessages: true, item: { variant: "card" } });
 
-  await act(async () => root.render(<Probe input={{ ...input, settledLimit: 35 }} tab="chats" />));
-  expect(seen.at(-1)!.layout.items).toHaveLength(185);
+  const putAwayInput = { ...input, wantsPutAway: true };
+  await act(async () =>
+    root.render(<Probe input={{ ...putAwayInput, settledLimit: 35 }} tab="chats" />),
+  );
+  expect(seen.at(-1)!.layout.items).toHaveLength(35);
 
   const updatedThreads = threads.map((thread) =>
     thread.id === "thread-0" ? { ...thread, title: "Updated title" } : thread,
@@ -168,7 +170,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   const clockThreads = threads.map((thread) =>
     thread.id === "thread-0" ? { ...thread, snoozedUntil: "2026-01-02T00:00:30.000Z" } : thread,
   );
-  const clockInput = { ...input, threads: clockThreads, snoozedShelfExpanded: true };
+  const clockInput = { ...putAwayInput, threads: clockThreads };
   await act(async () => root.render(<Probe input={clockInput} tab="chats" />));
   const beforeClock = seen.at(-1)!;
   expect(beforeClock.layout.snoozedCount).toBe(1);
@@ -190,9 +192,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   const afterClock = seen.at(-1)!;
   expect(afterClock.items).not.toBe(beforeClock.items);
   expect(afterClock.layout.snoozedCount).toBe(0);
-  expect(afterClock.layout.items.find((item) => item.thread.id === "thread-0")?.snoozed).toBe(
-    false,
-  );
+  expect(afterClock.layout.items.some((item) => item.thread.id === "thread-0")).toBe(false);
   await act(async () =>
     root.render(<Probe input={{ ...clockInput, now: "2026-01-02T00:02:00.000Z" }} tab="chats" />),
   );
@@ -206,7 +206,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   expect(seen.at(-1)!.layout.items.find((item) => item.thread.id === "thread-0")?.snoozed).toBe(
     true,
   );
-  await act(async () => root.render(<Probe input={input} tab="chats" />));
+  await act(async () => root.render(<Probe input={putAwayInput} tab="chats" />));
   const before = "2026-01-01T12:00:00.000Z";
   const older = {
     before,
@@ -230,9 +230,9 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   const loading = seen.at(-1)!;
   expect(loading.layout.settledCount).toBe(1100);
   expect(loading.layout.listedSettledThreads).toHaveLength(0);
-  expect(loading.layout.items).toHaveLength(150);
+  expect(loading.layout.items).toHaveLength(0);
   expect(loading.olderSettledShelf.isListed(threads[150]!)).toBe(false);
-  await act(async () => root.render(<Probe input={input} tab="settings" />));
+  await act(async () => root.render(<Probe input={putAwayInput} tab="settings" />));
   expect(seen.at(-1)!.items).toBe(loading.items);
 
   await act(async () => {
@@ -251,7 +251,7 @@ it("reuses a large thread list across tab renders and updates when its inputs ch
   });
   const loaded = seen.at(-1)!;
   expect(loaded.layout.settledCount).toBe(1100);
-  expect(loaded.layout.items).toHaveLength(160);
+  expect(loaded.layout.items).toHaveLength(10);
   expect(loaded.olderSettledShelf.isListed(threads[150]!)).toBe(true);
   expect(loaded.items).not.toBe(loading.items);
 });
@@ -349,8 +349,7 @@ it("keeps list layout, resolvers, and unaffected rows stable across 12 hosts bec
       shelfPreferencesLoaded: true,
       workingShelfEnabled: props.workingShelfEnabled,
       workingShelfExpanded: false,
-      snoozedShelfExpanded: false,
-      settledShelfExpanded: false,
+      wantsPutAway: false,
       selectedThreadKey: null,
     });
     useLayoutEffect(() => {
@@ -531,6 +530,7 @@ it("computes per-row reorderSupported accurately across single pinned, active, s
   let latest: ReturnType<typeof useThreadList> | undefined;
   function Probe(props: {
     readonly workingShelfEnabled: boolean;
+    readonly wantsPutAway?: boolean;
     readonly environmentId: EnvironmentId | null;
     readonly searchQuery: string;
     readonly pinReorderEnvironmentIds: ReadonlySet<EnvironmentId>;
@@ -553,8 +553,7 @@ it("computes per-row reorderSupported accurately across single pinned, active, s
       shelfPreferencesLoaded: true,
       workingShelfEnabled: props.workingShelfEnabled,
       workingShelfExpanded: false,
-      snoozedShelfExpanded: true,
-      settledShelfExpanded: true,
+      wantsPutAway: props.wantsPutAway ?? false,
       selectedThreadKey: null,
     });
     useLayoutEffect(() => {
@@ -590,8 +589,6 @@ it("computes per-row reorderSupported accurately across single pinned, active, s
   expect(reorderFlags()).toEqual({
     "single-pinned": true,
     "online-active": false,
-    "online-settled": false,
-    "online-snoozed": false,
     "offline-active": false,
   });
 
@@ -612,10 +609,23 @@ it("computes per-row reorderSupported accurately across single pinned, active, s
   expect(reorderFlags()).toEqual({
     "single-pinned": true,
     "online-active": true,
-    "online-settled": true,
-    "online-snoozed": false,
     "offline-active": false,
   });
+  await act(async () =>
+    root.render(
+      <RegistryContext value={registry}>
+        <Probe
+          workingShelfEnabled={false}
+          wantsPutAway={true}
+          environmentId={null}
+          searchQuery=""
+          pinReorderEnvironmentIds={onlineOnly}
+          activeReorderEnvironmentIds={onlineOnly}
+        />
+      </RegistryContext>,
+    ),
+  );
+  expect(reorderFlags()).toEqual({ "online-settled": true, "online-snoozed": false });
 
   // Filtered to offline host with working shelf on: online single-pin reconnect does not rebuild items.
   await act(async () =>

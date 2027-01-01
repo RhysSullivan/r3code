@@ -84,6 +84,7 @@ import {
   acknowledgedThreadMessagesAtom,
   pruneCaughtUpAcknowledgedThreadMessages,
 } from "./acknowledged-thread-messages";
+import { resolveFollowUpDispatchMode } from "@t3tools/client-runtime/state/composer-send-presentation";
 import { selectPendingAcknowledgedMessages } from "../features/threads/pending-thread-feed";
 import { threadAllowsProviderSwitch } from "./thread-provider-switching";
 import { appAtomRegistry } from "./atom-registry";
@@ -110,7 +111,13 @@ import {
   useComposerDraft,
   useComposerDraftSettings,
 } from "./use-composer-drafts";
-import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
+import { captainMenuState } from "@t3tools/client-runtime/state/captain";
+import {
+  isClearComposerCommand,
+  parseCaptainCommand,
+  parseSideChatCommand,
+} from "@t3tools/shared/composerTrigger";
+import { setThreadCaptain } from "../features/threads/threadCaptainActions";
 import { orchestrationV2WorktreePending } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
   compactionBlocksSteering,
@@ -135,6 +142,13 @@ import {
   startQueuedRunEditSave,
   useQueuedRunEdit,
 } from "./queued-run-edit";
+import {
+  answeredIn,
+  closeReply,
+  shownDraftKey,
+  showUnsentReply,
+  useShownDraftKey,
+} from "./open-reply";
 import { type M, getMessages, msg, useMessages, plural, part } from "gt-react-native";
 import { setPendingConnectionError } from "./use-remote-environment-registry";
 import { clearThreadComposerError, setThreadComposerError } from "./thread-composer-error";
@@ -215,10 +229,10 @@ export function appendReviewCommentToDraft(
   },
   m: M,
 ): boolean {
-  const threadKey = scopedThreadKey(input.environmentId, input.threadId);
+  const draftKey = shownDraftKey(scopedThreadKey(input.environmentId, input.threadId));
   if (
     !insertComposerDraftContext(
-      threadKey,
+      draftKey,
       reidentifyComposerContext(input.draft.text, input.draft.records, uuidv4),
     )
   ) {
@@ -229,7 +243,7 @@ export function appendReviewCommentToDraft(
     return false;
   }
   if (input.attachments && input.attachments.length > 0) {
-    const rejectedCount = appendComposerDraftAttachments(threadKey, input.attachments, {
+    const rejectedCount = appendComposerDraftAttachments(draftKey, input.attachments, {
       appendReference: true,
     });
     if (rejectedCount > 0) {
@@ -256,7 +270,7 @@ function activeComposerDraftKey(thread: {
 }): string {
   const threadKey = scopedThreadKey(thread.environmentId, thread.id);
   const edit = getQueuedRunEdit(threadKey);
-  return edit === null ? threadKey : queuedEditDraftKey(threadKey, edit.runId);
+  return edit === null ? shownDraftKey(threadKey) : queuedEditDraftKey(threadKey, edit.runId);
 }
 
 export function useThreadDraftForThread(input: {
@@ -267,9 +281,11 @@ export function useThreadDraftForThread(input: {
     input.environmentId && input.threadId
       ? scopedThreadKey(input.environmentId, input.threadId)
       : null;
-  const draft = useComposerDraft(threadKey);
+  const draftKey = useShownDraftKey(threadKey);
+  const draft = useComposerDraft(draftKey);
 
   return {
+    draftKey,
     draftMessage: draft.text,
     draftContext: draft.context,
     draftAttachments: draft.attachments,
@@ -278,6 +294,8 @@ export function useThreadDraftForThread(input: {
 
 export function useThreadComposerState(input: {
   readonly workspaceMissing?: boolean;
+  /** The thread is a Claude Project's main chat, so `/captain` works without Labs. */
+  readonly isProjectCoordinator?: boolean;
   /** Forks the thread into a side chat that gets `message`; resolves false when it did not start. */
   readonly startSideChat: (
     source: ScopedThreadRef,
@@ -309,6 +327,7 @@ export function useThreadComposerState(input: {
   const [isSavingQueuedEdit, setIsSavingQueuedEdit] = useState(false);
   const savingQueuedEditRef = useRef(false);
   const startingSideChatRef = useRef(false);
+  const becomingCaptainRef = useRef(false);
 
   const selectedThreadKey = selectedThreadShell
     ? scopedThreadKey(selectedThreadShell.environmentId, selectedThreadShell.id)
@@ -371,11 +390,12 @@ export function useThreadComposerState(input: {
       : environmentThreadDetails.queueWorkflowAtom(selectedThreadDetailRef),
   );
   const queuedRunEdit = useQueuedRunEdit(selectedThreadKey);
+  const ownDraftKey = useShownDraftKey(selectedThreadKey);
   const composerDraftKey =
     selectedThreadKey === null
       ? null
       : queuedRunEdit === null
-        ? selectedThreadKey
+        ? ownDraftKey
         : queuedEditDraftKey(selectedThreadKey, queuedRunEdit.runId);
   const selectedDraft = useComposerDraftSettings(composerDraftKey);
   const threadDraftSettings = useComposerDraftSettings(selectedThreadKey);
@@ -688,7 +708,7 @@ export function useThreadComposerState(input: {
       hasAttachmentsOrContext: boolean,
     ) => Promise<boolean | "responded">,
     onWillEnqueue?: () => void,
-  ) => {
+  ): Promise<MessageId | null> => {
     if (
       selectedThreadShell &&
       selectedEnvironmentRuntime?.connectionState === "connected" &&
@@ -713,9 +733,49 @@ export function useThreadComposerState(input: {
     // Until a side chat start settles, its draft may be only partly back in the composer.
     if (startingSideChatRef.current) return null;
     const threadKey = scopedThreadKey(selectedThreadShell.environmentId, selectedThreadShell.id);
-    const draft = getComposerDraftSnapshot(threadKey);
-    if (appAtomRegistry.get(composerContextImportsAtom)[threadKey]) return null;
+    // An answer has a draft of its own, which stays the one sent if the user opens another meanwhile.
+    const draftKey = shownDraftKey(threadKey);
+    const readDraft = () => {
+      const { modelSelection, runtimeMode, interactionMode } = getComposerDraftSnapshot(threadKey);
+      return {
+        ...getComposerDraftSnapshot(draftKey),
+        modelSelection,
+        runtimeMode,
+        interactionMode,
+      };
+    };
+    const draft = readDraft();
+    if (appAtomRegistry.get(composerContextImportsAtom)[draftKey]) return null;
     const thread = selectedThreadShell;
+    const captainCommand = beforeDispatch === undefined ? parseCaptainCommand(draft.text) : null;
+    if (
+      captainCommand &&
+      captainMenuState(
+        thread,
+        selectedEnvironmentRuntime?.serverConfig?.settings.captainsEnabled === true,
+        input.isProjectCoordinator,
+      ) === false
+    ) {
+      if (becomingCaptainRef.current) return null;
+      becomingCaptainRef.current = true;
+      const became = await setThreadCaptain(thread, true, resolve, {
+        captainForProject: input.isProjectCoordinator === true,
+      });
+      becomingCaptainRef.current = false;
+      const current = getComposerDraftSnapshot(draftKey);
+      if (
+        !became ||
+        // The user can have opened another message to answer meanwhile.
+        shownDraftKey(threadKey) !== draftKey ||
+        current.text !== draft.text ||
+        current.attachments !== draft.attachments
+      ) {
+        return null;
+      }
+      // The role is set, so only the words after the command are left to send, now or on a retry.
+      setComposerDraftText(draftKey, captainCommand.prompt);
+      return onSendMessage(followUpOverride, beforeDispatch, onWillEnqueue);
+    }
     const text = trimMessageText(draft.text);
     const attachments = draft.attachments;
     if (
@@ -824,19 +884,21 @@ export function useThreadComposerState(input: {
           );
         });
         // Only now: the side chat has joined the draft's uploads, so none of them starts over.
-        clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
+        clearComposerDraftContent(draftKey, { deferAttachmentCleanup: true });
+        closeReply(draftKey);
         const started = await starting;
         if (AsyncResult.isSuccess(started) && started.value) {
           scheduleUnusedComposerAttachmentCleanup(attachments);
         } else {
           // Restore with uncapped append; a capped merge could drop attachments added meanwhile.
           // A failed disk write still leaves the merged draft in memory, and the append saves again.
-          await mergeComposerDraftContent(threadKey, {
+          await mergeComposerDraftContent(draftKey, {
             text: draft.text,
             context: draft.context,
             attachments: [],
           }).catch(() => undefined);
-          appendComposerDraftAttachments(threadKey, attachments, { restore: true });
+          appendComposerDraftAttachments(draftKey, attachments, { restore: true });
+          showUnsentReply(draftKey);
           if (AsyncResult.isFailure(started)) {
             const error = squashAtomCommandFailure(started);
             const m = await getMessages();
@@ -861,7 +923,7 @@ export function useThreadComposerState(input: {
       isClearComposerCommand(text)
     ) {
       setFreshSessionPending(threadKey, true);
-      clearComposerDraftContent(threadKey);
+      clearComposerDraftContent(draftKey);
       return null;
     }
 
@@ -894,7 +956,7 @@ export function useThreadComposerState(input: {
             command: text,
             createdAt: metadata.createdAt,
           },
-          clearDraft: () => clearComposerDraftContent(threadKey),
+          clearDraft: () => clearComposerDraftContent(draftKey),
           onUpdate: (submission) => {
             setFeedbackSubmissionsByThreadKey((current) => {
               const existing = current[threadKey] ?? [];
@@ -926,8 +988,8 @@ export function useThreadComposerState(input: {
       if (!response) return null;
       // A context paste still landing, or any draft or settings change while approvals were
       // declined, means this snapshot is no longer what the user sent.
-      if (appAtomRegistry.get(composerContextImportsAtom)[threadKey]) return null;
-      const current = getComposerDraftSnapshot(threadKey);
+      if (appAtomRegistry.get(composerContextImportsAtom)[draftKey]) return null;
+      const current = readDraft();
       if (
         current.text !== draft.text ||
         JSON.stringify(current.context) !== JSON.stringify(draft.context) ||
@@ -939,14 +1001,17 @@ export function useThreadComposerState(input: {
       )
         return null;
       if (response === "responded") {
-        clearComposerDraftContent(threadKey);
+        clearComposerDraftContent(draftKey);
         return null;
       }
     }
 
     // Resolve at send time because outbox delivery may be delayed.
     // An approval redirect must steer the waiting turn instead of queueing behind it.
-    const activeTurnDefault = beforeDispatch !== undefined ? "steer" : followUpBehavior;
+    const activeTurnDefault =
+      beforeDispatch !== undefined || selectedThreadShell?.captain != null
+        ? "steer"
+        : followUpBehavior;
     const followUpAction = resolveComposerDispatchMode({
       running: activeThreadBusy,
       canSteer: canSteerActiveTurn,
@@ -956,11 +1021,7 @@ export function useThreadComposerState(input: {
     const setupRunning = [selectedThreadActivityRun?.status, selectedThreadRuntime?.status].some(
       (status) => status === "preparing" || status === "starting",
     );
-    const followUpDispatchMode = setupRunning
-      ? "queue"
-      : followUpAction === "auto"
-        ? null
-        : followUpAction;
+    const followUpDispatchMode = resolveFollowUpDispatchMode(followUpAction, setupRunning);
 
     // A redirect belongs to the approval it answers; the armed session waits for the next message.
     const freshContext = beforeDispatch === undefined && isFreshSessionPending(threadKey);
@@ -994,9 +1055,11 @@ export function useThreadComposerState(input: {
           ? {}
           : { dispatchMode: followUpDispatchMode }),
       ...(freshContext ? { freshContext: true } : {}),
+      answers: answeredIn(draftKey),
       createdAt: metadata.createdAt,
     });
-    clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
+    clearComposerDraftContent(draftKey, { deferAttachmentCleanup: true });
+    closeReply(draftKey);
     if (freshContext) setFreshSessionPending(threadKey, false);
     enqueuePromise.then(
       () => {
@@ -1010,12 +1073,13 @@ export function useThreadComposerState(input: {
       },
       (error: unknown) => {
         // Restore with uncapped append; capped merge could drop attachments added during the failed write.
-        void mergeComposerDraftContent(threadKey, {
+        void mergeComposerDraftContent(draftKey, {
           text,
           context: draft.context,
           attachments: [],
         });
-        appendComposerDraftAttachments(threadKey, attachments, { restore: true });
+        appendComposerDraftAttachments(draftKey, attachments, { restore: true });
+        showUnsentReply(draftKey);
         if (freshContext) setFreshSessionPending(threadKey, true);
         setThreadComposerError(
           threadKey,

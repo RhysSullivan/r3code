@@ -5,7 +5,7 @@ import {
   splitCodexArtifactTemplateMarkdown,
   renderCodexInlineDirectivesAsMarkdown,
 } from "@t3tools/shared/codexMarkdownDirectives";
-import { splitMarkdownDetails } from "./markdownDetails";
+import { splitMarkdownDetails } from "@t3tools/client-runtime/markdown-details";
 import {
   markdownReferenceDefinitions,
   parseMarkdownDocument,

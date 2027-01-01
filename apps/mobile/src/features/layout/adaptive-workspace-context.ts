@@ -23,8 +23,21 @@ export interface AdaptiveWorkspaceActions {
   ) => () => void;
   readonly setPrimarySidebarSearchQuery: (query: string) => void;
   /** Opens the inspector: its column where the window has one, otherwise a sheet. */
-  readonly showInspector: () => void;
+  readonly showInspector: (options?: {
+    readonly readsNarrow?: boolean;
+    /** The user did not ask for it now, so it does not take the room of the sidebar. */
+    readonly waits?: boolean;
+  }) => void;
   readonly toggleAuxiliaryPane: () => void;
+  /** Hides the column without the user having closed it, as folding the phone does. */
+  readonly hideAuxiliaryPane: () => void;
+  /**
+   * Shows this page's inspector sheet again, if what covered it was opened from there and the user
+   * did not close it since.
+   */
+  readonly resumeInspectorSheet: (routeKey: string, isWanted: boolean) => boolean;
+  /** Says that a page is about to open over this one, from its inspector column. */
+  readonly coverInspector: (routeKey: string) => void;
   readonly togglePrimarySidebar: () => void;
   /** Shows the sidebar, setting aside the keyboard or an inspector that took its room. */
   readonly revealPrimarySidebar: () => void;
@@ -84,6 +97,9 @@ export const AdaptiveWorkspaceContext = createContext<AdaptiveWorkspaceLayoutVal
   setPrimarySidebarSearchQuery: () => undefined,
   showInspector: () => undefined,
   toggleAuxiliaryPane: () => undefined,
+  hideAuxiliaryPane: () => undefined,
+  resumeInspectorSheet: () => false,
+  coverInspector: () => undefined,
   togglePrimarySidebar: () => undefined,
   revealPrimarySidebar: () => undefined,
   setPrimarySidebarVisible: () => undefined,

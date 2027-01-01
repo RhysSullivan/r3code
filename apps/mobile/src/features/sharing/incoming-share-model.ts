@@ -1,11 +1,8 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
-import {
-  clampFileAttachmentUploadBytes,
-  fileAttachmentTooLargeMessage,
-} from "@t3tools/client-runtime/state/attachments";
+import { fileAttachmentTooLargeMessage } from "@t3tools/client-runtime/state/attachments";
 import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  UNLIMITED_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
 } from "@t3tools/contracts/chatAttachment";
 import { imageMimeType } from "@t3tools/shared/image";
@@ -14,7 +11,7 @@ import type { ResolvedSharePayload, SharePayload } from "expo-sharing";
 import { type M, mSource, getMessages, msg, plural, part } from "gt-react-native";
 
 import { DraftComposerAttachmentSchema } from "../../lib/composer-image-schema";
-import { fitComposerImage, removePhotoRender } from "../../lib/composerImageFit";
+import { fitComposerImage, removePhotoRender, renderPhotoFile } from "../../lib/composerImageFit";
 import type { DraftComposerAttachment } from "../../lib/composerImages";
 import { estimateBase64ByteSize } from "../../lib/base64";
 
@@ -152,7 +149,7 @@ export function selectIncomingShareAttachments(
       );
       continue;
     }
-    const maxFileAttachmentBytes = clampFileAttachmentUploadBytes(input.maxFileAttachmentBytes);
+    const maxFileAttachmentBytes = input.maxFileAttachmentBytes;
     if (attachment.sizeBytes > maxFileAttachmentBytes) {
       warnings.push(fileAttachmentTooLargeMessage(attachment.name, maxFileAttachmentBytes, m));
       continue;
@@ -341,7 +338,14 @@ export async function buildIncomingShareDraft(input: {
       nonBlankName(resolved?.originalName) ??
       nonBlankName(payload.originalName) ??
       fallbackName(uri, index, mimeType);
-    if (payload.shareType !== "image") {
+    // A picture over the image limit goes as it is, as a file. The server scales it for the agent.
+    const isLargeImage =
+      payload.shareType === "image" &&
+      Boolean(uri) &&
+      (resolved?.contentSize ?? (await input.fileReader.readSize?.(uri)) ?? 0) >
+        PROVIDER_SEND_TURN_MAX_IMAGE_BYTES;
+    if (payload.shareType !== "image" || isLargeImage) {
+      const readableImageMimeType = isLargeImage ? imageMimeType({ name, mimeType }) : null;
       if (!uri) {
         warnings.push(m(msg("One shared file could not be read.")));
         continue;
@@ -371,8 +375,8 @@ export async function buildIncomingShareDraft(input: {
           }
           continue;
         }
-        if (sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES) {
-          warnings.push(fileAttachmentTooLargeMessage(name, PROVIDER_SEND_TURN_MAX_FILE_BYTES, m));
+        if (sizeBytes > UNLIMITED_FILE_BYTES) {
+          warnings.push(fileAttachmentTooLargeMessage(name, UNLIMITED_FILE_BYTES, m));
           if (persistedFileUri) {
             await releaseOwnedFiles(input.fileReader, [persistedFileUri]);
           }
@@ -390,10 +394,8 @@ export async function buildIncomingShareDraft(input: {
             await releaseOwnedFiles(input.fileReader, [persistedFileUri]);
             continue;
           }
-          if (sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES) {
-            warnings.push(
-              fileAttachmentTooLargeMessage(name, PROVIDER_SEND_TURN_MAX_FILE_BYTES, m),
-            );
+          if (sizeBytes > UNLIMITED_FILE_BYTES) {
+            warnings.push(fileAttachmentTooLargeMessage(name, UNLIMITED_FILE_BYTES, m));
             await releaseOwnedFiles(input.fileReader, [persistedFileUri]);
             continue;
           }
@@ -402,11 +404,42 @@ export async function buildIncomingShareDraft(input: {
           id: `${input.id}-file-${index}`,
           type: "file",
           name,
-          mimeType,
+          mimeType: readableImageMimeType ?? mimeType,
           sizeBytes,
           fileUri: persistedFileUri ?? uri,
         });
         retainedFileUri = persistedFileUri ?? uri;
+        // As with picked photos, the server cannot read HEIC and the like, so those go converted too.
+        if (
+          isLargeImage &&
+          readableImageMimeType === null &&
+          input.fileReader.persistFile &&
+          attachments.length < PROVIDER_SEND_TURN_MAX_ATTACHMENTS
+        ) {
+          let renderedUri: string | undefined;
+          try {
+            const rendered = await renderPhotoFile(retainedFileUri, "jpeg", {
+              resize: input.resizeImages,
+            });
+            renderedUri = rendered.uri;
+            const convertedName = `${name.replace(/\.[^.]+$/, "")}.jpg`;
+            const convertedUri = await input.fileReader.persistFile(renderedUri, convertedName);
+            attachments.push({
+              id: `${input.id}-image-${index}`,
+              type: "image",
+              name: convertedName,
+              mimeType: "image/jpeg",
+              sizeBytes: rendered.sizeBytes,
+              fileUri: convertedUri,
+              previewUri: convertedUri,
+            });
+          } catch (error) {
+            // The original is attached already.
+            console.warn("[incoming-share] could not convert a shared picture", error);
+          } finally {
+            if (renderedUri !== undefined) await removePhotoRender(renderedUri);
+          }
+        }
       } catch (error) {
         warnings.push(
           error instanceof Error

@@ -148,6 +148,9 @@ public final class T3NativeControlsModule: Module {
 
     View(T3PresentationSourceView.self) {
       ViewName("PresentationSource")
+      Prop("dragMedia") { (view: T3PresentationSourceView, media: [String: String]?) in
+        view.dragMedia = media
+      }
       Prop("identifier") { (view: T3PresentationSourceView, identifier: String) in
         view.sources = self.presentationSources
         view.identifier = identifier

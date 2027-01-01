@@ -9,10 +9,13 @@ import {
   attachmentUploadError,
   createAttachmentUploadRegistry,
 } from "@t3tools/client-runtime/state/attachment-uploads";
-import { verifyPersistedAttachmentUpload } from "@t3tools/client-runtime/state/attachments";
 import * as Atom from "effect/reactivity/Atom";
 
-import { uploadComposerAttachment } from "../lib/attachmentUpload";
+import {
+  discardUnfinishedUpload,
+  uploadComposerAttachment,
+  uploadComposerAttachmentForSend,
+} from "../lib/attachmentUpload";
 import { retainComposerAttachmentFileForPreview } from "../lib/composerAttachmentPreviewRetention";
 import {
   isFileBackedComposerAttachment,
@@ -25,7 +28,6 @@ import {
   type ComposerAttachmentUploadState,
 } from "../lib/composerAttachmentUploadQueue";
 import { appAtomRegistry } from "./atom-registry";
-import { assetEnvironment } from "./assets";
 import { environmentServerConfigsAtom } from "./server";
 import {
   flattenQueuedThreadMessages,
@@ -258,6 +260,15 @@ const recordComposerAttachmentUpload = Effect.fn("ComposerAttachments.recordUplo
   );
 });
 
+function isAttachmentHeld(attachmentId: string): boolean {
+  return [
+    ...Object.values(appAtomRegistry.get(composerDraftsAtom)),
+    ...flattenQueuedThreadMessages(
+      appAtomRegistry.get(threadOutboxManager.queuedMessagesByThreadKeyAtom),
+    ),
+  ].some((holder) => holder.attachments.some((attachment) => attachment.id === attachmentId));
+}
+
 const createComposerUploadRegistry = () =>
   createAttachmentUploadRegistry<ComposerAttachmentUploadRequest>({
     key: (request) => composerAttachmentUploadKey(request.environmentId, request.attachment.id),
@@ -280,6 +291,10 @@ const createComposerUploadRegistry = () =>
         (release) => Effect.sync(() => release?.()),
       ),
     onUploaded: recordComposerAttachmentUpload,
+    // Also called when a server is switched off, and then its pieces wait for it.
+    onAbandoned: ({ environmentId, attachment }) => {
+      if (!isAttachmentHeld(attachment.id)) discardUnfinishedUpload(environmentId, attachment.id);
+    },
   });
 
 function composerAttachmentUploads() {
@@ -288,28 +303,10 @@ function composerAttachmentUploads() {
 }
 
 /** Every send uploads through here, so it joins the composer's upload of the same attachment. */
-export const uploadComposerAttachmentShared = Effect.fn("ComposerAttachments.uploadForSend")(
-  function* (environmentId: EnvironmentId, attachment: DraftComposerAttachment) {
-    const uploads = composerAttachmentUploads();
-    const request = { environmentId, attachment };
-    const key = composerAttachmentUploadKey(environmentId, attachment.id);
-    // An upload that finished earlier can outlive the server's pending-upload sweep.
-    const finishedEarlier = uploads.status(key)?.status === "ready";
-    const uploadedId = yield* uploads.upload(request);
-    if (!finishedEarlier) return uploadedId;
-    const verification = yield* verifyPersistedAttachmentUpload({
-      registry: appAtomRegistry,
-      createAssetUrl: assetEnvironment.createUrl,
-      environmentId,
-      attachmentId: uploadedId,
-    });
-    if (verification.status === "verified") return uploadedId;
-    if (verification.status === "failed") return yield* attachmentUploadError(verification.error);
-    // Starting over verifies the saved id again and uploads the bytes when it is gone.
-    uploads.restart(key);
-    return yield* uploads.upload(request);
-  },
-);
+export const uploadComposerAttachmentShared = (
+  environmentId: EnvironmentId,
+  attachment: DraftComposerAttachment,
+) => uploadComposerAttachmentForSend(composerAttachmentUploads(), { environmentId, attachment });
 
 /**
  * Uploads draft and queued attachments to their environment as soon as it is connected and

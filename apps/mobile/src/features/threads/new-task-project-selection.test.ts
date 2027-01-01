@@ -8,7 +8,6 @@ import {
   getProjectScopeSelectionTarget,
   isSameRepository,
   newTaskDestination,
-  newTaskListEnvironmentId,
   resolveDraftProjectSelection,
   resolveEnvironmentProjectMatch,
   resolveNewTaskScratchOption,
@@ -91,21 +90,6 @@ describe("filterProjectScopes", () => {
   });
 });
 
-describe("newTaskListEnvironmentId", () => {
-  it("reads a disabled or removed host's filter as all environments, like the thread list", () => {
-    const disabled = EnvironmentId.make("disabled");
-    const enabled = EnvironmentId.make("enabled");
-    const environments = [
-      { environmentId: disabled, isEnabled: false },
-      { environmentId: enabled, isEnabled: true },
-    ];
-
-    expect(newTaskListEnvironmentId(disabled, environments)).toBeNull();
-    expect(newTaskListEnvironmentId(EnvironmentId.make("removed"), environments)).toBeNull();
-    expect(newTaskListEnvironmentId(enabled, environments)).toBe(enabled);
-  });
-});
-
 describe("resolveEnvironmentProjectMatch", () => {
   it("follows the same repository onto the target machine", () => {
     const selected = makeProject("t3code", "mac", { repositoryKey: "github.com/t3tools/t3code" });
@@ -181,7 +165,6 @@ describe("newTaskDestination", () => {
     readonly useLastProject: boolean | undefined;
     readonly projects: ReadonlyArray<EnvironmentProject>;
     readonly current?: EnvironmentProject;
-    readonly filtered?: EnvironmentProject;
     readonly last?: { readonly environmentId: string; readonly projectId: string };
   }) {
     return newTaskDestination({
@@ -192,23 +175,18 @@ describe("newTaskDestination", () => {
         environmentId: options.current.environmentId,
         projectId: options.current.id,
       },
-      filteredProject: options.filtered && {
-        environmentId: options.filtered.environmentId,
-        projectId: options.filtered.id,
-      },
       lastProject: options.last,
       onReadyMachine: (project) => project,
     });
   }
 
-  it("starts in the current thread's project ahead of the filtered and remembered ones", () => {
+  it("starts in the current thread's project ahead of the remembered one", () => {
     const projects = [makeProject("remembered"), makeProject("current", "other-environment")];
     expect(
       destination({
         useLastProject: true,
         projects,
         current: projects[1],
-        filtered: projects[0],
         last: { environmentId: "environment", projectId: "remembered" },
       }),
     ).toEqual({
@@ -236,7 +214,6 @@ describe("newTaskDestination", () => {
         useLastProject: false,
         projects: [only],
         current: only,
-        filtered: only,
         last: { environmentId: "environment", projectId: "only" },
       }),
     ).toEqual(picker);

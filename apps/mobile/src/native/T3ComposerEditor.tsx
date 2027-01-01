@@ -11,6 +11,7 @@ export function ComposerEditor({
   ref,
   skills: _skills,
   selection,
+  onDropFiles: _onDropFiles,
   onPasteImages,
   onPasteImagesPending: _onPasteImagesPending,
   onPasteText: _onPasteText,

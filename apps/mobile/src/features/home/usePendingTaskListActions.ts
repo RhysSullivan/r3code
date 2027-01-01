@@ -3,6 +3,7 @@ import * as Dialog from "../../components/ui/Dialog";
 import { useMessages, msg } from "gt-react-native";
 import { useCallback } from "react";
 
+import { takeBackMessage } from "../../state/take-back-message";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import {
   launchingCreationIds,
@@ -114,12 +115,15 @@ export function usePendingTaskListActions(
       const deleteTask = () => {
         const wasSent = pendingTaskDelivery(pendingTask.message) === "sent";
         // The editor can release the shared hold mid-animation; remove edited tasks at once.
-        const remove = () =>
-          removeThreadOutboxMessage(
+        const remove = async () => {
+          // An earlier try may have reached the server without an answer.
+          if (!wasSent) await takeBackMessage(pendingTask.message);
+          return removeThreadOutboxMessage(
             pendingTask.message,
             undefined,
             () => pendingTaskDelivery(pendingTask.message) !== "sending",
           );
+        };
         void (
           heldByEditor
             ? remove()

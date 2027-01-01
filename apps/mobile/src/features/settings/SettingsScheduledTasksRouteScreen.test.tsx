@@ -151,7 +151,7 @@ vi.mock("../../state/queries", () => ({
 }));
 
 import { appAtomRegistry } from "../../state/atom-registry";
-import { editDraft } from "./scheduledTaskDraft";
+import { editDraft } from "@t3tools/client-runtime/scheduled-task-draft";
 import {
   scheduledTaskEditorSessionAtom,
   startScheduledTaskEditor,

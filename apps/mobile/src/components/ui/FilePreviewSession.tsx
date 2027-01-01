@@ -15,7 +15,7 @@ import {
   nativeViewerErrorMessage,
   shareLocalAttachment,
 } from "../../lib/attachmentDownload";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { usePreviewPresentation } from "../../lib/previewPresentation";
 import { translatableError } from "@t3tools/client-runtime/errors";
 import { refreshAssetUrl } from "../../state/assets";
@@ -204,7 +204,7 @@ function ResolvedFilePreview(
     if (
       selected.webLink &&
       isFileResponseMismatch(error) &&
-      (await tryOpenExternalUrl(uri, "markdown-link"))
+      (await openExternalLink(uri, "markdown-link"))
     )
       return;
     if (props.onOpenError) return props.onOpenError(error);

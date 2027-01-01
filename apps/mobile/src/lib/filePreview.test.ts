@@ -1,4 +1,15 @@
-import { act, createElement, Fragment, useEffect, useMemo, type ReactNode } from "react";
+import {
+  act,
+  createElement,
+  Fragment,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  type ReactNode,
+  type Ref,
+  useState,
+} from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -12,8 +23,10 @@ import { AudioFilePreview } from "../features/files/AudioFilePreview";
 import { MediaVideoPlayer } from "../components/MediaVideoPlayer";
 import { EnvironmentId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { acquireAudioSession, activateAudioSession, releaseAudioSession } from "./audioSession";
-import { ThreadFeed } from "../features/threads/ThreadFeed";
+import { ThreadFeed, type ThreadFeedJumpHold } from "../features/threads/ThreadFeed";
+import type { MeasureInWindow } from "../features/threads/messagePassage";
 import type { ThreadFeedEntry } from "@t3tools/client-runtime/work-log/thread-feed";
+import { MESSAGE_JUMP_REST } from "@t3tools/client-runtime/thread-message-jump";
 import type { MarkdownImageRenderer } from "../native/SelectableMarkdownText";
 import type { FilePreviewItem, FilePreviewSource } from "../components/ui/FilePreviewModal.types";
 
@@ -73,6 +86,9 @@ vi.mock("../features/read-aloud/playback", () => ({
     stopMatching: vi.fn(),
   },
 }));
+vi.mock("expo-constants", () => ({
+  default: { expoConfig: { runtimeVersion: "t3-personal-ios-6" } },
+}));
 vi.mock("expo-audio", () => ({
   AudioModule: { setAudioSessionOwner: audio.setSessionOwner },
   useAudioPlayer: () => audio.player,
@@ -89,6 +105,7 @@ vi.mock("@react-navigation/native", () => ({
   useFocusEffect: (callback: () => (() => void) | undefined) => useEffect(callback, [callback]),
 }));
 vi.mock("react-native", () => ({
+  Keyboard: { addListener: () => ({ remove: () => undefined }) },
   Platform: { OS: "android", select: (values: { android?: unknown }) => values.android },
   StyleSheet: { create: (styles: unknown) => styles },
   useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }),
@@ -98,7 +115,14 @@ vi.mock("react-native", () => ({
     isReduceMotionEnabled: async () => true,
     addEventListener: () => ({ remove() {} }),
   },
-  View: ({ children }: { children?: ReactNode }) => createElement("div", null, children),
+  View: ({ children, ref }: { children?: ReactNode; ref?: Ref<unknown> }) => {
+    // The feed is 800 points tall.
+    useImperativeHandle(ref, () => ({
+      measureInWindow: (report: (x: number, y: number, width: number, height: number) => void) =>
+        report(0, 0, 390, 800),
+    }));
+    return createElement("div", null, children);
+  },
   ScrollView: ({ children }: { children?: ReactNode }) => createElement("div", null, children),
   Pressable: (props: {
     children?: ReactNode;
@@ -201,6 +225,7 @@ vi.mock("../state/session", () => ({
 }));
 vi.mock("../state/atom-registry", () => ({ appAtomRegistry: {} }));
 vi.mock("../state/threads", () => ({ environmentThreadShells: {}, threadEnvironment: {} }));
+vi.mock("../features/activity/NeedMark", () => ({ MessageNeedMark: () => null }));
 vi.mock("../features/threads/useThreadChipIcons", () => ({ useThreadChipIcons: () => new Map() }));
 vi.mock("../features/threads/useLiveThreadLinkLabels", () => ({
   useLiveThreadLinkLabels: (text: string) => text,
@@ -210,7 +235,17 @@ vi.mock("../state/entities", () => ({
 }));
 vi.mock("../state/peerLinks", () => ({ useLinkedEnvironments: () => new Map() }));
 vi.mock("../features/threads/useOpenThreadLink", () => ({ useOpenThreadLink: () => vi.fn() }));
+vi.mock("../features/topicProjects/useOpenMentionedProject", () => ({
+  useOpenMentionedProject: () => vi.fn(),
+}));
+vi.mock("../features/topicProjects/useTopicProjects", () => ({
+  useThreadTopicProject: () => null,
+}));
 vi.mock("../features/threads/HandoffRequestCard", () => ({ HandoffRequestCard: () => null }));
+vi.mock("../features/threads/useSeenMessages", () => ({ useSeenMessages: () => undefined }));
+vi.mock("../features/threads/CaptainMessageThreads", () => ({
+  CaptainMessageThreads: () => null,
+}));
 vi.mock("../state/use-thread-selection", () => ({
   useThreadSelection: () => ({ selectedThread: null }),
 }));
@@ -243,17 +278,93 @@ vi.mock("../native/SelectableMarkdownText", () => ({
     );
   },
 }));
+const feedList = vi.hoisted(() => ({
+  /** What the feed does with its list, in order. Null leaves the list without a handle. */
+  log: null as string[] | null,
+  onReady: undefined as (() => void) | undefined,
+  onItemSizeChanged: undefined as ((info: { itemKey: string; size: number }) => void) | undefined,
+  onScrollBeginDrag: undefined as ((event: unknown) => void) | undefined,
+  onScrollEndDrag: undefined as ((event: unknown) => void) | undefined,
+  onScroll: undefined as ((event: unknown) => void) | undefined,
+  scroll: 0,
+  maxScroll: 0,
+  /** What is on screen, a line about work first. */
+  rows: [] as { readonly type: string; readonly id: string }[],
+  /** Where the message a jump lands on is in the feed. */
+  message: { top: 3_000, height: 100 },
+  /** Native measurements that have yet to answer. */
+  holdMeasure: false,
+  held: [] as (() => void)[],
+  /** A scroll to a row that never reports that it is there. */
+  neverArrives: false,
+  isAtEnd: true,
+  /** The room the feed keeps below a row, so that it can rest high in the chat. */
+  room: undefined as
+    | { anchorIndex: number; anchorOffset: number; onSizeChanged?: (size: number) => void }
+    | undefined,
+}));
 vi.mock("@legendapp/list/keyboard", () => ({
   KeyboardAwareLegendList: (props: {
     data: ThreadFeedEntry[];
     renderItem(info: { item: ThreadFeedEntry; index: number }): ReactNode;
-  }) =>
-    props.data.map((item, index) =>
+    ref?: (list: unknown) => void;
+    style?: { opacity?: number };
+    maintainScrollAtEnd?: unknown;
+    anchoredEndSpace?: typeof feedList.room;
+    onReady?: () => void;
+    onItemSizeChanged?: typeof feedList.onItemSizeChanged;
+    onScrollBeginDrag?: typeof feedList.onScrollBeginDrag;
+    onScrollEndDrag?: typeof feedList.onScrollEndDrag;
+    onScroll?: typeof feedList.onScroll;
+  }) => {
+    if (feedList.log !== null) {
+      feedList.rows = [{ type: "run-fold", id: "worked" }, ...props.data];
+      feedList.onReady = props.onReady;
+      feedList.onItemSizeChanged = props.onItemSizeChanged;
+      feedList.onScrollBeginDrag = props.onScrollBeginDrag;
+      feedList.onScrollEndDrag = props.onScrollEndDrag;
+      feedList.onScroll = props.onScroll;
+      feedList.room = props.anchoredEndSpace;
+      const seen = `${props.style?.opacity === 0 ? "hidden" : "shown"}${props.maintainScrollAtEnd === false ? "" : ", follows the end"}`;
+      if (feedList.log.at(-1) !== seen) feedList.log.push(seen);
+    }
+    const [handle] = useState(() => ({
+      getState: () => ({
+        isAtEnd: feedList.isAtEnd,
+        isFollowingEnd: true,
+        distanceFromEnd: Math.max(0, feedList.maxScroll - feedList.scroll),
+        scroll: feedList.scroll,
+        data: feedList.rows,
+        start: 0,
+        end: feedList.rows.length - 1,
+        listen: () => () => {},
+        listenToPosition: () => () => {},
+      }),
+      reportContentInset: () => {},
+      cancelScroll: () => {},
+      anchorVisibleContent: (at?: { key: string }) =>
+        void feedList.log?.push(`holds ${at?.key ?? "the first row"}`),
+      scrollToIndex: async ({ index, animated }: { index: number; animated: boolean }) => {
+        feedList.log?.push(`${animated ? "scrolls" : "jumps"} to ${index}`);
+        if (feedList.neverArrives) await new Promise(() => {});
+      },
+      scrollToOffset: async ({ offset, animated }: { offset: number; animated: boolean }) => {
+        feedList.scroll = offset;
+        if (animated) feedList.log?.push(`scrolls to offset ${offset}`);
+      },
+    }));
+    const { ref } = props;
+    useEffect(() => {
+      if (feedList.log !== null) ref?.(handle);
+    });
+    return props.data.map((item, index) =>
       createElement("div", { key: item.id }, props.renderItem({ item, index })),
-    ),
+    );
+  },
 }));
 vi.mock("react-native-keyboard-controller", () => ({
-  KeyboardController: { dismiss: vi.fn() },
+  KeyboardController: { dismiss: vi.fn(), isVisible: () => false },
+  KeyboardEvents: { addListener: () => ({ remove: () => {} }) },
 }));
 vi.mock("react-native-nitro-modules", () => ({
   NitroModules: { hasHybridObject: () => false },
@@ -269,6 +380,17 @@ vi.mock("react-native-reanimated", () => {
     FadeIn: transition,
     FadeInDown: transition,
     FadeInUp: transition,
+    useAnimatedReaction: (
+      read: () => unknown,
+      react: (value: unknown, previous: unknown) => void,
+    ) => {
+      const previous = useRef<unknown>(null);
+      useEffect(() => {
+        const value = read();
+        react(value, previous.current);
+        previous.current = value;
+      });
+    },
   };
 });
 vi.mock("react-native-safe-area-context", () => ({
@@ -359,6 +481,23 @@ vi.mock("../features/threads/CollapsibleUserMessageBody", () => ({
   CollapsibleUserMessageBody: (props: { children: ReactNode }) => props.children,
 }));
 vi.mock("../features/threads/HtmlRenderWebView", () => ({}));
+vi.mock("react-native-worklets", () => ({ scheduleOnRN: (run: () => void) => run() }));
+vi.mock("../features/threads/JumpHighlight", () => ({
+  JumpHighlight: ({ onShown }: { onShown: (measure: MeasureInWindow) => void }) => {
+    const [shown] = useState(() => onShown);
+    useEffect(() => {
+      shown((report) => {
+        const answer = () => {
+          const { top, height } = feedList.message;
+          report({ top: top - feedList.scroll, height });
+        };
+        if (feedList.holdMeasure) feedList.held.push(answer);
+        else answer();
+      });
+    }, [shown]);
+    return null;
+  },
+}));
 vi.mock("../features/threads/McpAppWebView", () => ({}));
 vi.mock("../features/layout/AdaptiveWorkspaceLayout", () => ({
   useWorkspacePaneState: () => ({ fileInspector: { supported: false } }),
@@ -676,6 +815,327 @@ describe("ThreadFeed previews", () => {
         JSON.stringify(["/repo/./red.png", "/repo/./blue.png"]),
       );
     } finally {
+      await act(async () => root.unmount());
+    }
+  });
+
+  it("shows the beginning of long messages and stops at the real end for the newest one", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const threadId = ThreadId.make("thread-jump");
+    const timestamp = "2026-10-20T00:00:00.000Z";
+    const chat = Array.from({ length: 6 }, (_, index) => {
+      const id = MessageId.make(`message-${index}`);
+      return {
+        type: "message" as const,
+        id,
+        createdAt: timestamp,
+        message: {
+          id,
+          role: "user" as const,
+          text: `Message ${index}`,
+          attachments: [],
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          runId: null,
+          streaming: false,
+          visibility: "local" as const,
+          sourceThreadId: threadId,
+        },
+      };
+    });
+    const root = createRoot(document.createElement("div"));
+    const listRef = { current: null };
+    const show = (
+      feed: ReadonlyArray<ThreadFeedEntry>,
+      jump: Partial<Parameters<typeof ThreadFeed>[0]>,
+    ) =>
+      act(async () =>
+        root.render(
+          createElement(ThreadFeed, {
+            environmentId: EnvironmentId.make("environment-1"),
+            threadId,
+            detailRef: null,
+            threadTitle: "jump",
+            feed,
+            queuedMessages: [],
+            dispatchingMessageId: null,
+            onEditPendingMessage: null,
+            contentPresentation: { kind: "ready" },
+            latestRun: null,
+            activeWorkStartedAt: null,
+            listRef,
+            freeze: { value: false } as Parameters<typeof ThreadFeed>[0]["freeze"],
+            contentInsetEndAdjustment: { value: 0, get: () => 0 } as Parameters<
+              typeof ThreadFeed
+            >[0]["contentInsetEndAdjustment"],
+            anchorMessageId: null,
+            keyboardOffset: 0,
+            ...jump,
+          }),
+        ),
+      );
+    const log: string[] = [];
+    feedList.log = log;
+    feedList.scroll = 9_000;
+    const covered = (value: number) => ({
+      jumpEndInset: { value, get: () => value } as NonNullable<
+        Parameters<typeof ThreadFeed>[0]["jumpEndInset"]
+      >,
+    });
+    /** From the top of the 800 points of the feed to where the message starts. */
+    const startsAt = () => feedList.message.top - feedList.scroll;
+    const rest = MESSAGE_JUMP_REST;
+    try {
+      // The end of the chat is there; the message still loads.
+      await show(chat.slice(4), { jumpPending: true });
+      await act(async () => feedList.onReady?.());
+      expect(log.filter((entry) => entry.startsWith("shown"))).toEqual([]);
+      const landed = vi.fn();
+      await show(chat, {
+        jumpPending: true,
+        jumpToMessageId: MessageId.make("message-1"),
+        onJumpedToMessage: landed,
+        ...covered(200),
+      });
+      expect(landed).toHaveBeenCalledOnce();
+      await show(chat, { jumpPending: false, ...covered(200) });
+      await vi.waitFor(() => expect(log.at(-1)).toBe("shown"));
+      expect(log.indexOf("jumps to 1")).toBeGreaterThan(-1);
+      expect(log.findIndex((entry) => entry.startsWith("shown"))).toBeGreaterThan(
+        log.indexOf("jumps to 1"),
+      );
+      expect(log.filter((entry) => entry.startsWith("scrolls"))).toEqual([]);
+      expect(startsAt()).toBe(rest);
+      expect(feedList.room).toBeUndefined();
+
+      // The message it replies to appears above the composer, then a picture in the message makes it
+      // longer than the screen: it still shows from its start.
+      await show(chat, covered(260));
+      expect(startsAt()).toBe(rest);
+      feedList.message = { top: 3_000, height: 2_000 };
+      await act(async () => feedList.onItemSizeChanged?.({ itemKey: "message-1", size: 2_000 }));
+      expect(startsAt()).toBe(rest);
+
+      // The screen knows of a message whose row is not here yet: it lands with the row.
+      feedList.scroll = 9_000;
+      const late = { jumpToMessageId: MessageId.make("message-2"), onJumpedToMessage: vi.fn() };
+      await show(chat.slice(4), { ...late, ...covered(200) });
+      expect(late.onJumpedToMessage).not.toHaveBeenCalled();
+      // The list scrolls there without ever saying so.
+      feedList.neverArrives = true;
+      await show(chat, { ...late, ...covered(200) });
+      expect(log.at(-1)).toBe("jumps to 2");
+      await vi.waitFor(() => expect(late.onJumpedToMessage).toHaveBeenCalledOnce(), 4_000);
+      feedList.neverArrives = false;
+      await show(chat, covered(200));
+      await vi.waitFor(() => expect(startsAt()).toBe(rest));
+
+      // The newest message ends at the composer. The list has just 80 points left to scroll.
+      feedList.message = { top: 3000, height: 100 };
+      feedList.maxScroll = 2500;
+      feedList.scroll = 2420;
+      await show(chat, {
+        jumpToMessageId: MessageId.make("message-5"),
+        jumpPending: true,
+        ...covered(200),
+      });
+      await show(chat, covered(200));
+      await vi.waitFor(() => expect(log.at(-1)).toBe("shown"));
+      expect(feedList.room).toBeUndefined();
+      expect(startsAt()).toBe(500);
+
+      // An incoming message creates real room to scroll. Leave the reader at the old position.
+      feedList.maxScroll += 500;
+      await show(
+        [
+          ...chat,
+          {
+            ...chat[0]!,
+            id: "message-6",
+            message: { ...chat[0]!.message, id: MessageId.make("message-6") },
+          },
+        ],
+        covered(200),
+      );
+      expect(startsAt()).toBe(500);
+      // Following resumes only once the user reaches the end.
+      const scrolled = {
+        nativeEvent: {
+          contentOffset: { y: feedList.scroll },
+          contentSize: { height: 9_000 },
+          layoutMeasurement: { height: 800 },
+        },
+      };
+      const touch = () =>
+        act(async () => {
+          feedList.onScrollBeginDrag?.(scrolled);
+          feedList.onScroll?.(scrolled);
+          feedList.onScrollEndDrag?.(scrolled);
+        });
+      expect(feedList.room).toBeUndefined();
+      await touch();
+      await show(chat, covered(200));
+      expect(log.at(-1)).toBe("shown");
+      expect(startsAt()).toBe(500);
+      await touch();
+      expect(log.at(-1)).toBe("shown");
+      feedList.isAtEnd = false;
+      await touch();
+      feedList.isAtEnd = true;
+      await touch();
+      expect(log.at(-1)).toBe("shown, follows the end");
+
+      // Once the user scrolls, it is theirs, and so is a chat whose message still loads.
+      const left = vi.fn();
+      await show(chat, { onLeaveJump: left, ...covered(200) });
+      await act(async () =>
+        feedList.onScrollBeginDrag?.({ nativeEvent: { contentOffset: { y: feedList.scroll } } }),
+      );
+      expect(left).toHaveBeenCalledOnce();
+      feedList.scroll = 1_000;
+      await show(chat, covered(200));
+      expect(feedList.scroll).toBe(1_000);
+
+      // On to another chat while one still lands: that one shows, and nothing moves it.
+      feedList.holdMeasure = true;
+      await show(chat, {
+        jumpPending: true,
+        jumpToMessageId: MessageId.make("message-3"),
+        ...covered(200),
+      });
+      await show(chat, { jumpPending: false, ...covered(200) });
+      expect(log.at(-1)).toMatch(/^hidden/);
+      const elsewhere = ThreadId.make("thread-elsewhere");
+      feedList.maxScroll = 0; // The other chat fits without scrolling.
+      await show(chat.slice(0, 2), { threadId: elsewhere, ...covered(200) });
+      await act(async () => feedList.onReady?.());
+      expect(log.at(-1)).toMatch(/^shown/);
+      feedList.scroll = 40;
+      await act(async () => feedList.held.splice(0).forEach((report) => report()));
+      expect(feedList.scroll).toBe(40);
+      // Back in the first one, which never finished landing, it is a chat like any other.
+      await show(chat, covered(200));
+      await act(async () => feedList.onReady?.());
+      expect(log.at(-1)).toMatch(/^shown/);
+      expect(feedList.held).toEqual([]);
+      expect(feedList.scroll).toBe(40);
+    } finally {
+      feedList.log = null;
+      feedList.maxScroll = 0;
+      await act(async () => root.unmount());
+    }
+  });
+
+  it("moves nothing on its own while the user scrolls on from a message, or as the chat takes over", async () => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const threadId = ThreadId.make("thread-jump-scroll");
+    const timestamp = "2026-10-20T00:00:00.000Z";
+    const chat = Array.from({ length: 6 }, (_, index) => {
+      const id = MessageId.make(`message-${index}`);
+      return {
+        type: "message" as const,
+        id,
+        createdAt: timestamp,
+        message: {
+          id,
+          role: "user" as const,
+          text: `Message ${index}`,
+          attachments: [],
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          runId: null,
+          streaming: false,
+          visibility: "local" as const,
+          sourceThreadId: threadId,
+        },
+      };
+    });
+    const root = createRoot(document.createElement("div"));
+    const listRef = { current: null };
+    const show = (
+      feed: ReadonlyArray<ThreadFeedEntry>,
+      jump: Partial<Parameters<typeof ThreadFeed>[0]>,
+    ) =>
+      act(async () =>
+        root.render(
+          createElement(ThreadFeed, {
+            environmentId: EnvironmentId.make("environment-1"),
+            threadId,
+            detailRef: null,
+            threadTitle: "jump",
+            feed,
+            queuedMessages: [],
+            dispatchingMessageId: null,
+            onEditPendingMessage: null,
+            contentPresentation: { kind: "ready" },
+            latestRun: null,
+            activeWorkStartedAt: null,
+            listRef,
+            freeze: { value: false } as Parameters<typeof ThreadFeed>[0]["freeze"],
+            contentInsetEndAdjustment: { value: 0, get: () => 0 } as Parameters<
+              typeof ThreadFeed
+            >[0]["contentInsetEndAdjustment"],
+            anchorMessageId: null,
+            keyboardOffset: 0,
+            ...jump,
+          }),
+        ),
+      );
+    const log: string[] = [];
+    feedList.log = log;
+    feedList.scroll = 9_000;
+    feedList.holdMeasure = false;
+    feedList.message = { top: 3_000, height: 100 };
+    const event = () => ({
+      nativeEvent: {
+        contentOffset: { y: feedList.scroll },
+        contentSize: { height: 9_000 },
+        layoutMeasurement: { height: 800 },
+      },
+    });
+    const hold = { current: null as ThreadFeedJumpHold | null };
+    const moving: boolean[] = [];
+    const opened = {
+      jumpHoldRef: hold,
+      leadsFromAbove: true,
+      onMovingChange: (isMoving: boolean) => void moving.push(isMoving),
+    };
+    try {
+      await show(chat.slice(1, 4), {
+        ...opened,
+        jumpPending: true,
+        jumpToMessageId: MessageId.make("message-2"),
+      });
+      await act(async () => feedList.onReady?.());
+      await show(chat.slice(1, 4), opened);
+      await vi.waitFor(() => {
+        expect(log.at(-1)).toBe("shown");
+        expect(feedList.scroll).toBe(3_000 - MESSAGE_JUMP_REST);
+      });
+
+      // A finger on the feed counts as moving for as long as it rests there.
+      vi.useFakeTimers();
+      await act(async () => feedList.onScrollBeginDrag?.(event()));
+      for (let step = 0; step < 5; step += 1) {
+        feedList.scroll += 40;
+        await act(async () => feedList.onScroll?.(event()));
+      }
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      expect(moving.at(-1)).toBe(true);
+      await act(async () => feedList.onScrollEndDrag?.(event()));
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      expect(moving.at(-1)).toBe(false);
+
+      const before = log.length;
+      hold.current?.keepPlace();
+      await show(chat, { jumpHoldRef: hold });
+      await act(() => vi.advanceTimersByTimeAsync(1_000));
+      expect(feedList.scroll).toBe(3_200 - MESSAGE_JUMP_REST);
+      // No jump or scroll, and what arrives at the end does not pull the user along.
+      expect(new Set(log.slice(before))).toEqual(new Set(["holds message-1", "shown"]));
+    } finally {
+      vi.useRealTimers();
+      feedList.log = null;
       await act(async () => root.unmount());
     }
   });

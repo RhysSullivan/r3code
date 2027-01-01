@@ -1,5 +1,7 @@
+import { composerQuestions } from "@t3tools/client-runtime/state/captain";
 import { type StaticScreenProps, useNavigation } from "@react-navigation/native";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { messageReply } from "@t3tools/client-runtime/message-reply";
 import { useAtomValue } from "@effect/atom-react";
 import {
   makeQueuedRunsAtom,
@@ -12,7 +14,11 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { queuedSkillRestart } from "@t3tools/client-runtime/state/thread-execution";
-import { queuedRunMoves } from "@t3tools/client-runtime/state/thread-workflows";
+import {
+  presentQueuedMessageWait,
+  queuedMessageWaitDeadline,
+  queuedRunMoves,
+} from "@t3tools/client-runtime/state/thread-workflows";
 import {
   resolveUserMessagePresentation,
   withoutVoiceReferences,
@@ -41,6 +47,7 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
 import { Menu } from "../../components/ui/Menu";
 import { ScreenContent } from "../../components/ui/ScreenContent";
+import { useDeadlinePassed } from "../../lib/clock";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useAssetUrl } from "../../state/assets";
 import { armAgentAwarenessLiveActivityForLocalWork } from "../agent-awareness/remoteRegistration";
@@ -84,6 +91,23 @@ export function useThreadQueuedCount(target: QueueTarget | null) {
   return useAtomValue(
     target === null ? EMPTY_QUEUED_COUNT_ATOM : environmentThreadDetails.queuedCountAtom(target),
   );
+}
+
+const NO_QUEUE_WORKFLOW_ATOM = Atom.make(null).pipe(
+  Atom.withLabel("mobile-thread-queue-workflow:empty"),
+);
+
+/** Why the user's next queued message still waits, once that takes more than a few seconds. */
+export function useQueuedMessageWait(target: QueueTarget | null) {
+  const m = useMessages();
+  const wait =
+    useAtomValue(
+      target === null ? NO_QUEUE_WORKFLOW_ATOM : environmentThreadDetails.queueWorkflowAtom(target),
+    )?.wait ?? null;
+  const explains = useDeadlinePassed(queuedMessageWaitDeadline(wait));
+  return wait !== null && (explains || wait.looksSent)
+    ? presentQueuedMessageWait(wait.reason, m)
+    : null;
 }
 
 type QueuedRunMessage = NonNullable<
@@ -153,16 +177,19 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const gt = useGT();
   const m = useMessages();
   const workflow = useThreadQueueWorkflow(target);
+  const wait = useQueuedMessageWait(target);
   const threadShell = useQuietThreadShell(target);
   const workspaceMissing = useMissingWorkspace(threadShell) !== null;
   const threadKey = scopedThreadKey(target.environmentId, target.threadId);
   const editing = useQueuedRunEdit(threadKey);
   const isSavingEdit = useQueuedRunEditSaving(threadKey);
   const pendingRequests = useAtomValue(environmentThreadDetails.pendingRequestsAtom(target));
+  const questions = pendingRequests?.userInputs ?? [];
+  const openQuestions = threadShell?.captain ? composerQuestions(questions) : questions;
   const queuedRuns = workflow?.queuedRuns ?? [];
   const editBlockedReason = queuedRunEditBlockedReason(
     {
-      openQuestionCount: pendingRequests?.userInputs.length ?? 0,
+      openQuestionCount: openQuestions.length,
       otherEditOpen: editing !== null && queuedRuns.some(({ run }) => run.id !== editing.runId),
     },
     m,
@@ -261,7 +288,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
               : null;
     busyRef.current = false;
     setBusyRunId(null);
-    if (action !== "remove" && result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+    if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
       const restart = queuedSkillRestart(error, workflow?.activeRun, m);
       if (restart) {
@@ -293,7 +320,9 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       Dialog.alert(
         beforeRunId !== undefined
           ? m(msg("Could not save the queued message"))
-          : m(msg("Could not send queued message")),
+          : action === "remove"
+            ? m(msg("Could not remove the message"))
+            : m(msg("Could not send queued message")),
         errorDisplayMessage(error, m) ?? m(msg("Try again.")),
       );
     }
@@ -348,6 +377,9 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
           />
         </View>
       ) : null}
+      {wait !== null && !workflow?.isHeld ? (
+        <Text className="px-5 py-3 text-sm text-foreground-muted">{wait.detail}</Text>
+      ) : null}
       {editBlockedReason !== null && queuedRuns.length > 0 ? (
         <Text className="px-5 py-3 text-sm text-foreground-muted">{editBlockedReason}</Text>
       ) : null}
@@ -357,6 +389,8 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
         </Text>
       ) : null}
       {queuedRuns.map(({ run, text, attachments, context, message }, index) => {
+        const written = withoutVoiceReferences(text, context, attachments);
+        const reply = messageReply(written, context?.records);
         const controls = resolveThreadQueueRowControls({
           busy: busyRunId !== null,
           canPromoteToSteer:
@@ -369,7 +403,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
           isEditing: editing?.runId === run.id,
           isSavingEdit,
           isGuestMessage: context?.guest !== undefined,
-          text: withoutVoiceReferences(text, context, attachments),
+          text: reply?.text ?? written,
         });
         const title =
           composerModelMentionsToPlainText(
@@ -455,6 +489,22 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                       {message ? (
                         <QueuedRunSender environmentId={target.environmentId} message={message} />
                       ) : null}
+                      {reply === null ? null : (
+                        <View className="flex-row items-center gap-1">
+                          <SymbolView
+                            name="arrowshape.turn.up.left"
+                            size={11}
+                            tintColorClassName="accent-foreground-muted"
+                            type="monochrome"
+                          />
+                          <Text
+                            numberOfLines={1}
+                            className="min-w-0 shrink text-2xs text-foreground-muted"
+                          >
+                            {reply.label}
+                          </Text>
+                        </View>
+                      )}
                       <Text
                         className={
                           controls.isEditing
@@ -647,7 +697,7 @@ function QueueAttachmentThumbnail(props: {
   readonly attachment: ChatAttachment;
   readonly onPress: () => void;
 }) {
-  const resource = queueAttachmentResource(props.attachment);
+  const resource = { ...queueAttachmentResource(props.attachment), scaled: true as const };
   const url = useAssetUrl(props.environmentId, resource);
   const gt = useGT();
   return (

@@ -17,6 +17,8 @@ export interface AppBarAction {
   readonly iconScale?: number;
   /** Always in the overflow menu, never a toolbar button. */
   readonly overflowOnly?: boolean;
+  /** iOS keeps this action beside the overflow menu on compact bars. */
+  readonly visibilityPriority?: "high";
   /** iOS: false shares one glass capsule with neighbouring items. Defaults to true. */
   readonly separateBackground?: boolean;
 }

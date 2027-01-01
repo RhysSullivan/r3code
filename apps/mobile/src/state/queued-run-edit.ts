@@ -1,8 +1,11 @@
+import { revealWaitingEdit } from "@t3tools/client-runtime/state/queued-edit-draft-key";
+import type { QueuedRunEdit } from "@t3tools/client-runtime/state/queued-message";
+export {
+  keptQueuedEditAttachments,
+  resolveQueuedEditPayload,
+  type QueuedRunEdit,
+} from "@t3tools/client-runtime/state/queued-message";
 import { withoutVoiceReferences } from "@t3tools/client-runtime/user-message";
-import type { MessageId, RunId } from "@t3tools/contracts/baseSchemas";
-import type { ChatAttachment, UploadChatAttachment } from "@t3tools/contracts/chatAttachment";
-import type { OrchestrationMessageContext } from "@t3tools/contracts/composerContext";
-import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import * as Equal from "effect/Equal";
 import { useAtomValue } from "@effect/atom-react";
 import { msg } from "gt-react-native";
@@ -19,18 +22,19 @@ import { collectComposerModelMentions } from "@t3tools/client-runtime/composer-m
 import {
   makeQueuedRunEditStore,
   resolveQueuedEditExit,
-  withoutRemovedScreenshots,
   type QueuedRunsAtom,
 } from "@t3tools/client-runtime/queued-run-edit";
 
-import { referencedComposerContext, uploadedComposerContext } from "../lib/composerContext";
+import { referencedComposerContext } from "../lib/composerContext";
 import { appAtomRegistry } from "./atom-registry";
 import {
   abortComposerDraftOperations,
   hasComposerAttachmentImports,
   moveComposerAttachmentImports,
 } from "./composerDraftOperations";
+import { closeReply, shownDraftKey, useShownDraftKey } from "./open-reply";
 import { queuedEditDraftKey } from "./queued-edit-draft-key";
+import { chatDraftKey } from "./reply-draft-key";
 import { setThreadComposerError } from "./thread-composer-error";
 import {
   clearComposerDraft,
@@ -42,19 +46,6 @@ import {
   updateComposerDraftSettings,
 } from "./use-composer-drafts";
 
-export interface QueuedRunEdit {
-  readonly modelSelection?: ModelSelection;
-  readonly followsThreadSelection?: boolean;
-  readonly runId: RunId;
-  readonly messageId: MessageId;
-  readonly originalText: string;
-  /** Includes files whose chips the user deleted; read `keptQueuedEditAttachments` instead. */
-  readonly existingAttachments: ReadonlyArray<ChatAttachment>;
-  readonly context?: OrchestrationMessageContext;
-  /** Removing a server attachment changes the message even when the draft looks untouched. */
-  readonly removedExistingAttachment?: true;
-}
-
 const queuedRunEdits = makeQueuedRunEditStore<QueuedRunEdit>({
   registry: appAtomRegistry,
   label: "mobile-queued-run-edits",
@@ -62,7 +53,9 @@ const queuedRunEdits = makeQueuedRunEditStore<QueuedRunEdit>({
 
 export { queuedEditDraftKey } from "./queued-edit-draft-key";
 
-export const getQueuedRunEdit = queuedRunEdits.get;
+/** The edit in a chat's composer. While the user answers an opened message there, it waits behind it. */
+export const getQueuedRunEdit = (threadKey: string): QueuedRunEdit | null =>
+  shownDraftKey(threadKey) === threadKey ? queuedRunEdits.get(threadKey) : null;
 
 /** A paste into an edit reuses these instead of copying them, so a failed copy cannot lose one. */
 export function queuedEditAttachmentIds(draftKey: string): ReadonlySet<string> {
@@ -78,14 +71,14 @@ export const isQueuedRunEditSaving = (threadKey: string): boolean =>
 
 /**
  * The draft a sheet opened for `requestedKey` should edit now: a queued edit's
- * draft only while that edit is still open, else the thread's own draft.
+ * draft only while that edit is still open, an answer's own draft, else the thread's.
  */
 export function activeComposerDraftKey(
   threadKey: string,
   requestedKey: string,
   edit: QueuedRunEdit | null,
 ): string {
-  if (requestedKey === threadKey) return threadKey;
+  if (chatDraftKey(requestedKey) === threadKey) return requestedKey;
   return edit !== null && queuedEditDraftKey(threadKey, edit.runId) === requestedKey
     ? requestedKey
     : threadKey;
@@ -93,7 +86,8 @@ export function activeComposerDraftKey(
 
 export function useQueuedRunEdit(threadKey: string | null): QueuedRunEdit | null {
   const edits = useAtomValue(queuedRunEdits.atom);
-  return threadKey === null ? null : (edits[threadKey] ?? null);
+  const isAnswering = useShownDraftKey(threadKey) !== threadKey;
+  return threadKey === null || isAnswering ? null : (edits[threadKey] ?? null);
 }
 
 export function useQueuedRunEditSaving(threadKey: string | null): boolean {
@@ -167,7 +161,11 @@ export function beginQueuedRunEdit(
   runs: QueuedRunsAtom,
 ): void {
   if (isQueuedRunEditSaving(threadKey)) return;
-  const previous = getQueuedRunEdit(threadKey);
+  const previous = queuedRunEdits.get(threadKey);
+  // An edit that waited behind an answer shows first, also when another one was asked for:
+  // beginning that one drops what the user has changed here, which they could not see.
+  if (revealWaitingEdit(shownDraftKey(threadKey) !== threadKey, previous !== null, closeReply))
+    return;
   // Only Save or Cancel ends an edit; opening another would drop what was typed.
   if (previous !== null && previous.runId !== edit.runId) return;
   // The composer moves off the thread draft, so a paste or pick still running for it is dropped.
@@ -197,7 +195,7 @@ export function beginQueuedRunEdit(
 }
 
 export function removeQueuedRunEditAttachment(threadKey: string, attachmentId: string): void {
-  const edit = getQueuedRunEdit(threadKey);
+  const edit = queuedRunEdits.get(threadKey);
   if (edit === null) return;
   // Its chip goes too, or the saved message keeps a reference to an attachment it no longer has.
   removeComposerDraftAttachment(queuedEditDraftKey(threadKey, edit.runId), attachmentId);
@@ -215,7 +213,7 @@ export function endQueuedRunEdit(
   options?: { readonly deferAttachmentCleanup?: boolean },
 ): void {
   if (isQueuedRunEditSaving(threadKey)) return;
-  const edit = getQueuedRunEdit(threadKey);
+  const edit = queuedRunEdits.get(threadKey);
   if (edit === null) return;
   clearComposerDraft(queuedEditDraftKey(threadKey, edit.runId), options);
   queuedRunEdits.end(threadKey);
@@ -226,71 +224,3 @@ export function endQueuedRunEdit(
  * edit's fate. Null when there is no edit or a save is already in flight.
  */
 export const startQueuedRunEditSave = queuedRunEdits.startSave;
-
-const attachmentIdsInContext = (context: OrchestrationMessageContext | undefined) =>
-  new Set(
-    context?.records.flatMap((record) => ("attachmentId" in record ? [record.attachmentId] : [])),
-  );
-
-// The composer reads the kept list on every keystroke; the edit's own text never changes.
-const startedChipIds = new WeakMap<QueuedRunEdit, ReadonlySet<string>>();
-
-/**
- * A server file that had a chip in the original text is dropped while the draft's context holds
- * no record for it, as a draft drops its own files, and kept again once such a record is back.
- * Images outlive their chips, as in a draft and on web.
- */
-export function keptQueuedEditAttachments(
-  edit: QueuedRunEdit,
-  draftContext: OrchestrationMessageContext | undefined,
-): ReadonlyArray<ChatAttachment> {
-  let started = startedChipIds.get(edit);
-  if (started === undefined) {
-    started = attachmentIdsInContext(referencedComposerContext(edit.originalText, edit.context));
-    startedChipIds.set(edit, started);
-  }
-  const live = attachmentIdsInContext(draftContext);
-  const kept = edit.existingAttachments.filter(
-    (attachment) =>
-      attachment.type !== "file" || !started.has(attachment.id) || live.has(attachment.id),
-  );
-  // Keep the array identity while nothing is dropped so the strip sees no change.
-  return kept.length === edit.existingAttachments.length ? edit.existingAttachments : kept;
-}
-
-/** Attachments replace wholesale; resend kept server attachments with uploads in composer order. */
-export function resolveQueuedEditPayload(input: {
-  readonly edit: QueuedRunEdit;
-  readonly draftContext: OrchestrationMessageContext | undefined;
-  readonly draftAttachments: ReadonlyArray<{ readonly id: string }>;
-  readonly uploaded: ReadonlyArray<ChatAttachment | UploadChatAttachment>;
-}): {
-  readonly attachments: ReadonlyArray<ChatAttachment | UploadChatAttachment>;
-  readonly context: OrchestrationMessageContext | undefined;
-} {
-  const attachments = [
-    ...keptQueuedEditAttachments(input.edit, input.draftContext),
-    ...input.uploaded,
-  ];
-  const rebound = uploadedComposerContext(
-    input.draftContext,
-    input.draftAttachments,
-    input.uploaded,
-  );
-  const liveIds = new Set(
-    attachments.flatMap((attachment) =>
-      "id" in attachment && attachment.id ? [attachment.id] : [],
-    ),
-  );
-  const records = withoutRemovedScreenshots(
-    (rebound?.records ?? []).filter(
-      (record) => !("attachmentId" in record) || liveIds.has(record.attachmentId),
-    ),
-  );
-  // An omitted context keeps the message's old records, so clearing the last one is sent explicitly.
-  const clearsRecords = records.length === 0 && (input.edit.context?.records.length ?? 0) > 0;
-  return {
-    attachments,
-    context: records.length > 0 || clearsRecords ? { version: 1, records } : undefined,
-  };
-}

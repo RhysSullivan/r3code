@@ -5,6 +5,7 @@ import type { AssistantCitation } from "@t3tools/contracts/assistantCitations";
 import { parseAssistantCitationHref } from "@t3tools/shared/assistantCitations";
 import { AssistantCitationSheet } from "../components/AssistantCitationSheet";
 import { copyTextWithHaptic } from "../lib/copyTextWithHaptic";
+import { openExternalLink } from "../lib/openExternalUrl";
 import type { SelectableMarkdownTextProps } from "./SelectableMarkdownText.types";
 
 import { MobileEnrichedMarkdownText } from "./EnrichedMarkdownText";
@@ -33,20 +34,23 @@ export function SelectableMarkdownText(props: SelectableMarkdownTextProps) {
     Platform.OS === "android"
       ? { selectionColor, selectionHandleColor, ...props.textStyle }
       : props.textStyle;
+  const onLinkPress = (href: string) => {
+    if (hasCitations) {
+      const quote = parseAssistantCitationHref(href);
+      if (quote) {
+        setCitation(quote);
+        return;
+      }
+    }
+    if (props.onLinkPress) props.onLinkPress(href);
+    else void openExternalLink(href, "markdown-link");
+  };
   return (
     <>
       <MobileEnrichedMarkdownText
         {...props}
         textStyle={textStyle}
-        onLinkPress={
-          hasCitations
-            ? (href) => {
-                const quote = parseAssistantCitationHref(href);
-                if (quote) setCitation(quote);
-                else props.onLinkPress?.(href);
-              }
-            : props.onLinkPress
-        }
+        onLinkPress={onLinkPress}
         fileContextMenu={
           hasCitations
             ? (href) =>

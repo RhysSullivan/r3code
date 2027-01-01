@@ -1,5 +1,5 @@
 import { useGT, useMessages } from "gt-react-native";
-import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@effect/atom-react";
 import {
   type LinkDraft,
   peerLinkStatusText,
@@ -17,10 +17,11 @@ import { AuthAccessReadScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import * as DateTime from "effect/DateTime";
-import { useCallback, useContext, useState } from "react";
+import { useCallback, useState } from "react";
 import { AppState, StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { useSourceRegistry } from "../../native/useSourceRegistry";
 import { AppText as Text } from "../../components/ui/AppText";
 import * as Dialog from "../../components/ui/Dialog";
 import { ListActionRow } from "../../components/ui/ListActionRow";
@@ -60,7 +61,7 @@ export function LinkedEnvironmentsList(props: {
     ? peerLinkEnvironment.list({ environmentId: props.environmentId, input: {} })
     : null;
   const links = useEnvironmentQuery(listAtom);
-  const registry = useContext(RegistryContext);
+  const registry = useSourceRegistry();
   // Links change outside this client, and the shared list only revalidates when built, so
   // showing the screen and bringing the app back ask again.
   useFocusEffect(

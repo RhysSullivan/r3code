@@ -33,6 +33,10 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import { resolvePastedPath } from "@t3tools/shared/path";
 import {
+  describeScheduledTaskError,
+  describeScriptUse,
+} from "@t3tools/client-runtime/scheduled-task-script-use";
+import {
   DEFAULT_WEBHOOK_PROMPT,
   emptyWebhookFilterDraft,
   parseMaxDeliveryAge,
@@ -102,9 +106,10 @@ import {
   parseIntervalMinutes,
   scheduleDraftForTask,
   scheduleFromDraft,
+  timedScheduleOptions,
   unbindDraftFromThread,
   type ScheduledTaskDraft as Draft,
-} from "./scheduledTaskDraft";
+} from "@t3tools/client-runtime/scheduled-task-draft";
 import { settingsTargetsForProject } from "./settings-environment-filter.logic";
 import {
   useScheduledTaskDestinationLabel,
@@ -421,7 +426,7 @@ export function SettingsScheduledTasksRouteScreen() {
 
   return (
     <SettingsScreen
-      title={gt`Scheduled tasks`}
+      title={gt`Automations`}
       actions={[
         {
           accessibilityLabel: gt`New task`,
@@ -772,10 +777,9 @@ function TaskForm({
   const submissionPending = useRef(false);
   const [timePickerOpen, setTimePickerOpen] = useState(false);
   const [runAtPicker, setRunAtPicker] = useState<"date" | "time" | null>(null);
-  const taskMissing =
-    draft.task !== null &&
-    tasks.data !== null &&
-    !tasks.data.tasks.some((task) => task.id === draft.task?.id);
+  const liveTask = tasks.data?.tasks.find((task) => task.id === draft.task?.id);
+  const taskMissing = draft.task !== null && tasks.data !== null && !liveTask;
+  const timed = liveTask ? timedScheduleOptions(liveTask.schedule) : draft.schedule.timed;
   const runAtZone = scheduleTimeZoneLabel(tasks.data?.timeZone);
   const environmentUnavailable = !availableTargets.some(
     (target) => target.environmentId === environmentId,
@@ -1483,10 +1487,15 @@ function TaskForm({
               ) : null}
             </>
           )}
+          {draft.schedule.mode !== "webhook" && (timed.promptFromScript || timed.triageModel) ? (
+            <View className="gap-1 border-t border-border-subtle px-4 py-3">
+              <TimedScheduleDetails options={timed} />
+            </View>
+          ) : null}
           {offersGateScripts && draft.schedule.mode !== "webhook" ? (
             <>
               <FormField
-                label={gt`Gate script (optional)`}
+                label={timed.promptFromScript ? gt`Gate script` : gt`Gate script (optional)`}
                 value={draft.gateScript}
                 placeholder={scheduledTaskGateScriptExample(config.environment.platform.os)}
                 disabled={saving}
@@ -1625,6 +1634,24 @@ function WebhookScheduleDetails({
   );
 }
 
+function TimedScheduleDetails({ options }: { readonly options: Draft["schedule"]["timed"] }) {
+  const gt = useGT();
+  return (
+    <>
+      {options.promptFromScript ? (
+        <Text className="text-sm text-foreground-muted">
+          <T>Script output added to prompt</T>
+        </Text>
+      ) : null}
+      {options.triageModel ? (
+        <Text className="text-sm text-foreground-muted">
+          {gt`Triage model · ${{ model: options.triageModel.model }}`}
+        </Text>
+      ) : null}
+    </>
+  );
+}
+
 function EnvironmentTasks({
   environment,
   now,
@@ -1751,13 +1778,16 @@ function EnvironmentTasks({
                   {task.blockedByPolicy}
                 </Text>
               ) : null}
-              {task.lastRunError ? (
-                <Text className="text-sm text-danger-foreground" numberOfLines={2}>
-                  <T>
-                    Last run failed: <Var>{task.lastRunError}</Var>
-                  </T>
+              {task.scriptUse ? (
+                <Text className="text-sm text-foreground-muted" numberOfLines={3}>
+                  {describeScriptUse(task.scriptUse, { now }, m)}
                 </Text>
               ) : null}
+              {describeScheduledTaskError(task, { now }, m) === null ? null : (
+                <Text className="text-sm text-danger-foreground" numberOfLines={3}>
+                  {describeScheduledTaskError(task, { now }, m)}
+                </Text>
+              )}
             </Pressable>
             <Menu
               actions={[

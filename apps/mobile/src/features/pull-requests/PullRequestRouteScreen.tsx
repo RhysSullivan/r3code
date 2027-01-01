@@ -59,7 +59,7 @@ import {
   type StaticScreenProps,
 } from "@react-navigation/native";
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
-import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import {
   pullRequestArtifactPage,
   type PullRequestArtifactPage,
@@ -84,10 +84,10 @@ import {
 import { PullRequestOverviewLoading } from "./PullRequestOverviewLoading";
 import { copyPullRequestLink, sharePullRequestLink } from "./pullRequestLink";
 import { pullRequestStatus } from "./pullRequestStatus";
-import { use, useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, StyleSheet, View } from "react-native";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { RefreshControl } from "../../components/ui/RefreshControl";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -168,6 +168,7 @@ import {
 } from "@t3tools/client-runtime/source-control-clients";
 import { changeRequestTermKind } from "../../lib/changeRequestTerm";
 import { WorkflowRunsAbout } from "../workflows/WorkflowRunsAbout";
+import { useSourceRegistry } from "../../native/useSourceRegistry";
 
 function usePullRequestActivityRows(
   params: PullRequestParams,
@@ -518,7 +519,7 @@ function PullRequestArtifacts({
         const expandable = item.markdown !== null || item.htmlUpdatedAt !== undefined;
         const open = expandable && expanded === item.number;
         const artifactUrl = `${url}/${item.number}`;
-        const openLink = () => void tryOpenExternalUrl(artifactUrl, "pull-request");
+        const openLink = () => void openExternalLink(artifactUrl, "pull-request");
         return (
           <PullRequestCardGroup key={item.number}>
             <PullRequestCardRow
@@ -796,7 +797,7 @@ export function PullRequestRouteScreen({ route }: StaticScreenProps<PullRequestP
     );
   const stack = usePullRequestStack(params, pr);
   const refreshActivity = useAtomRefresh(composerPullRequests.activity(target));
-  const registry = use(RegistryContext);
+  const registry = useSourceRegistry();
   const refresh = async () => {
     await pullRefresh.onRefresh(async (signal) => {
       await runAtomCommand(
@@ -908,7 +909,7 @@ export function PullRequestRouteScreen({ route }: StaticScreenProps<PullRequestP
               id: "open-on-provider",
               title: openOnProviderLabel(link.provider, messages),
               icon: "arrow.up.right",
-              onPress: () => void tryOpenExternalUrl(link.url, "pull-request"),
+              onPress: () => void openExternalLink(link.url, "pull-request"),
             },
             {
               id: "copy-link",
@@ -1064,6 +1065,7 @@ export function PullRequestRouteScreen({ route }: StaticScreenProps<PullRequestP
                         }
                       : undefined
                   }
+                  {...(tab === "overview" ? filesContent.scroll : undefined)}
                   onScroll={(event) => {
                     const offset = event.nativeEvent.contentOffset.y;
                     scrollOffsets.current[tab] = offset;
@@ -1164,6 +1166,8 @@ export function PullRequestRouteScreen({ route }: StaticScreenProps<PullRequestP
                     </Animated.View>
                   )}
                   recycleItems={false}
+                  onEndReached={tab === "overview" ? filesContent.loadMore : undefined}
+                  onEndReachedThreshold={0.5}
                   estimatedItemSize={tab === "overview" ? 64 : 220}
                   maintainVisibleContentPosition={false}
                   ListHeaderComponent={
@@ -1292,7 +1296,7 @@ function PullRequestFileRouteContent({ route }: PullRequestFileRouteProps) {
           ?.path
       : undefined;
   const viewed = usePullRequestFilesViewed(route.params, commit ? null : detail.data);
-  const registry = use(RegistryContext);
+  const registry = useSourceRegistry();
   const reviewDraft = usePullRequestReviewDraft(route.params);
   const [pickedPath, setJumpPath] = useState<string | null>(null);
   const filter = usePullRequestFileFilter(

@@ -1,5 +1,5 @@
 import { WorkspaceNoTabs } from "./WorkspaceNoTabs";
-import { isSharedSlotTab } from "./navigation-tab-order";
+import { isHomePage, isSharedSlotTab } from "./navigation-tab-order";
 import { SharedSlotTitle } from "./SharedSlotTitle";
 import { WORKSPACE_TAB_LABELS, useEnabledNavigationTabs } from "./navigation-tabs";
 import { WorkspaceExtraTab } from "./WorkspaceExtraTab";
@@ -46,6 +46,7 @@ import {
 import { WorkspaceTabDock } from "./WorkspaceTabDock";
 import {
   useCompactWorkspaceTabs,
+  useShowsHomeSidebar,
   useSidebarWorkspaceTabs,
   useSystemWorkspaceTabBar,
 } from "./useSystemWorkspaceTabBar";
@@ -105,7 +106,9 @@ function WorkspaceRootContent() {
   const compactTabs = useCompactWorkspaceTabs();
   const enabled = useEnabledNavigationTabs();
   const sidebarTabs = useSidebarWorkspaceTabs();
-  const sidebarPicker = sidebarTabs === "picker" || (deviceType === "pad" && layout.usesSplitView);
+  const homeSidebar = useShowsHomeSidebar();
+  const sidebarPicker =
+    !homeSidebar && (sidebarTabs === "picker" || (deviceType === "pad" && layout.usesSplitView));
   const sidebarNavigation =
     primaryColumn !== null &&
     (layout.usesSplitView ||
@@ -157,7 +160,7 @@ function WorkspaceRootContent() {
   return (
     <WorkspaceTabsContext value={context}>
       <View
-        className={sidebarPicker ? "flex-1 bg-drawer" : "flex-1 bg-screen"}
+        className={sidebarPicker || homeSidebar ? "flex-1 bg-drawer" : "flex-1 bg-screen"}
         onLayout={releaseLaunchSplash}
       >
         <NativeStackScreenOptions
@@ -198,8 +201,8 @@ function WorkspaceRootContent() {
             <WorkspaceSettingsList />
           ) : enabled.length === 0 ? (
             <WorkspaceNoTabs />
-          ) : state.selectedTab === "threads" ? (
-            <HomeRouteScreen />
+          ) : isHomePage(state.selectedTab) ? (
+            <HomeRouteScreen page={state.selectedTab} />
           ) : state.selectedTab === "pullRequests" ? (
             <PullRequestsScreen />
           ) : state.selectedTab === "issues" ? (

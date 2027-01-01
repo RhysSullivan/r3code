@@ -41,6 +41,7 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import type { MessageResolver } from "../../i18n/messages";
 import type { PendingNewTask } from "../../state/use-pending-new-tasks";
 import { makeRawThreadShell, makeThreadShellFixture } from "../../test-fixtures";
+import { openThreadsDot } from "@t3tools/client-runtime/state/thread-list";
 import { threadJumpTarget } from "../keyboard/threadKeyboardShortcuts";
 import {
   buildThreadListItems,
@@ -323,6 +324,21 @@ describe("search lists ranked matches", () => {
       ["mentioned", "card"],
     ]);
     expect([...layout.contentOnlyThreadKeys]).toEqual([matchKey("mentioned")]);
+  });
+});
+
+describe("the dot on the title of Threads", () => {
+  it("is for the most urgent open thread, not for what is snoozed or settled", () => {
+    const now = "2026-12-29T12:00:00.000Z";
+    const asks = makeThread({
+      id: ThreadId.make("asks"),
+      title: "Asks",
+      hasPendingUserInput: true,
+    });
+    const quiet = makeThread({ id: ThreadId.make("quiet"), title: "Quiet" });
+    expect(openThreadsDot([quiet], now)).toBeNull();
+    expect(openThreadsDot([quiet, asks], now)).toBe("attention");
+    expect(openThreadsDot([quiet, { ...asks, settledOverride: "settled" }], now)).toBeNull();
   });
 });
 

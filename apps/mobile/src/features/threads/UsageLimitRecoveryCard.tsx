@@ -17,7 +17,7 @@ import { useMessages, T, useGT } from "gt-react-native";
 
 import { useState } from "react";
 import { Pressable, View } from "react-native";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { AppText as Text } from "../../components/ui/AppText";
 import { useDeadlinePassed, useNowAfter } from "../../lib/clock";
@@ -149,7 +149,7 @@ export function UsageLimitRecoveryCard({
         run: () => {
           setError(null);
           setActionPending(true);
-          void tryOpenExternalUrl(CHATGPT_USAGE_URL)
+          void openExternalLink(CHATGPT_USAGE_URL)
             .then((opened) => {
               if (!opened)
                 setError(gt`Could not open ChatGPT. Go to chatgpt.com → Settings → Usage.`);

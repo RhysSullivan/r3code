@@ -25,6 +25,7 @@ import {
   EnvironmentId,
   MessageId,
   ProjectId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import { ComposerContextId } from "@t3tools/contracts/composerContext";
@@ -186,6 +187,8 @@ vi.mock("../features/sharing/incoming-share-storage", () => ({
   loadIncomingShareDrafts: incomingShareStorageMocks.load,
 }));
 
+import type { ThreadStructureVisibleTurnItem } from "@t3tools/client-runtime/state/models";
+import { serializeAssistantCitation } from "@t3tools/shared/assistantCitations";
 import type { DraftComposerAttachment } from "../lib/composerImages";
 import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
 import { appAtomRegistry } from "./atom-registry";
@@ -194,9 +197,27 @@ import {
   appendUnsentQuestionAttachments,
   moveQuestionAttachmentsToThread,
 } from "./question-attachment-preparation";
+import {
+  closeReply,
+  closeReplyAtEnd,
+  keepReply,
+  openReply,
+  quoteInFull,
+  replyInstead,
+  shownDraftKey,
+} from "./open-reply";
+import {
+  beginQueuedRunEdit,
+  endQueuedRunEdit,
+  getQueuedRunEdit,
+  queuedEditDraftKey,
+} from "./queued-run-edit";
 import { threadOutboxManager } from "./thread-outbox";
 import {
+  anyUnsentComposerDraftAtom,
   appendComposerDraftAttachments,
+  changePromptStash,
+  promptStashAtom,
   captureComposerDraftInsertion,
   countComposerDraftAttachmentsAfterSelection,
   getComposerDraftAfterSelection,
@@ -205,6 +226,8 @@ import {
   clearComposerDraftContentState,
   subscribeComposerDraftModelReconciliation,
   clearComposerDraftsEnvironment,
+  clearThreadDrafts,
+  moveThreadDrafts,
   composerDraftsAtom,
   composerCloudDraftsAtom,
   createNewTaskDraft,
@@ -257,6 +280,7 @@ afterEach(() => {
   composerDraftFileMocks.resetWrites();
   composerDraftFileMocks.readImage.mockReset();
   composerDraftFileMocks.readImage.mockResolvedValue("YWJj");
+  closeReply();
   appAtomRegistry.set(composerDraftsAtom, {});
   appAtomRegistry.set(composerCloudDraftsAtom, { accountId: null, signedOut: {} });
   appAtomRegistry.set(stickyComposerModelSelectionAtom, null);
@@ -369,6 +393,18 @@ function modelReconciliationHarness(
 }
 
 describe("mobile composer drafts", () => {
+  it("finds an unsent draft among chats, not an entry's name a tap put there", () => {
+    const hasDraft = () => appAtomRegistry.get(anyUnsentComposerDraftAtom("env:lead\nenv:other"));
+    setComposerDraftText("env:elsewhere", "Not in these chats");
+    expect(hasDraft()).toBe(false);
+    setComposerDraftText("env:other", "“Pick a colour”: ");
+    expect(hasDraft()).toBe(false);
+    setComposerDraftText("env:other", "“Pick a colour”: blue");
+    expect(hasDraft()).toBe(true);
+    setComposerDraftText("env:other", "");
+    expect(hasDraft()).toBe(false);
+  });
+
   it("restores file chips from visible legacy drafts", async () => {
     const file = {
       type: "file" as const,
@@ -1867,6 +1903,111 @@ describe("mobile composer drafts", () => {
     });
   });
 
+  it("moves content between chats through a durable, environment-local stash without moving settings", async () => {
+    const env = EnvironmentId.make("host");
+    const other = EnvironmentId.make("other");
+    const source = createNewTaskDraft({ environmentId: env, projectId: ProjectId.make("project") });
+    const target = "host:thread";
+    const project = getComposerDraftSnapshot(source).project;
+    setComposerDraftText(source, "Review");
+    appendComposerDraftAttachments(
+      source,
+      [
+        {
+          id: "notes",
+          type: "file",
+          name: "notes.txt",
+          mimeType: "text/plain",
+          sizeBytes: 4,
+          fileUri: "file:///notes.txt",
+        },
+      ],
+      { appendReference: true },
+    );
+    const original = getComposerDraftSnapshot(source);
+    expect(original.context?.records).toHaveLength(1);
+    expect(await changePromptStash(env, source, { kind: "stash" })).toBe("done");
+    expect(getComposerDraftSnapshot(source)).toEqual({ project, text: "", attachments: [] });
+    const stash = () => appAtomRegistry.get(promptStashAtom(env));
+    const key = Object.keys(stash())[0]!;
+    const stored = decodePersistedComposerState(JSON.parse(composerDraftFileMocks.getDocument()));
+    expect(stored.drafts[key]).toEqual(stash()[key]);
+    expect(stored.drafts[key]?.project).toBeUndefined();
+    expect(appAtomRegistry.get(promptStashAtom(other))).toEqual({});
+    expect(await changePromptStash(other, "other:thread", { kind: "restore", key })).toBe(
+      "changed",
+    );
+
+    setComposerDraftText(target, "Keep this too");
+    expect(await changePromptStash(env, target, { kind: "restore", key })).toBe("done");
+    expect(getComposerDraftSnapshot(target)).toMatchObject({
+      text: original.text,
+      attachments: original.attachments,
+      context: original.context,
+    });
+    expect(Object.values(stash()).map((draft) => draft.text)).toEqual(["Keep this too"]);
+    expect(
+      await changePromptStash(env, source, { kind: "restore", key: Object.keys(stash())[0]! }),
+    ).toBe("done");
+    expect(getComposerDraftSnapshot(source)).toMatchObject({ text: "Keep this too", project });
+    expect(stash()).toEqual({});
+    expect(composerAttachmentCleanupMocks.remove).not.toHaveBeenCalled();
+  });
+
+  it("keeps a draft on a failed stash write and never clears a concurrent edit", async () => {
+    const env = EnvironmentId.make("host");
+    const key = "host:thread";
+    setComposerDraftText(key, "first");
+    composerDraftFileMocks.setWriteError(new Error("disk full"));
+    await expect(changePromptStash(env, key, { kind: "stash" })).rejects.toMatchObject({
+      operation: "write",
+    });
+    expect(getComposerDraftSnapshot(key).text).toBe("first");
+    composerDraftFileMocks.setWriteError(null);
+    composerDraftFileMocks.setOnWrite(() => {
+      composerDraftFileMocks.setOnWrite(null);
+      setComposerDraftText(key, "newer");
+    });
+    expect(await changePromptStash(env, key, { kind: "stash" })).toBe("changed");
+    await flushComposerDrafts();
+    expect(appAtomRegistry.get(promptStashAtom(env))).toEqual({});
+    expect(JSON.parse(composerDraftFileMocks.getDocument()).drafts).toEqual({
+      [key]: { text: "newer", attachments: [] },
+    });
+  });
+
+  it("refuses to evict a full stash and still lets the user swap a draft", async () => {
+    const env = EnvironmentId.make("host");
+    const key = "host:thread";
+    const entries = Object.fromEntries(
+      Array.from({ length: 100 }, (_, i) => [
+        `host:~prompt-stash~${i}`,
+        { ...DRAFT, text: String(i) },
+      ]),
+    );
+    appAtomRegistry.set(composerDraftsAtom, { ...entries, [key]: DRAFT });
+    expect(await changePromptStash(env, key, { kind: "stash" })).toBe("full");
+    expect(getComposerDraftSnapshot(key)).toEqual(DRAFT);
+    expect(
+      await changePromptStash(env, key, { kind: "restore", key: "host:~prompt-stash~0" }),
+    ).toBe("done");
+    expect(getComposerDraftSnapshot(key).text).toBe("0");
+    expect(Object.keys(appAtomRegistry.get(promptStashAtom(env)))).toHaveLength(100);
+  });
+
+  it("deletes a stashed prompt without touching the active draft", async () => {
+    const env = EnvironmentId.make("host");
+    const key = "host:thread";
+    setComposerDraftText(key, "remove");
+    await changePromptStash(env, key, { kind: "stash" });
+    const saved = Object.keys(appAtomRegistry.get(promptStashAtom(env)))[0]!;
+    setComposerDraftText(key, "keep");
+    expect(await changePromptStash(env, key, { kind: "delete", key: saved })).toBe("done");
+    expect(JSON.parse(composerDraftFileMocks.getDocument()).drafts).toEqual({
+      [key]: { text: "keep", attachments: [] },
+    });
+  });
+
   it("lands a still-debounced draft write when flushed", async () => {
     const draftKey = "environment-1:thread-1";
     setComposerDraftText(draftKey, "typed right before the restart");
@@ -1875,6 +2016,216 @@ describe("mobile composer drafts", () => {
 
     expect(JSON.parse(composerDraftFileMocks.getDocument())).toMatchObject({
       drafts: { [draftKey]: { text: "typed right before the restart" } },
+    });
+  });
+
+  describe("an answer to an opened message", () => {
+    const threadKey = "environment-1:thread-1";
+    const asking = (id: string) => ({
+      version: 1 as const,
+      environmentId: EnvironmentId.make("environment-1"),
+      threadId: ThreadId.make("thread-1"),
+      messageId: MessageId.make(id),
+      text: "Order the hoses?",
+      start: 0,
+      end: 16,
+      prefix: "",
+      suffix: "",
+    });
+    const quoteOf = (id: string) => serializeAssistantCitation(asking(id));
+    const shown = () => getComposerDraftSnapshot(shownDraftKey(threadKey)).text.trim();
+    const write = (text: string) => setComposerDraftText(shownDraftKey(threadKey), text);
+    const answer = (id: string, text: string) => write(`${quoteOf(id)} ${text}`);
+    const row = (id: string) =>
+      ({
+        item: { type: "user_message", messageId: MessageId.make(id), createdBy: "user" },
+      }) as unknown as ThreadStructureVisibleTurnItem;
+    const newer = () => [row("hoses"), row("newer")];
+    const picture: DraftComposerAttachment = {
+      id: "picture",
+      type: "file",
+      name: "hose.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 1,
+      fileUri: "file:///documents/t3-composer-attachments/hose.pdf",
+    };
+    const restart = async () => {
+      await flushComposerDrafts();
+      closeReply();
+      appAtomRegistry.set(composerDraftsAtom, {});
+      resetComposerDraftsLoadState();
+    };
+
+    it("has a draft of its own beside the chat's, with its attachments, also after a restart", async () => {
+      await waitForComposerDraftsLoaded();
+      write("Water the herbs");
+      openReply(threadKey, asking("hoses"));
+      expect(shown()).toBe(quoteOf("hoses"));
+      answer("hoses", "Yes, green");
+      replaceComposerDraftAttachments(shownDraftKey(threadKey), [picture]);
+      openReply(threadKey, asking("beds"));
+      expect(shown()).toBe(quoteOf("beds"));
+      answer("beds", "Not yet");
+      openReply(threadKey, asking("untouched"));
+      closeReply();
+      expect(shown()).toBe("Water the herbs");
+
+      await restart();
+      // Opened before the drafts are read, as from an alert that starts the app.
+      openReply(threadKey, asking("hoses"));
+      await waitForComposerDraftsLoaded();
+      await vi.waitFor(() => expect(shown()).toContain(`${quoteOf("hoses")} Yes, green`));
+      expect(
+        getComposerDraftSnapshot(shownDraftKey(threadKey)).attachments.map(({ id }) => id),
+      ).toEqual(["picture"]);
+      openReply(threadKey, asking("beds"));
+      expect(shown()).toBe(`${quoteOf("beds")} Not yet`);
+      closeReply();
+      expect(shown()).toBe("Water the herbs");
+    });
+
+    it("keeps its place for a picture on its way when the user opens the next message", async () => {
+      await waitForComposerDraftsLoaded();
+      openReply(threadKey, asking("hoses"));
+      const hoses = shownDraftKey(threadKey);
+      const picking = startComposerDraftOperation(hoses);
+      closeReplyAtEnd(threadKey, newer);
+      expect(shownDraftKey(threadKey)).toBe(hoses);
+      openReply(threadKey, asking("beds"));
+      expect(picking.signal.aborted).toBe(false);
+      appendComposerDraftAttachments(picking.draftKey(), [picture]);
+      picking.finish();
+      expect(getComposerDraftSnapshot(shownDraftKey(threadKey)).attachments).toEqual([]);
+      openReply(threadKey, asking("hoses"));
+      expect(getComposerDraftSnapshot(shownDraftKey(threadKey)).attachments).toHaveLength(1);
+    });
+
+    it("does not come back over a chat the user opened while the drafts were still loading", async () => {
+      openReply(threadKey, asking("hoses"));
+      closeReply();
+      await waitForComposerDraftsLoaded();
+      await Promise.resolve();
+      expect(shownDraftKey(threadKey)).toBe(threadKey);
+    });
+
+    it("takes over an answer begun in the chat's own draft before", async () => {
+      await waitForComposerDraftsLoaded();
+      answer("hoses", "Yes, green");
+      openReply(threadKey, asking("beds"));
+      expect(shown()).toBe(quoteOf("beds"));
+      openReply(threadKey, asking("hoses"));
+      expect(shown()).toBe(`${quoteOf("hoses")} Yes, green`);
+      closeReply();
+      expect(shown()).toBe("");
+    });
+
+    it("goes at the end of the chat only while nothing is written, unless the user meant it", async () => {
+      await waitForComposerDraftsLoaded();
+      openReply(threadKey, asking("hoses"));
+      closeReplyAtEnd(threadKey, () => [row("before"), row("hoses")]);
+      expect(shown()).toBe(quoteOf("hoses"));
+      closeReplyAtEnd(threadKey, newer);
+      expect(shown()).toBe("");
+      openReply(threadKey, asking("hoses"));
+      keepReply();
+      closeReplyAtEnd(threadKey, newer);
+      expect(shown()).toBe(quoteOf("hoses"));
+      openReply(threadKey, asking("hoses"));
+      answer("hoses", "Yes");
+      closeReplyAtEnd(threadKey, newer);
+      expect(shown()).toBe(`${quoteOf("hoses")} Yes`);
+    });
+
+    it("is over once sent, and leaves the model to the chat", async () => {
+      await waitForComposerDraftsLoaded();
+      write("Water the herbs");
+      openReply(threadKey, asking("hoses"));
+      answer("hoses", "Yes");
+      updateComposerDraftSettings(shownDraftKey(threadKey), { runtimeMode: "approval-required" });
+      clearComposerDraftContent(shownDraftKey(threadKey));
+      expect(shown()).toBe("Water the herbs");
+      expect(appAtomRegistry.get(composerDraftsAtom)).toEqual({
+        [threadKey]: {
+          text: "Water the herbs",
+          attachments: [],
+          runtimeMode: "approval-required",
+        },
+      });
+    });
+
+    it("goes along when the user quotes another message instead", async () => {
+      await waitForComposerDraftsLoaded();
+      openReply(threadKey, asking("hoses"));
+      answer("hoses", "Yes, by Friday");
+      replyInstead(shownDraftKey(threadKey), asking("beds"));
+      expect(shown()).toBe(`${quoteOf("beds")} Yes, by Friday`);
+      openReply(threadKey, asking("hoses"));
+      expect(shown()).toBe(quoteOf("hoses"));
+      closeReply();
+      replyInstead(shownDraftKey(threadKey), asking("beds"));
+      expect(shown()).toBe(`${quoteOf("beds")} Yes, by Friday`);
+      closeReply();
+      write("Water the herbs");
+      replyInstead(shownDraftKey(threadKey), asking("beds"));
+      expect(shown()).toBe(`${quoteOf("beds")} Water the herbs`);
+    });
+
+    it("is quoted by the title of its alert until the message has loaded, and keeps what is written", async () => {
+      await waitForComposerDraftsLoaded();
+      write("Water the herbs");
+      const title = "Hoses";
+      openReply(threadKey, { ...asking("hoses"), text: title, end: title.length });
+      const written = shown();
+      write(`${written} Yes, gr`);
+      quoteInFull(threadKey, asking("hoses"), title);
+      expect(shown()).toBe(`${quoteOf("hoses")} Yes, gr`);
+      // Sent before that, it must not open again.
+      clearComposerDraftContent(shownDraftKey(threadKey));
+      closeReply();
+      quoteInFull(threadKey, asking("hoses"), title);
+      expect(shown()).toBe("Water the herbs");
+    });
+
+    it("moves and goes with its chat", async () => {
+      await waitForComposerDraftsLoaded();
+      write("Water the herbs");
+      openReply(threadKey, asking("hoses"));
+      answer("hoses", "Yes");
+      closeReply();
+      const moved = "environment-2:thread-9";
+      moveThreadDrafts(threadKey, moved);
+      expect(shown()).toBe("");
+      openReply(moved, asking("hoses"));
+      expect(getComposerDraftSnapshot(shownDraftKey(moved)).text).toBe(`${quoteOf("hoses")} Yes`);
+      clearThreadDrafts(moved);
+      expect(appAtomRegistry.get(composerDraftsAtom)).toEqual({});
+    });
+
+    it("lets the edit of a queued message wait behind it", async () => {
+      await waitForComposerDraftsLoaded();
+      const edit = {
+        runId: RunId.make("queued"),
+        messageId: MessageId.make("queued"),
+        originalText: "Buy soil",
+        existingAttachments: [],
+      };
+      const begin = () =>
+        beginQueuedRunEdit(threadKey, edit, Atom.make([{ id: edit.runId, status: "queued" }]));
+      begin();
+      const editKey = queuedEditDraftKey(threadKey, edit.runId);
+      setComposerDraftText(editKey, "Buy soil and sand");
+      openReply(threadKey, asking("hoses"));
+      expect(getQueuedRunEdit(threadKey)).toBeNull();
+      // Its row in the queue leads back to it, with what was changed.
+      begin();
+      expect(getQueuedRunEdit(threadKey)?.runId).toBe(edit.runId);
+      expect(getComposerDraftSnapshot(editKey).text).toBe("Buy soil and sand");
+      openReply(threadKey, asking("hoses"));
+      const other = RunId.make("other");
+      beginQueuedRunEdit(threadKey, { ...edit, runId: other }, Atom.make([]));
+      expect(getQueuedRunEdit(threadKey)?.runId).toBe(edit.runId);
+      expect(getComposerDraftSnapshot(editKey).text).toBe("Buy soil and sand");
+      endQueuedRunEdit(threadKey);
     });
   });
 

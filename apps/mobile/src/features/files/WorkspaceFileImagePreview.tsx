@@ -1,6 +1,6 @@
 import { useGT } from "gt-react-native";
 import { useId, useState } from "react";
-import { Image, Pressable, View } from "react-native";
+import { Image, Platform, Pressable, View } from "react-native";
 
 import { useBarOverlap, useUnadjustedBottomInset } from "../../components/ui/useBarInset";
 import { FilePreviewLoading } from "./FilePreviewFeedback";
@@ -30,12 +30,18 @@ function ResolvedWorkspaceFileImagePreview(props: {
       className="relative flex-1 bg-subtle"
       style={{ marginTop: barOverlap, paddingBottom: bottomInset }}
     >
-      <MediaActionsMenu media={mediaActions} style={{ flex: 1 }}>
+      <MediaActionsMenu
+        media={mediaActions}
+        dragActions={loadError === null ? "button" : undefined}
+        style={{ flex: 1 }}
+      >
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={gt`Open full-screen preview of ${{ name: props.accessibilityLabel }}`}
           accessibilityHint={
-            mediaActions.actions.length > 0 ? gt`Touch and hold for media actions` : undefined
+            mediaActions.actions.length > 0 && (loadError !== null || Platform.OS !== "ios")
+              ? gt`Touch and hold for media actions`
+              : undefined
           }
           disabled={loadError !== null}
           className="flex-1 p-4 active:bg-subtle-strong"
@@ -49,7 +55,19 @@ function ResolvedWorkspaceFileImagePreview(props: {
             })
           }
         >
-          <PresentationSource identifier={sourceIdentifier} style={{ flex: 1 }}>
+          <PresentationSource
+            identifier={sourceIdentifier}
+            style={{ flex: 1 }}
+            dragMedia={
+              loadError === null
+                ? {
+                    uri: props.uri,
+                    name: props.actionsSource?.name ?? props.accessibilityLabel,
+                    mimeType: props.actionsSource?.mimeType ?? "image/*",
+                  }
+                : undefined
+            }
+          >
             <Image
               accessible={false}
               source={imageSource}

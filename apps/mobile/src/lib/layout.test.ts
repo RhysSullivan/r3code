@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { deriveLayout, deriveWorkspacePaneLayout, nativeInspectorColumnWidth } from "./layout";
+import {
+  deriveFileInspectorPaneLayout,
+  deriveLayout,
+  deriveWorkspacePaneLayout,
+  nativeInspectorColumnWidth,
+  sidebarClosesOnPick,
+} from "./layout";
 
 describe("native workspace sizing", () => {
   it.each([
@@ -54,6 +60,35 @@ describe("native workspace sizing", () => {
   });
 });
 
+it.each([
+  { held: "upright", width: 669, height: 951, bar: 0, over: true },
+  { held: "sideways", width: 951, height: 669, bar: 84, over: false },
+])("an unfolded Duo held $held: a pick closes the sidebar only over the chat", (window) => {
+  const { width, height, bar } = window;
+  const layout = deriveLayout({
+    width,
+    height,
+    nativeWorkspace: true,
+    nativeMetrics: {
+      width,
+      height,
+      hasHinge: true,
+      horizontalSizeClass: "regular",
+      verticalBarEdge: bar > 0 ? "right" : "none",
+      safeArea: { top: 24, bottom: 20, left: 0, right: bar },
+      reservedRegions: [],
+    },
+  });
+  expect(sidebarClosesOnPick(layout)).toBe(window.over);
+  const { contentPaneWidth } = deriveWorkspacePaneLayout({
+    layout,
+    viewportWidth: width,
+    primarySidebarPreferredVisible: true,
+    auxiliaryPanePreferredVisible: false,
+  });
+  expect(contentPaneWidth).toBe(window.over ? width : width - (layout.listPaneWidth ?? 0));
+});
+
 describe("width classes", () => {
   it.each([
     { width: 599, height: 900, variant: "compact" },
@@ -96,4 +131,18 @@ describe("deriveWorkspacePaneLayout", () => {
       }
     },
   );
+});
+
+describe("deriveFileInspectorPaneLayout", () => {
+  it("gives a list of short lines a column on an unfolded phone, and files only a wide window", () => {
+    const supported = (width: number, readsNarrow: boolean) =>
+      deriveFileInspectorPaneLayout({
+        layout: deriveLayout({ width, height: 951 }),
+        viewportWidth: width,
+        readsNarrow,
+      }).supported;
+    expect([supported(669, true), supported(669, false)]).toEqual([true, false]);
+    expect([supported(951, true), supported(951, false)]).toEqual([true, true]);
+    expect(supported(466, true)).toBe(false);
+  });
 });

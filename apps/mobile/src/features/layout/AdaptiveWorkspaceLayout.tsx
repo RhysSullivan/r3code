@@ -59,18 +59,21 @@ import {
   deriveLayout,
   type VerticalHinge,
   deriveWorkspacePaneLayout,
+  INSPECTOR_MIN_MAIN_WIDTH,
+  inspectorFraction,
   isPrimarySidebarPinned,
   isWorkspaceListPath,
   nativeInspectorColumnWidth,
+  sidebarClosesOnPick,
 } from "../../lib/layout";
-import type { ThreadListFilters } from "../../persistence/mobile-preferences";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { useProjects } from "../../state/entities";
 import { readNewThreadProject } from "../../state/new-thread-project";
 import { environmentThreadShells } from "../../state/threads";
 import { withKnownPullRequestSummary } from "../../state/use-thread-pr";
-import { mobilePreferencesAtom } from "../../state/preferences";
-import { workspaceConnections } from "../../state/workspace";
+import { mobilePreferencesAtom, saveMobilePreferences } from "../../state/preferences";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { startWithConversation } from "../topicProjects/projectList";
 import {
   DEFAULT_MOBILE_PROJECT_GROUPING_SETTINGS,
   resolveMobileProjectGroupingSettings,
@@ -97,13 +100,8 @@ import {
   useWorkspaceTabControls,
   useWorkspaceTabsSelector,
 } from "./workspace/WorkspaceTabsContext";
-import { HomeListOptionsProvider } from "../home/home-list-options";
-import { buildHomeProjectScopes, resolveHomeProjectFilterScope } from "../home/homeThreadList";
-import {
-  newTaskDestination,
-  newTaskFilteredProject,
-  newTaskListEnvironmentId,
-} from "../threads/new-task-project-selection";
+import { ProjectGroupingModeContext } from "../home/home-list-options";
+import { newTaskDestination } from "../threads/new-task-project-selection";
 import { RenderErrorBoundary, RenderFailureView } from "../../components/RenderErrorBoundary";
 import { PaneContext } from "../../components/ui/Pane";
 import { WORKSPACE_PANE_TIMING } from "./workspace-pane-animation";
@@ -129,6 +127,13 @@ import {
   markWorkspaceThreadReopened,
   workspaceSelectionCheck,
 } from "./workspace/workspace-selection-store";
+import {
+  homePageOfThread,
+  openHomePageAtom,
+  showWorkspaceTab,
+  threadRefOf,
+} from "./workspace/homePage";
+import { HOME_PAGES, isHomePage } from "./workspace/navigation-tab-order";
 import {
   threadReopenedByTab,
   workspaceTabColumns,
@@ -236,8 +241,12 @@ function useStableActions(actions: Required<AdaptiveWorkspaceActions>): Adaptive
     registerWorkspaceInspector: (content, routeKey, revealKey) =>
       latest.current.registerWorkspaceInspector(content, routeKey, revealKey),
     setPrimarySidebarSearchQuery: (query) => latest.current.setPrimarySidebarSearchQuery(query),
-    showInspector: () => latest.current.showInspector(),
+    showInspector: (options) => latest.current.showInspector(options),
     toggleAuxiliaryPane: () => latest.current.toggleAuxiliaryPane(),
+    hideAuxiliaryPane: () => latest.current.hideAuxiliaryPane(),
+    resumeInspectorSheet: (routeKey, isWanted) =>
+      latest.current.resumeInspectorSheet(routeKey, isWanted),
+    coverInspector: (routeKey) => latest.current.coverInspector(routeKey),
     togglePrimarySidebar: () => latest.current.togglePrimarySidebar(),
     revealPrimarySidebar: () => latest.current.revealPrimarySidebar(),
     setPrimarySidebarVisible: (visible) => latest.current.setPrimarySidebarVisible(visible),
@@ -268,7 +277,6 @@ export function AdaptiveWorkspaceLayout(props: {
     <AdaptiveWorkspaceLayoutContent
       {...props}
       projectGroupingMode={groupingSettings.sidebarProjectGroupingMode}
-      savedThreadListFilters={preferencesResult.value.threadListFilters}
     />
   );
 }
@@ -281,7 +289,6 @@ function AdaptiveWorkspaceLayoutContent(
     readonly workspaceRouteName: string | undefined;
   } & {
     readonly projectGroupingMode: SidebarProjectGroupingMode;
-    readonly savedThreadListFilters?: ThreadListFilters | undefined;
   },
 ) {
   const gt = useGT();
@@ -303,14 +310,32 @@ function AdaptiveWorkspaceLayoutContent(
   const workspacePage =
     Platform.OS === "android" && (androidSettingsOpen || selectedTabUsesColumns === false);
   const navigation = useNavigation();
-  const [primarySidebarPreferredVisible, setPrimarySidebarPreferredVisible] = useState(true);
+  const savePreferences = useAtomCommand(saveMobilePreferences);
+  // Beside the page. Floating over it, the sidebar comes and goes with what the user picks.
+  const primarySidebarPreferredVisible = useAtomValue(
+    mobilePreferencesAtom,
+    (preferences) =>
+      !AsyncResult.isSuccess(preferences) || preferences.value.sidebarHidden !== true,
+  );
+  const setPrimarySidebarPreferredVisible = (visible: boolean) => {
+    if (visible !== primarySidebarPreferredVisible) {
+      void savePreferences({ sidebarHidden: !visible });
+    }
+  };
   const [fileInspectorPreferredVisible, setFileInspectorPreferredVisible] = useState(true);
-  const [nativeInspectorWidthFraction, setNativeInspectorWidthFraction] = useState(0.4);
+  // Where there is room for only one of the two beside the page, the sidebar has it until the user
+  // asks for the inspector.
+  const [inspectorWaits, setInspectorWaits] = useState(true);
+  const [nativeInspectorWidthFraction, setNativeInspectorWidthFraction] = useState<number | null>(
+    null,
+  );
   const horizontalSafeArea =
     (nativeMetrics?.safeArea.left ?? 0) + (nativeMetrics?.safeArea.right ?? 0);
   const inspectorWidthFor = (fraction: number) =>
     nativeInspectorColumnWidth({ viewportWidth, horizontalSafeArea, fraction });
-  const nativeInspectorWidth = inspectorWidthFor(nativeInspectorWidthFraction);
+  const nativeInspectorWidth = inspectorWidthFor(
+    nativeInspectorWidthFraction ?? inspectorFraction(viewportWidth),
+  );
   const [fileInspectorPreferredWidth, setFileInspectorPreferredWidth] = useState<number | null>(
     null,
   );
@@ -396,6 +421,12 @@ function AdaptiveWorkspaceLayoutContent(
     floatingTabs.row,
     floatingTabsEnabled,
   ]);
+  const [workspaceInspector, setWorkspaceInspector] = useState<{
+    readonly content: InspectorContent;
+    readonly active: boolean;
+    readonly routeKey: string | undefined;
+  } | null>(null);
+  const readsNarrow = workspaceInspector?.content.readsNarrow === true;
   // The rail keeps its room even while the sidebar floats; only the list pane overlays the page.
   const width = viewportWidth - navigationRailWidth;
   // The sidebar stays mounted under a workspace page, so its list is ready on the way back.
@@ -409,25 +440,42 @@ function AdaptiveWorkspaceLayoutContent(
       }),
     [fileInspectorPreferredWidth, layout, width],
   );
+  // What is on screen decides how little room a column can do with; `fileInspector` is for the rest.
+  const columnSupported = deriveFileInspectorPaneLayout({
+    layout,
+    viewportWidth: width,
+    readsNarrow,
+  }).supported;
   const setInspectorWidth = (preferredWidth: number) =>
     setFileInspectorPreferredWidth(
       constrainAuxiliaryPaneWidth({ preferredWidth, viewportWidth: width }),
     );
-  const [workspaceInspector, setWorkspaceInspector] = useState<{
-    readonly content: InspectorContent;
-    readonly active: boolean;
-    readonly routeKey: string | undefined;
-  } | null>(null);
   // Without a column the inspector is a sheet, opened only on request for the route on top, and
   // shown again when that route returns to the top.
   const [inspectorSheetRoute, setInspectorSheetRoute] = useState<string | null>(null);
+  // A page opened from the sheet covers it until the user comes back.
+  const [inspectorSheetLeft, setInspectorSheetLeft] = useState(false);
   const inspectorSheetOpen =
-    !fileInspector.supported &&
+    !columnSupported &&
+    !inspectorSheetLeft &&
     !workspacePage &&
     inspectorSheetRoute !== null &&
     workspaceInspector?.active === true &&
     workspaceInspector.routeKey === inspectorSheetRoute;
   const inspectorActive = workspaceInspector?.active ?? false;
+  // UIKit drops the column while the sidebar floats in. It comes back once the sidebar is gone.
+  const inspectorStepsAside =
+    nativeWorkspace &&
+    (baseLayout.variant === "medium"
+      ? preferredSidebarVisible
+      : inspectorWaits &&
+        showPrimarySidebar &&
+        width -
+          horizontalSafeArea -
+          (layout.listPaneWidth ?? 0) -
+          (layout.listPaneGap ?? 0) -
+          nativeInspectorWidth <
+          INSPECTOR_MIN_MAIN_WIDTH);
   const panes = useMemo(
     () =>
       deriveWorkspacePaneLayout({
@@ -439,11 +487,17 @@ function AdaptiveWorkspaceLayoutContent(
         primarySidebarPreferredVisible: showPrimarySidebar,
         // Only a column a screen fills makes room, so a stale preference can't hide the sidebar.
         auxiliaryPanePreferredVisible:
-          !workspacePage && inspectorActive && fileInspectorPreferredVisible,
+          !workspacePage &&
+          inspectorActive &&
+          fileInspectorPreferredVisible &&
+          !inspectorStepsAside,
         auxiliaryPanePreferredWidth: fileInspectorPreferredWidth ?? undefined,
         nativeInspectorWidth,
+        readsNarrow,
       }),
     [
+      readsNarrow,
+      inspectorStepsAside,
       nativeInspectorWidth,
       horizontalSafeArea,
       fileInspectorPreferredVisible,
@@ -525,16 +579,24 @@ function AdaptiveWorkspaceLayoutContent(
   const sidebarCommands = primarySidebarPinned ? [] : (["toggleSidebar"] as const);
   useHardwareKeyboardCommand(sidebarCommands, handleToggleSidebarCommand);
   // Resizing into a column closes the sheet without this, so the inspector moves into the column.
-  const dismissInspectorSheet = () => {
+  const closeInspector = () => {
     setFileInspectorPreferredVisible(false);
-    setInspectorSheetRoute(null);
+    // Reopened on a page that a list led to, it is still one step back from there.
+    if (!inspectorSheetLeft) setInspectorSheetRoute(null);
+    workspaceInspector?.content.onClose?.();
   };
-  const showInspector = () => {
+  const showInspector = (options?: {
+    readonly readsNarrow?: boolean;
+    readonly waits?: boolean;
+  }) => {
     setFileInspectorPreferredVisible(true);
-    if (fileInspector.supported) {
-      setInspectorSheetRoute(null);
+    setInspectorWaits(options?.waits === true);
+    if (deriveFileInspectorPaneLayout({ ...options, layout, viewportWidth: width }).supported) {
+      // On a page opened from a list, folding the phone still leaves that list one step back.
+      if (!inspectorSheetLeft) setInspectorSheetRoute(null);
       return;
     }
+    setInspectorSheetLeft(false);
     const state = rootStackState(navigation);
     const top = workspaceRoutesOf(state?.routes.slice(0, state.index + 1) ?? []).workspace.at(-1);
     setInspectorSheetRoute(top?.key ?? null);
@@ -553,11 +615,8 @@ function AdaptiveWorkspaceLayoutContent(
   };
   useHardwareKeyboardCommand("files", handleOpenFilesCommand);
   const toggleAuxiliaryPane = () => {
-    if (fileInspector.supported) {
-      setFileInspectorPreferredVisible((current) => !current);
-      setInspectorSheetRoute(null);
-    } else if (inspectorSheetOpen) dismissInspectorSheet();
-    else showInspector();
+    if (columnSupported ? panes.auxiliaryPaneVisible : inspectorSheetOpen) closeInspector();
+    else showInspector({ readsNarrow });
   };
   /**
    * The one way to open a workspace tab: replaces the workspace with the tab's list and, when the
@@ -585,7 +644,7 @@ function AdaptiveWorkspaceLayoutContent(
         seedPullRequest: withKnownPullRequestSummary,
       },
     );
-    if (tab === "threads") {
+    if (isHomePage(tab)) {
       const reopened = threadReopenedByTab(workspace, next.routes, currentWorkspaceSelections());
       if (reopened !== "unchanged") markWorkspaceThreadReopened(reopened);
     }
@@ -603,8 +662,17 @@ function AdaptiveWorkspaceLayoutContent(
       if (Platform.OS === "android") Keyboard.dismiss();
       setFileInspectorPreferredVisible(false);
       setInspectorSheetRoute(null);
-      if (layout.variant === "medium") setPrimarySidebarVisible(false);
-      workspace?.dispatch({ type: "select", tab: workspaceTabOf(detail.name) });
+      setInspectorSheetLeft(false);
+      startWithConversation();
+      setInspectorWaits(true);
+      if (sidebarClosesOnPick(layout)) setPrimarySidebarVisible(false);
+      const tab = workspaceTabOf(detail.name);
+      if (tab !== undefined) workspace?.dispatch({ type: "select", tab });
+      // Back leads to the page of Home that the chat was opened from.
+      else if (!HOME_PAGES.some((page) => workspace?.isTabActive(page))) {
+        const thread = threadRefOf(detail);
+        showWorkspaceTab(thread === null ? "threads" : homePageOfThread(thread));
+      }
       // A chat the user selects is theirs, also when the app had reopened that same chat.
       if (detail.name === "Thread") markWorkspaceThreadReopened(undefined);
       startOpeningDetail(detail);
@@ -615,6 +683,7 @@ function AdaptiveWorkspaceLayoutContent(
     handleSelectDetail({ name: "Thread", params });
 
   const projects = useProjects();
+  const openHomePage = useAtomValue(openHomePageAtom);
   const compactAndroidSettings =
     Platform.OS === "android" && androidSettingsOpen && !layout.usesSplitView;
   // Reads the open page when pressed, so the layout context doesn't change on every navigation.
@@ -642,32 +711,11 @@ function AdaptiveWorkspaceLayoutContent(
         : undefined;
     const preferences = appAtomRegistry.get(mobilePreferencesAtom);
     const saved = AsyncResult.isSuccess(preferences) ? preferences.value : undefined;
-    const listFilters = saved?.threadListFilters;
-    const environments = appAtomRegistry.get(workspaceConnections.environmentsAtom);
-    const listEnvironmentId = newTaskListEnvironmentId(listFilters?.environmentId, environments);
-    const filteredScope = resolveHomeProjectFilterScope(
-      buildHomeProjectScopes({ projects, environmentId: listEnvironmentId, projectGroupingMode }),
-      projects,
-      { selectedProjectKey: listFilters?.projectKey ?? null, projectGroupingMode },
-    );
-    const connectedEnvironmentIds = new Set(
-      environments
-        .filter((environment) => environment.connectionState === "connected")
-        .map((environment) => environment.environmentId),
-    );
     const destination = newTaskDestination({
       projects,
       requestId: uuidv4(),
       useLastProject: saved?.useLastProjectForNewThreads,
       currentProject: environmentId && projectId ? { environmentId, projectId } : undefined,
-      filteredProject: filteredScope
-        ? newTaskFilteredProject(
-            filteredScope,
-            listEnvironmentId,
-            connectedEnvironmentIds,
-            saved?.lastThreadProject,
-          )
-        : undefined,
       lastProject: saved?.lastThreadProject,
       onReadyMachine: readNewThreadProject,
     });
@@ -973,6 +1021,18 @@ function AdaptiveWorkspaceLayoutContent(
     setPrimarySidebarSearchQuery,
     showInspector,
     toggleAuxiliaryPane,
+    hideAuxiliaryPane: () => setFileInspectorPreferredVisible(false),
+    coverInspector: (routeKey) => {
+      setInspectorSheetRoute(routeKey);
+      setInspectorSheetLeft(true);
+    },
+    resumeInspectorSheet: (routeKey, isWanted) => {
+      if (!inspectorSheetLeft || inspectorSheetRoute !== routeKey) return false;
+      setInspectorSheetLeft(false);
+      if (isWanted && !columnSupported) return true;
+      setInspectorSheetRoute(null);
+      return false;
+    },
     togglePrimarySidebar,
     revealPrimarySidebar,
     setPrimarySidebarVisible,
@@ -1000,23 +1060,21 @@ function AdaptiveWorkspaceLayoutContent(
   const inspectorSheet = (
     <WorkspaceInspectorSheet
       open={inspectorSheetOpen}
-      onClose={dismissInspectorSheet}
+      onClose={closeInspector}
+      onLeave={() => setInspectorSheetLeft(true)}
       content={workspaceInspector?.content}
     />
   );
   if (nativeWorkspace) {
     return (
-      <HomeListOptionsProvider
-        projectGroupingMode={projectGroupingMode}
-        savedFilters={props.savedThreadListFilters}
-      >
+      <ProjectGroupingModeContext value={projectGroupingMode}>
         <AdaptiveWorkspaceContext value={contextValue}>
           <WorkspacePaneStateContext value={paneState}>
             <NativeWorkspaceInspectorContext
               value={{
                 routeKey: workspaceInspector?.routeKey,
                 // Without a column the sheet shows it; the hidden native column must not mount it too.
-                content: fileInspector.supported ? workspaceInspector?.content : undefined,
+                content: columnSupported ? workspaceInspector?.content : undefined,
                 visible: inspectorColumnTargetWidth > 0,
               }}
             >
@@ -1025,7 +1083,7 @@ function AdaptiveWorkspaceLayoutContent(
             </NativeWorkspaceInspectorContext>
           </WorkspacePaneStateContext>
         </AdaptiveWorkspaceContext>
-      </HomeListOptionsProvider>
+      </ProjectGroupingModeContext>
     );
   }
   const renderColumns = (children: ReactNode, sidebar?: ReactNode) => (
@@ -1069,8 +1127,8 @@ function AdaptiveWorkspaceLayoutContent(
                   />
                 )}
               >
-                {/* Without a sidebar route (iPadOS before 26) the columns draw the thread list. */}
-                {sidebar ?? <WorkspaceThreadSidebar />}
+                {/* Without a sidebar route (iPadOS before 26) the columns draw the open page of Home. */}
+                {sidebar ?? <WorkspaceThreadSidebar page={openHomePage} />}
               </RenderErrorBoundary>
             </PaneContext>
             {/* Keep the pill under the content throughout the sidebar's clipping animation. */}
@@ -1175,7 +1233,7 @@ function AdaptiveWorkspaceLayoutContent(
           panes={panes}
           content={workspaceInspector?.content}
           setAuxiliaryPaneWidth={setInspectorWidth}
-          onClose={() => setFileInspectorPreferredVisible(false)}
+          onClose={closeInspector}
           onClosed={handleWorkspaceInspectorClosed}
         />
       </PaneContext>
@@ -1203,10 +1261,7 @@ function AdaptiveWorkspaceLayoutContent(
   );
 
   return (
-    <HomeListOptionsProvider
-      projectGroupingMode={projectGroupingMode}
-      savedFilters={props.savedThreadListFilters}
-    >
+    <ProjectGroupingModeContext value={projectGroupingMode}>
       <AdaptiveWorkspaceContext value={contextValue}>
         <WorkspacePaneStateContext value={paneState}>
           <WindowHingeContext value={windowHinge}>
@@ -1220,6 +1275,6 @@ function AdaptiveWorkspaceLayoutContent(
           </WindowHingeContext>
         </WorkspacePaneStateContext>
       </AdaptiveWorkspaceContext>
-    </HomeListOptionsProvider>
+    </ProjectGroupingModeContext>
   );
 }

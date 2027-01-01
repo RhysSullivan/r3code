@@ -1,4 +1,4 @@
-import type { HighlightedToken } from "../../lib/highlights";
+import type { HighlightedToken } from "@t3tools/client-runtime/work-log/code-highlighter";
 import { buildNativeSourceRows } from "./nativeSourceFileAdapter";
 
 const MAX_CACHED_DOCUMENTS = 8;

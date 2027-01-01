@@ -17,7 +17,7 @@ import { Pressable, View } from "react-native";
 import { Image } from "expo-image";
 import { AppText } from "../../components/ui/AppText";
 import { useAssetUrlState, useRefreshAssetUrl } from "../../state/assets";
-import { tryOpenWebLink } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { MediaVideoPlayer } from "../../components/MediaVideoPlayer";
 import { VideoAttachmentTile } from "../../components/VideoAttachmentTile";
 import { VideoPreviewModal, type VideoPreviewSource } from "../../components/ui/VideoPreviewModal";
@@ -78,7 +78,7 @@ export function PullRequestMedia(props: {
     return (
       <Pressable
         accessibilityRole="link"
-        onPress={() => void tryOpenWebLink(props.url, "pull-request")}
+        onPress={() => void openExternalLink(props.url, "pull-request")}
       >
         <AppText numberOfLines={1} className="text-primary-text">
           {name}

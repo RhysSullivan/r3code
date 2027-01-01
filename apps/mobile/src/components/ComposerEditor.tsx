@@ -11,18 +11,24 @@ import { useAtomValue } from "@effect/atom-react";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { useMessages, T, useGT, plural, part } from "gt-react-native";
-import { useEffect, useState } from "react";
+import { useEffect, useImperativeHandle, useRef, useState } from "react";
 import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
 import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { resolveComposerChipRange } from "@t3tools/shared/composerInlineTokens";
 import {
   collectAssistantCitations,
+  leadingAssistantCitation,
   serializeAssistantCitation,
   withAssistantCitationComment,
+  withTextAfterCitation,
 } from "@t3tools/shared/assistantCitations";
 import { AssistantCitationSheet } from "./AssistantCitationSheet";
 import { ComposerEditor as NativeComposerEditor } from "../native/T3ComposerEditor";
-import type { ComposerEditorProps as NativeComposerEditorProps } from "../native/T3ComposerEditor";
+import type {
+  ComposerEditorHandle,
+  ComposerEditorProps as NativeComposerEditorProps,
+  ComposerEditorSelection,
+} from "../native/T3ComposerEditor";
 import {
   appendComposerDraftAttachments,
   composerContextImportsAtom,
@@ -46,6 +52,7 @@ import { enrichedModelDetails, enrichedModelReference } from "../lib/enrichedLin
 import { useModelMentions } from "../state/model-mentions";
 import { mobilePreferencesAtom } from "../state/preferences";
 import { useOpenThreadLink } from "../features/threads/useOpenThreadLink";
+import { useOpenMentionedProject } from "../features/topicProjects/useOpenMentionedProject";
 import { useLinkedEnvironments } from "../state/peerLinks";
 import { ComposerContextSheet } from "./ComposerContextSheet";
 import { AppText as Text } from "./ui/AppText";
@@ -66,7 +73,14 @@ export type ComposerEditorProps = NativeComposerEditorProps & {
   readonly onOpenAttachment?: (attachment: ComposerDocumentAttachment) => void;
   readonly chipsInert?: boolean;
   readonly onInertChipPress?: () => void;
+  /** The owner shows the quote the draft begins with. `value` and every position still count it. */
+  readonly quoteShownAbove?: boolean;
 };
+
+const shifted = ({ start, end }: ComposerEditorSelection, by: number) => ({
+  start: Math.max(0, start + by),
+  end: Math.max(0, end + by),
+});
 
 export function ComposerEditor({
   acceptPendingContextPaste,
@@ -78,6 +92,8 @@ export function ComposerEditor({
   onOpenAttachment,
   chipsInert,
   onInertChipPress,
+  quoteShownAbove = false,
+  ref,
   ...props
 }: ComposerEditorProps) {
   const m = useMessages();
@@ -88,6 +104,23 @@ export function ComposerEditor({
   const preferredEnterBehavior = AsyncResult.isSuccess(preferencesResult)
     ? preferencesResult.value.composerEnterBehavior
     : undefined;
+  const nativeEditor = useRef<ComposerEditorHandle>(null);
+  const quoteLength = (text: string) =>
+    quoteShownAbove ? leadingAssistantCitation(text).length : 0;
+  // The native editor knows only what it shows, so its events belong after the quote there is now.
+  const currentText = () => (draftKey ? getComposerDraftSnapshot(draftKey).text : props.value);
+  const wholeText = (shown: string) =>
+    quoteShownAbove ? withTextAfterCitation(currentText(), shown) : shown;
+  const wholeSelection = (selection: ComposerEditorSelection) =>
+    shifted(selection, quoteLength(currentText()));
+  const hiddenLength = quoteLength(props.value);
+  useImperativeHandle(ref, () => ({
+    focus: () => nativeEditor.current?.focus(),
+    blur: () => nativeEditor.current?.blur(),
+    setSelection: (selection) =>
+      nativeEditor.current?.setSelection(shifted(selection, -quoteLength(currentText()))),
+    flushPendingInput: async () => (await nativeEditor.current?.flushPendingInput()) ?? false,
+  }));
   const contextHistory = createComposerDraftContextHistory();
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- releases the attachment file leases held for native text undo when the history is replaced or unmounts
   useEffect(() => () => contextHistory.dispose(), [contextHistory]);
@@ -218,6 +251,7 @@ export function ComposerEditor({
         })
       : "";
   const openThreadLink = useOpenThreadLink(environmentId ?? null);
+  const openMentionedProject = useOpenMentionedProject(environmentId ?? null);
   const selectedReference = selected
     ? collectComposerContextReferences(selected.source)[0]
     : undefined;
@@ -287,14 +321,50 @@ export function ComposerEditor({
       <NativeComposerEditor
         key={hidden ? "hidden" : "visible"}
         {...props}
+        ref={nativeEditor}
+        value={props.value.slice(hiddenLength)}
+        selection={props.selection && shifted(props.selection, -hiddenLength)}
+        dictationEdit={
+          props.dictationEdit && {
+            idFor: (shown) => props.dictationEdit?.idFor(wholeText(shown)),
+            rebase: (event) => {
+              const rebased = props.dictationEdit?.rebase({
+                ...event,
+                value: wholeText(event.value),
+                selection: wholeSelection(event.selection),
+              });
+              if (rebased === undefined) return undefined;
+              const length = quoteLength(rebased.value);
+              return {
+                value: rebased.value.slice(length),
+                selection: shifted(rebased.selection, -length),
+              };
+            },
+          }
+        }
+        onPasteText={
+          props.onPasteText &&
+          ((paste) =>
+            props.onPasteText?.({
+              ...paste,
+              value: wholeText(paste.value),
+              selection: wholeSelection(paste.selection),
+            }))
+        }
         models={models}
         enterBehavior={props.enterBehavior ?? preferredEnterBehavior}
-        onChangeText={changeText}
+        onChangeText={(shown) => changeText(wholeText(shown))}
         readResetGeneration={readResetGeneration}
         readOnly={props.readOnly || importing}
         onSubmit={importing ? undefined : props.onSubmit}
         clipboardFragment={clipboardFragment ?? undefined}
-        onPasteContext={(clipboard) => void pasteContext(clipboard)}
+        onPasteContext={(clipboard) =>
+          void pasteContext({
+            ...clipboard,
+            value: wholeText(clipboard.value),
+            selection: wholeSelection(clipboard.selection),
+          })
+        }
         context={draft.context}
         onContextPress={(selection) => {
           if (chipsInert) {
@@ -321,15 +391,16 @@ export function ComposerEditor({
             onOpenAttachment(document);
             return;
           }
-          setOpened({ ...selection, original: props.value, generation: readResetGeneration() });
+          setOpened({
+            source: selection.source,
+            ...shifted(selection, hiddenLength),
+            original: props.value,
+            generation: readResetGeneration(),
+          });
         }}
-        onSelectionChange={(selection) => {
-          if (draftKey)
-            rememberComposerDraftSelection(
-              draftKey,
-              getComposerDraftSnapshot(draftKey).text,
-              selection,
-            );
+        onSelectionChange={(shown) => {
+          const selection = wholeSelection(shown);
+          if (draftKey) rememberComposerDraftSelection(draftKey, currentText(), selection);
           props.onSelectionChange?.(selection);
         }}
       />
@@ -386,6 +457,10 @@ export function ComposerEditor({
           onOpenThread={(thread) => {
             setOpened(null);
             openThreadLink(thread);
+          }}
+          onOpenProject={(project) => {
+            setOpened(null);
+            openMentionedProject(project);
           }}
           environmentId={environmentId ?? draft.project?.environmentId}
           projectId={draft.project?.projectId}

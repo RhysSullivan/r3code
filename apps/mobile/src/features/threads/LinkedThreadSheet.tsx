@@ -1,3 +1,4 @@
+import { selectCaptainConversation } from "@t3tools/client-runtime/state/captain";
 import {
   StackActions,
   useIsFocused,
@@ -7,6 +8,7 @@ import {
 import {
   isLinkedThreadWorking,
   linkedThreadFailure,
+  linkedThreadReport,
   type LinkedThreadFailure,
   type LinkedThreadTarget,
 } from "@t3tools/client-runtime/linked-thread";
@@ -259,6 +261,24 @@ function LinkedThreadComposer(props: {
   );
 }
 
+/** The report of a task whose thread cannot be read, as the environment that sent it kept it. */
+function KeptReport(props: { readonly report: string; readonly via: string }) {
+  const gt = useGT();
+  const m = useMessages();
+  const styles = useMarkdownPreviewStyles();
+  return (
+    <View className="gap-2">
+      <Text className="text-xs text-foreground-muted">
+        {gt`The report ${{ via: props.via }} received`}
+      </Text>
+      <SelectableMarkdownText
+        markdown={markdownWithCodexArtifactTemplateNames(props.report, m)}
+        textStyle={styles.nativeTextStyle}
+      />
+    </View>
+  );
+}
+
 const subscribeAppState = (onChange: () => void) => {
   const subscription = AppState.addEventListener("change", onChange);
   return () => subscription.remove();
@@ -295,17 +315,21 @@ export function LinkedThreadView(props: {
   const projection = view?.thread.projection ?? null;
   const label = target.label;
   const failure = error === null ? null : linkedThreadFailure(error, { via, label }, m);
+  const report = linkedThreadReport(error);
   const [feedCache] = useState(() => createThreadFeedCache());
   const feed =
     projection === null
       ? []
-      : buildThreadFeed(projection.visibleTurnItems, {
-          attempts: projection.attempts,
-          nodes: projection.nodes,
-          cache: feedCache,
-          resolve: m,
-          locale,
-        });
+      : buildThreadFeed(
+          selectCaptainConversation(projection.visibleTurnItems, projection.thread.captain),
+          {
+            attempts: projection.attempts,
+            nodes: projection.nodes,
+            cache: feedCache,
+            resolve: m,
+            locale,
+          },
+        );
   const scroll = useRef<React.ComponentRef<typeof ScrollView>>(null);
   // Follows new items only while the reader is already at the end.
   const atEnd = useRef(true);
@@ -565,7 +589,10 @@ export function LinkedThreadView(props: {
                 </Text>
               </View>
             ) : (
-              <FailureCard failure={failure} stale={false} onRetry={retry} />
+              <>
+                <FailureCard failure={failure} stale={false} onRetry={retry} />
+                {report === null ? null : <KeptReport report={report} via={via} />}
+              </>
             )
           ) : (
             <>

@@ -106,8 +106,7 @@ internal class ActivityPresentation(data: Map<String, String>, private val activ
     hero == null -> data["activity_title"]?.takeIf { it.isNotBlank() }?.take(120)
       ?: "Agent activity"
     rows.size == 1 -> hero.title
-    attentionCount == 1 -> "1 needs you"
-    attentionCount > 1 -> "$attentionCount need you"
+    attentionCount > 0 -> "$attentionCount waiting for you"
     activeCount > 0 && failedCount > 0 -> "$failedCount failed"
     activeCount > 0 -> "$activeCount working"
     failedCount > 0 -> "Finished, $failedCount failed"

@@ -1,4 +1,5 @@
 import { refSearchMatches, sanitizeNewRefName } from "@t3tools/shared/git";
+import { newWorktreeBase } from "@t3tools/client-runtime/project-chat";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { changeRequestTermKind } from "../../lib/changeRequestTerm";
 import { resolveSendEnvMode } from "@t3tools/shared/projectSettings";
@@ -163,11 +164,7 @@ export function fillNewTaskWorkspaceBranch(input: {
   const { selection } = input;
   if (selection.branch !== null) return selection;
   if (selection.mode === "worktree") {
-    // The default may only exist as origin/<default>, so search remote refs too.
-    const base =
-      input.branches.find((branch) => branch.isDefault) ??
-      input.branches.find((branch) => !branch.isRemote && branch.current) ??
-      null;
+    const base = newWorktreeBase(input.branches);
     return input.worktreeDefaultSettled && base
       ? { ...selection, branch: base.name, worktreePath: null }
       : selection;

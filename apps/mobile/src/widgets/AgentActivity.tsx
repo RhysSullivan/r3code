@@ -260,16 +260,18 @@ function AgentActivity(
     );
   };
 
-  // Image views only honor `resizable` directly (frame/foregroundStyle are
-  // dropped), so we size it via a container frame the resizable image fills and
-  // tint it through the container's foreground style, which the template image
-  // inherits.
+  // Text, because the logo inside the native app is upstream's.
   const renderLogo = (height: number, color: Foreground, modifiers: typeof linkModifiers = []) => (
-    <HStack
-      modifiers={[frame({ width: height * 1.5, height }), foregroundStyle(color), ...modifiers]}
+    <Text
+      modifiers={[
+        font({ weight: "bold", size: height }),
+        foregroundStyle(color),
+        lineLimit(1),
+        ...modifiers,
+      ]}
     >
-      <Image assetName="T3Mark" modifiers={[resizable()]} />
-    </HStack>
+      R3
+    </Text>
   );
 
   return {

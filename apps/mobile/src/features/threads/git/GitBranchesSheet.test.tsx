@@ -27,6 +27,7 @@ vi.mock("@react-navigation/native", () => ({
   }),
 }));
 vi.mock("../../../components/ui/SheetHeader", () => ({ SheetHeader: () => null }));
+vi.mock("../../../lib/useLoadNearby", () => ({ NearbyEnd: () => null, useLoadNearby: () => ({}) }));
 vi.mock("../../../components/ui/FitSheet", () => ({
   FitSheet: ({ children }: { children: ReactNode }) => children,
 }));

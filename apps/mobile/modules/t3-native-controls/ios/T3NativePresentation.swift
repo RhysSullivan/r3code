@@ -1,5 +1,6 @@
 import ExpoModulesCore
 import UIKit
+import UniformTypeIdentifiers
 
 final class T3PresentationSources {
   private class Entry {
@@ -34,6 +35,17 @@ final class T3PresentationSources {
 
 final class T3PresentationSourceView: ExpoView {
   weak var sources: T3PresentationSources?
+  private let mediaDrag = T3MediaDrag()
+  var dragMedia: [String: String]? {
+    didSet {
+      mediaDrag.source = { [weak self] in
+        guard let media = self?.dragMedia, let uri = media["uri"], let url = URL(string: uri),
+          let name = media["name"], let mime = media["mimeType"] else { return nil }
+        return T3MediaDrag.provider(url: url, name: name, mime: mime)
+      }
+      mediaDrag.attach(to: dragMedia == nil ? nil : self)
+    }
+  }
   var identifier = "" {
     didSet {
       sources?.remove(self, identifier: oldValue)
@@ -128,4 +140,58 @@ func presentFileShare(
     activity.modalPresentationStyle = .automatic
   }
   presenter.present(activity, animated: true)
+}
+
+/// Offer only the original media bytes. The source URL can contain a private access token.
+final class T3MediaDrag: NSObject, UIDragInteractionDelegate {
+  var source: (() -> NSItemProvider?)?
+  private lazy var interaction = UIDragInteraction(delegate: self)
+
+  func attach(to view: UIView?) {
+    guard interaction.view !== view else { return }
+    interaction.view?.removeInteraction(interaction)
+    interaction.isEnabled = true
+    view?.addInteraction(interaction)
+  }
+
+  func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: UIDragSession) -> [UIDragItem] {
+    guard let provider = source?() else { return [] }
+    return [UIDragItem(itemProvider: provider)]
+  }
+
+  static func provider(url: URL, name: String, mime: String) -> NSItemProvider? {
+    guard ["file", "data", "http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+    let filename = (name as NSString).lastPathComponent as NSString
+    let namedType = UTType(filenameExtension: filename.pathExtension)
+    let inlineType = url.scheme == "data" ? url.absoluteString.prefix(80).dropFirst(5).prefix { $0 != ";" && $0 != "," } : nil
+    let types = [
+      mime.hasSuffix("/*") ? nil : UTType(mimeType: mime), namedType,
+      inlineType.flatMap { UTType(mimeType: String($0)) }, UTType(filenameExtension: url.pathExtension),
+    ]
+    let type = types.compactMap { $0 }.first { $0.conforms(to: .movie) || $0.conforms(to: .image) }
+      ?? (mime == "image/*" ? .image : mime == "video/*" ? .movie : nil)
+    guard let type else { return nil }
+    let stem = filename.deletingPathExtension
+    let ext = namedType == type ? filename.pathExtension : type.preferredFilenameExtension ?? ""
+    let title = (stem.isEmpty ? "Media" : stem) + (ext.isEmpty ? "" : "." + ext)
+    let provider = NSItemProvider()
+    provider.suggestedName = title
+    provider.registerFileRepresentation(forTypeIdentifier: type.identifier, fileOptions: [], visibility: .all) { complete in
+      let progress = Progress(totalUnitCount: 1)
+      let task = Task {
+        do {
+          let file = try await T3NativeFilePresentation.prepareFile(url: url, title: title)
+          defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+          try Task.checkCancellation()
+          complete(file, false, nil)
+          progress.completedUnitCount = 1
+        } catch {
+          complete(nil, false, URLError(Task.isCancelled ? .cancelled : .cannotLoadFromNetwork))
+        }
+      }
+      progress.cancellationHandler = { task.cancel() }
+      return progress
+    }
+    return provider
+  }
 }

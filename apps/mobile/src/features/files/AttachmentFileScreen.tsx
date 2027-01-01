@@ -2,10 +2,8 @@ import { htmlRenderCitation } from "@t3tools/client-runtime/html-render-citation
 import * as Dialog from "../../components/ui/Dialog";
 import { useNavigation, type StaticScreenProps } from "@react-navigation/native";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import {
-  clampFileAttachmentUploadBytes,
-  formatAttachmentSize,
-} from "@t3tools/client-runtime/state/attachments";
+import { formatAttachmentSize } from "@t3tools/client-runtime/state/attachments";
+import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import { msg, useGT, useMessages } from "gt-react-native";
 import { useRef, useState } from "react";
@@ -32,6 +30,7 @@ import {
   useQueuedRunEdit,
   useQueuedRunEditSaving,
 } from "../../state/queued-run-edit";
+import { useShownDraftKey } from "../../state/open-reply";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useAppearancePreferences } from "../settings/appearance/AppearancePreferencesProvider";
 import { isZipFile, ZipArchiveView } from "./ZipArchiveView";
@@ -66,7 +65,8 @@ export function AttachmentFileScreen(props: AttachmentFileScreenProps) {
   const threadKey = environmentId && threadId ? scopedThreadKey(environmentId, threadId) : null;
   const saving = useQueuedRunEditSaving(threadKey);
   const edit = useQueuedRunEdit(threadKey);
-  const citeDraft = threadKey && edit ? queuedEditDraftKey(threadKey, edit.runId) : threadKey;
+  const shownKey = useShownDraftKey(threadKey);
+  const citeDraft = threadKey && edit ? queuedEditDraftKey(threadKey, edit.runId) : shownKey;
   const sizeBytes = Number.parseInt(params.sizeBytes, 10) || 0;
   const draftKey = params.draftKey ?? null;
   const draft = useComposerDraft(draftKey);
@@ -262,7 +262,11 @@ export function AttachmentFileScreen(props: AttachmentFileScreenProps) {
         draftKey={threadKey ?? draftKey}
         maxAttachmentBytes={
           capabilities?.attachmentUploads && capabilities.fileAttachments
-            ? clampFileAttachmentUploadBytes(capabilities.fileAttachments.maxUploadBytes)
+            ? // The archive's entries are unpacked in memory, so they keep the usual cap.
+              Math.min(
+                capabilities.fileAttachments.maxUploadBytes,
+                PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+              )
             : undefined
         }
         onSave={() => void share()}

@@ -60,7 +60,7 @@ import { ListSection } from "../../components/ui/ListSection";
 import { Sheet } from "../../components/ui/Sheet";
 import type { SheetPage } from "../../components/ui/Sheet.types";
 import { type SheetFormHandle, SheetFormScrollView } from "../../components/ui/SheetFormScrollView";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { appAtomRegistry } from "../../state/atom-registry";
 import { uuidv4 } from "../../lib/uuid";
 import { serverEnvironment } from "../../state/server";
@@ -647,7 +647,7 @@ function ProviderDetails(props: {
           <ListActionRow
             icon="globe"
             label={gt`About ${{ name: view.title }}`}
-            onPress={() => void tryOpenExternalUrl(agentUrl, "external-link")}
+            onPress={() => void openExternalLink(agentUrl, "external-link")}
           />
         </ListSection>
       )}
@@ -657,7 +657,7 @@ function ProviderDetails(props: {
             icon="globe"
             label={gt`More info`}
             description={gt`We do not recommend managing multiple ${{ provider }} accounts in T3 Code.`}
-            onPress={() => void tryOpenExternalUrl(MULTIPLE_ACCOUNTS_FAQ_URL, "external-link")}
+            onPress={() => void openExternalLink(MULTIPLE_ACCOUNTS_FAQ_URL, "external-link")}
           />
         </ListSection>
       ) : null}

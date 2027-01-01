@@ -1,6 +1,6 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import * as Dialog from "../../components/ui/Dialog";
-import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import { useAtomValue } from "@effect/atom-react";
 import {
   executeAtomQuery,
   settlePromise,
@@ -11,8 +11,8 @@ import type { PullRequestAction } from "@t3tools/contracts/pullRequest";
 import * as Atom from "effect/reactivity/Atom";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useGT, useMessages, select as gtSelect } from "gt-react-native";
-import { use, useRef, useState } from "react";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { useRef, useState } from "react";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import type { MenuProps } from "../../components/ui/Menu.types";
 import { composerPullRequests } from "../../state/pull-requests";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -25,6 +25,7 @@ import { copyPullRequestLink, sharePullRequestLink } from "./pullRequestLink";
 import { pullRequestTarget } from "./usePullRequestDiff";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";
 import { useOpenWorkspaceDetail } from "../layout/useOpenWorkspaceDetail";
+import { useSourceRegistry } from "../../native/useSourceRegistry";
 
 // Keyed by the ids' text: the caller rebuilds the id array on every environment update, and a new
 // atom per array hands back a new Set, re-rendering the whole list.
@@ -42,7 +43,7 @@ export function usePullRequestListActions(
     patch: Partial<EnvironmentPullRequestListEntry>,
   ) => void,
 ) {
-  const registry = use(RegistryContext);
+  const registry = useSourceRegistry();
   const gt = useGT();
   const m = useMessages();
   const selectDetail = useSelectWorkspaceDetail();
@@ -159,7 +160,7 @@ export function usePullRequestListActions(
       return;
     }
     if (action === "provider") {
-      void tryOpenExternalUrl(entry.url, "pull-request");
+      void openExternalLink(entry.url, "pull-request");
       return;
     }
     if (action === "share") {

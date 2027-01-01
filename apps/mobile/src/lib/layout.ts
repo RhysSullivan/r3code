@@ -85,6 +85,9 @@ export interface Layout {
   readonly shellPadding: number;
 }
 
+/** Over the page, the sidebar makes way for what the user picks in it. Beside it, it stays. */
+export const sidebarClosesOnPick = (layout: Layout) => layout.variant === "medium";
+
 /** The iOS split's preferred sidebar column width, which the tab bar over a page also takes. */
 export function nativeSidebarColumnWidth(layout: Layout) {
   return (layout.listPaneWidth ?? 320) + (layout.listPaneGap ?? 0) / 2;
@@ -235,6 +238,7 @@ export function deriveWorkspacePaneLayout(input: {
   readonly auxiliaryPanePreferredWidth?: number;
   /** The native inspector column's width; UIKit lays it out, not this layout. */
   readonly nativeInspectorWidth?: number;
+  readonly readsNarrow?: boolean;
 }): WorkspacePaneLayout {
   const viewportWidth = Math.max(0, input.viewportWidth);
   const floats = input.primarySidebarFloats ?? input.layout.variant === "medium";
@@ -248,6 +252,7 @@ export function deriveWorkspacePaneLayout(input: {
     layout: input.layout,
     viewportWidth,
     preferredWidth: input.auxiliaryPanePreferredWidth,
+    readsNarrow: input.readsNarrow ?? false,
   });
   const auxiliaryPaneVisible = fileInspector.supported && input.auxiliaryPanePreferredVisible;
   const inspectorWidth = input.nativeWorkspace
@@ -297,20 +302,28 @@ export function nativeInspectorColumnWidth(input: {
   return Math.max(260, Math.min(maxWidth, viewportWidth * input.fraction));
 }
 
+/** The inspector's share of the workspace until the user resizes it. */
+export const inspectorFraction = (viewportWidth: number) =>
+  viewportWidth < FILE_INSPECTOR_MIN_VIEWPORT_WIDTH ? 0.44 : 0.4;
+
 export function deriveFileInspectorPaneLayout(input: {
   readonly layout: Layout;
   readonly viewportWidth: number;
   readonly preferredWidth?: number;
+  /** A list of short lines, which leaves a chat room beside it on an unfolded phone held upright. */
+  readonly readsNarrow?: boolean;
 }): FileInspectorPaneLayout {
   const viewportWidth = Math.max(0, input.viewportWidth);
   const supported =
-    input.layout.usesSplitView && viewportWidth >= FILE_INSPECTOR_MIN_VIEWPORT_WIDTH;
+    input.layout.usesSplitView &&
+    viewportWidth >=
+      (input.readsNarrow === true ? MEDIUM_LAYOUT_MIN_WIDTH : FILE_INSPECTOR_MIN_VIEWPORT_WIDTH);
 
   return {
     supported,
     width: supported
       ? constrainAuxiliaryPaneWidth({
-          preferredWidth: input.preferredWidth ?? viewportWidth * 0.4,
+          preferredWidth: input.preferredWidth ?? viewportWidth * inspectorFraction(viewportWidth),
           viewportWidth,
         })
       : null,

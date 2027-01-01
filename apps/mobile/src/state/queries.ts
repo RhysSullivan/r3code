@@ -52,10 +52,6 @@ import { useEnvironmentQuery } from "./query";
 import { msg, useMessages } from "gt-react-native";
 import { vcsEnvironment } from "./vcs";
 import { composerPullRequests } from "./pull-requests";
-import {
-  buildCheckpointDiffTargets,
-  type CheckpointDiffTarget,
-} from "@t3tools/client-runtime/state/threads";
 import { normalizeComposerPathSearchQuery } from "./queryTargets";
 
 const COMPOSER_PATH_SEARCH_DEBOUNCE_MS = 200;
@@ -549,19 +545,6 @@ export function useComposerPathSearch(target: ComposerPathSearchTarget) {
       (hasTarget && (fileAccess.isPending || result.isPending)),
     refresh: result.refresh,
   };
-}
-
-export function useCheckpointDiff(target: CheckpointDiffTarget) {
-  const targets = buildCheckpointDiffTargets(target);
-  const fullThread = useEnvironmentQuery(
-    targets.fullThread === null
-      ? null
-      : orchestrationEnvironment.fullThreadDiff(targets.fullThread),
-  );
-  const turn = useEnvironmentQuery(
-    targets.turn === null ? null : orchestrationEnvironment.turnDiff(targets.turn),
-  );
-  return targets.fullThread === null ? turn : fullThread;
 }
 
 export function useTurnItemDetail(

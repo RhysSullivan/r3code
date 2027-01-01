@@ -1,6 +1,8 @@
+import {
+  directAlertsShown,
+  extractAgentNotificationDeepLink,
+} from "@t3tools/client-runtime/push/notification-payload";
 import type { Notification, NotificationBehavior } from "expo-notifications";
-
-import { extractAgentNotificationDeepLink } from "./notificationPayload";
 
 const SHOW: NotificationBehavior = {
   shouldShowBanner: true,
@@ -16,13 +18,16 @@ const SUPPRESS: NotificationBehavior = {
   shouldSetBadge: false,
 };
 
+const isDirectAlert = (notification: Notification) => directAlertsShown([notification]).length > 0;
+
 export function foregroundNotificationBehavior(
   notification: Notification,
   deepLinkOnScreen: string | null,
 ): NotificationBehavior {
   const target = extractAgentNotificationDeepLink({ notification });
   if (target !== null && target === deepLinkOnScreen) {
-    return SUPPRESS;
+    // The chat is open, but the message may be out of view. It leaves the list once it was seen.
+    return isDirectAlert(notification) ? { ...SUPPRESS, shouldShowList: true } : SUPPRESS;
   }
   return SHOW;
 }

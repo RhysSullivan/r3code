@@ -317,8 +317,14 @@ installCommitHook();
 Object.assign(globalThis, {
   __t3Behavior: {
     open(url: string) {
-      const { Linking } = require("react-native") as typeof import("react-native");
-      void Linking.openURL(url);
+      if (/^t3code-dev:/i.test(url)) {
+        const { Linking } = require("react-native") as typeof import("react-native");
+        void Linking.openURL(url);
+        return true;
+      }
+      const { openExternalLink } =
+        require("../../lib/openExternalUrl") as typeof import("../../lib/openExternalUrl");
+      void openExternalLink(url);
       return true;
     },
     /** Restarts the JS app; deferred so the inspector call can reply first. */

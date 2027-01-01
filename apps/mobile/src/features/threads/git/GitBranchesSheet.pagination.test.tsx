@@ -14,7 +14,7 @@ type PressProps = { label: string; disabled?: boolean; onPress: () => void };
 const harness = vi.hoisted(() => ({
   cwd: "",
   rows: new Map<string, PressProps>(),
-  buttons: new Map<string, PressProps>(),
+  nearby: { page: null as string | null, load: () => {} },
   checkouts: [] as string[],
   pages: new Map<string, unknown>(),
   footer: undefined as string | undefined,
@@ -23,7 +23,7 @@ const harness = vi.hoisted(() => ({
   failures: (_input: VcsListRefsInput): Error | null => null,
 }));
 
-// Holds a row or button for as long as it is mounted, with its latest props: React skips a child
+// Holds a row for as long as it is mounted, with its latest props: React skips a child
 // whose props did not change, so recording on each call would miss what is still on screen.
 function useMounted(mounted: Map<string, PressProps>, props: PressProps) {
   useLayoutEffect(() => {
@@ -58,10 +58,12 @@ vi.mock("../../../components/ui/ListChoiceRow", () => ({
     return null;
   },
 }));
-vi.mock("./gitSheetComponents", () => ({
-  SheetActionButton: (props: PressProps) => {
-    useMounted(harness.buttons, props);
-    return null;
+vi.mock("./gitSheetComponents", () => ({ SheetActionButton: () => null }));
+vi.mock("../../../lib/useLoadNearby", () => ({
+  NearbyEnd: () => null,
+  useLoadNearby: (page: string | null, load: () => void) => {
+    harness.nearby = { page, load };
+    return { end: {}, scroll: {} };
   },
 }));
 vi.mock("../../../state/use-thread-selection", () => ({
@@ -158,7 +160,6 @@ function setup() {
   harness.cwd = "/repo";
   harness.pages.clear();
   harness.rows.clear();
-  harness.buttons.clear();
   harness.checkouts = [];
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   const registry = AtomRegistry.make();
@@ -194,9 +195,13 @@ it("reaches local branches past the first page and checks them out", async () =>
   expect(harness.footer).toBeUndefined();
 
   harness.holds = (input) => input.cursor === 100;
-  act(() => harness.buttons.get("Load more")!.onPress());
+  expect(harness.nearby.page).toBe("100");
+  act(() => harness.nearby.load());
   screen.render();
-  expect(harness.buttons.get("Load more")!.disabled).toBe(true);
+  const asked = [...harness.pages.keys()];
+  act(() => harness.nearby.load());
+  screen.render();
+  expect([...harness.pages.keys()]).toEqual(asked);
 
   const [secondPageKey, secondPage] = [...harness.pages].find(
     ([key]) => (JSON.parse(key) as VcsListRefsInput).cursor === 100,
@@ -210,7 +215,7 @@ it("reaches local branches past the first page and checks them out", async () =>
   screen.render();
   expect(harness.rows.size).toBe(105);
   expect([...harness.rows.keys()].some((name) => name.startsWith("origin/"))).toBe(false);
-  expect(harness.buttons.has("Load more")).toBe(false);
+  expect(harness.nearby.page).toBeNull();
   await act(async () => harness.rows.get("feature/branch-104")!.onPress());
   expect(harness.checkouts).toEqual(["feature/branch-104"]);
 });
@@ -218,9 +223,9 @@ it("reaches local branches past the first page and checks them out", async () =>
 it("keeps the loaded branches, shows the error and stops paging when the next page fails", () => {
   harness.failures = (input) => (input.cursor === 100 ? new Error("Page two failed.") : null);
   using sheet = setup();
-  act(() => harness.buttons.get("Load more")!.onPress());
+  act(() => harness.nearby.load());
   sheet.render();
   expect(harness.rows.size).toBe(100);
   expect(harness.footer).toBe("Page two failed.");
-  expect(harness.buttons.has("Load more")).toBe(false);
+  expect(harness.nearby.page).toBeNull();
 });

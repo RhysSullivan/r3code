@@ -1,4 +1,4 @@
-import { T, useGT, useMessages, plural, part } from "gt-react-native";
+import { T, useGT, useMessages } from "gt-react-native";
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { cloudSpeechDisclosure } from "@t3tools/shared/speechCopy";
 import { setCloudSpeechKey } from "@t3tools/client-runtime/voice-input";
@@ -135,9 +135,6 @@ function ModelPicker({
       searchLabel={gt`Search ${{ provider: "OpenRouter" }} models`}
       placeholder={gt`Search transcription models`}
       empty={<T>No transcription model matches.</T>}
-      showAllLabel={(count) =>
-        gt`${plural({ count }, { one: part`Show all ${{ count }} models`, other: part`Show all ${{ count }} models` })}`
-      }
     />
   );
 }

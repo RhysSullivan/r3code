@@ -17,16 +17,21 @@ import {
 } from "../../../native/v5-workspace-context";
 import { useHardwareKeyboardCommand } from "../../keyboard/hardwareKeyboardCommands";
 import { useAdaptiveWorkspaceLayout, useWorkspacePaneState } from "../AdaptiveWorkspaceLayout";
+import { isHomePage } from "./navigation-tab-order";
 import { useWorkspaceTabs } from "./WorkspaceTabsContext";
 import { shouldRestoreNativeSearch } from "./workspace-tabs-state";
-import { useFloatingWorkspaceTabs, useSidebarWorkspaceTabs } from "./useSystemWorkspaceTabBar";
+import {
+  useFloatingWorkspaceTabs,
+  useShowsHomeSidebar,
+  useSidebarWorkspaceTabs,
+} from "./useSystemWorkspaceTabBar";
 import { WorkspaceTabToolbarButtons } from "./WorkspaceSectionToolbar";
 import { useWorkspaceCompose } from "./useWorkspaceCompose";
 import { useRememberThreadSearch } from "../../home/useThreadSearchHistory";
 import { useOpenPullRequestReference } from "../../pull-requests/useOpenPullRequestReference";
 
 const SEARCH_LABELS = {
-  threads: msg("Search threads"),
+  home: msg("Search threads"),
   pullRequests: msg("Search pull requests"),
   issues: msg("Search issues"),
   settings: msg("Search settings"),
@@ -44,7 +49,10 @@ export function WorkspaceToolbar(props: {
   const sidebarTabs = useSidebarWorkspaceTabs();
   const floatingTabs = useFloatingWorkspaceTabs();
   const duoSearch = NATIVE_LIQUID_GLASS_SUPPORTED && isDuoDevice(deviceType);
-  const bottomSearch = duoSearch && sidebarTabs !== "picker";
+  const homeSidebar = useShowsHomeSidebar();
+  // The bottom of the sidebar has its tabs, or its links to the other pages.
+  const topSearch = sidebarTabs === "picker" || (homeSidebar && isDuoDevice(deviceType));
+  const bottomSearch = duoSearch && !topSearch;
   const compose = useWorkspaceCompose();
   // The folded Duo has no tab dock, so compose sits in the list's bar.
   const nativeToolbarCompose =
@@ -60,7 +68,11 @@ export function WorkspaceToolbar(props: {
   const selectedTab = workspace.settingsOpen ? "settings" : workspace.state.selectedTab;
   const tab = workspace.state.tabs[selectedTab];
   const searchLabel = m(
-    SEARCH_LABELS[selectedTab === "usage" || selectedTab === "workflows" ? "threads" : selectedTab],
+    SEARCH_LABELS[
+      isHomePage(selectedTab) || selectedTab === "usage" || selectedTab === "workflows"
+        ? "home"
+        : selectedTab
+    ],
   );
   const { isTabActive: isListTabActive } = workspace;
   // A retained tab slot stays mounted while another is shown.
@@ -77,16 +89,23 @@ export function WorkspaceToolbar(props: {
     workspace.dispatch({
       type: "scroll",
       tab: selectedTab,
-      offset: workspace.getScrollOffset(selectedTab),
+      offset: workspace.getScrollOffset(homeSidebar ? "sidebar" : selectedTab),
     });
     workspace.dispatch({ type: "search", tab: selectedTab });
     if (props.sidebar && !panes.primarySidebarVisible) togglePrimarySidebar();
-  }, [workspace, selectedTab, props.sidebar, panes.primarySidebarVisible, togglePrimarySidebar]);
+  }, [
+    workspace,
+    selectedTab,
+    homeSidebar,
+    props.sidebar,
+    panes.primarySidebarVisible,
+    togglePrimarySidebar,
+  ]);
   const rememberSearch = useRememberThreadSearch();
   const lastNativeQueryRef = useRef(tab.query);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pushes externally selected recent searches into the native UISearchBar
   useEffect(() => {
-    if (selectedTab !== "threads" || tab.query === lastNativeQueryRef.current) return;
+    if (!isHomePage(selectedTab) || tab.query === lastNativeQueryRef.current) return;
     lastNativeQueryRef.current = tab.query;
     searchRef.current?.setText(tab.query);
   }, [selectedTab, tab.query]);
@@ -97,7 +116,7 @@ export function WorkspaceToolbar(props: {
     return true;
   };
   const cancelSearch = () => {
-    if (selectedTab === "threads") rememberSearch(tab.query);
+    if (isHomePage(selectedTab)) rememberSearch(tab.query);
     lastNativeQueryRef.current = "";
     workspace.cancelSearch(selectedTab);
   };
@@ -205,15 +224,13 @@ export function WorkspaceToolbar(props: {
                       : "integratedButton"
                     : "stacked",
                   allowToolbarIntegration:
-                    NATIVE_LIQUID_GLASS_SUPPORTED &&
-                    deviceType !== "phone" &&
-                    sidebarTabs !== "picker",
+                    NATIVE_LIQUID_GLASS_SUPPORTED && deviceType !== "phone" && !topSearch,
                   placeholder: searchLabel,
                   cancelButtonHidden: foldedSearch,
                   onFocus: searchFocused,
                   onBlur: () => workspace.dispatch({ type: "expand", tab: selectedTab }),
                   onSearchButtonPress: () => {
-                    if (selectedTab === "threads") rememberSearch(tab.query);
+                    if (isHomePage(selectedTab)) rememberSearch(tab.query);
                     if (selectedTab === "pullRequests" && openPullRequestReference(tab.query)) {
                       workspace.dispatch({ type: "query", query: "", tab: selectedTab });
                       searchRef.current?.setText("");

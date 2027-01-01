@@ -124,7 +124,7 @@ it("keeps a refresh failure in the source errors and allows healthy pagination",
 
   await act(async () => probe.latest.loadMore());
   expect(probe.latest.continued).toBe(true);
-  expect(probe.latest.hasMore).toBe(false);
+  expect(probe.latest.nextPage).toBeNull();
   expect(probe.latest.loadMoreError).toBeNull();
 });
 
@@ -134,12 +134,12 @@ it("keeps load-more failures retryable", async () => {
   mocks.failPage = true;
   await act(async () => probe.latest.loadMore());
   expect(probe.latest.loadMoreError).toBe("Page failed.");
-  expect(probe.latest.hasMore).toBe(true);
+  expect(probe.latest.nextPage).not.toBeNull();
   expect(probe.latest.continued).toBe(false);
 
   mocks.failPage = false;
   await act(async () => probe.latest.loadMore(true));
   expect(probe.latest.loadMoreError).toBeNull();
-  expect(probe.latest.hasMore).toBe(false);
+  expect(probe.latest.nextPage).toBeNull();
   expect(probe.latest.continued).toBe(true);
 });

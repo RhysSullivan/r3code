@@ -1,10 +1,11 @@
 import { requireNativeModule } from "expo";
 import { getMessages, msg } from "gt-react-native";
+import { readCopiedComposerContext } from "@t3tools/client-runtime/composer-context-paste";
 import { translatableError } from "@t3tools/client-runtime/errors";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  UNLIMITED_FILE_BYTES,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
 } from "@t3tools/contracts/chatAttachment";
 import {
@@ -12,15 +13,8 @@ import {
   COMPOSER_CONTEXT_MAX_RECORDS,
 } from "@t3tools/contracts/composerContext";
 import type { ComposerContextClipboardFragment } from "@t3tools/contracts/composerContextClipboard";
-import {
-  decodeComposerContextClipboardHtml,
-  decodeComposerContextFragment,
-  encodeComposerContextFragment,
-} from "@t3tools/shared/composerContextClipboard";
-import {
-  threadContextsOutsideEnvironment,
-  threadLinkContextReferences,
-} from "@t3tools/shared/composerContextReferences";
+import { encodeComposerContextFragment } from "@t3tools/shared/composerContextClipboard";
+import { threadContextsOutsideEnvironment } from "@t3tools/shared/composerContextReferences";
 import { executeAtomQuery, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import * as Option from "effect/Option";
@@ -36,7 +30,6 @@ import {
   removePersistedComposerAttachmentFile,
   type DraftComposerAttachment,
 } from "./composerImages";
-import { referencedComposerContext, reidentifyComposerContext } from "./composerContext";
 import { uuidv4 } from "./uuid";
 import {
   findLocalComposerClipboardAttachment,
@@ -108,49 +101,29 @@ export async function importComposerContextClipboard(
   sentAttachmentIds: ReadonlySet<string> = new Set(),
 ) {
   const m = await getMessages();
-  const copied =
-    decodeComposerContextFragment(input.fragment) ?? decodeComposerContextClipboardHtml(input.html);
   // A thread link becomes a chip only where this agent can read its machine; others stay links.
-  const threads = threadLinkContextReferences(
-    input.text,
-    copied?.records ?? [],
-    (ref) => appAtomRegistry.get(environmentThreadShells.threadShellAtom(ref))?.title,
-    (record) =>
+  const imported = readCopiedComposerContext(input, {
+    threadTitle: (ref) => appAtomRegistry.get(environmentThreadShells.threadShellAtom(ref))?.title,
+    acceptThreadLink: (record) =>
       destinationEnvironmentId === undefined ||
       record.environmentId === destinationEnvironmentId ||
       linkedEnvironments.has(record.environmentId)
         ? record.contextId
         : undefined,
-  );
-  const source =
-    copied?.source ??
-    (threads.records[0] ? { environmentId: threads.records[0].environmentId } : null);
-  if (!source) return null;
-  const fragment = {
-    source,
-    records: [
-      ...(copied?.records ?? []).filter((record) =>
-        threads.records.every((thread) => thread.contextId !== record.contextId),
-      ),
-      ...threads.records,
-    ],
-  };
-  const selected = referencedComposerContext(threads.text, {
-    version: 1,
-    records: fragment.records,
+    createId: uuidv4,
   });
-  const imported = reidentifyComposerContext(threads.text, selected?.records ?? [], uuidv4);
+  if (!imported) return null;
   const skippedThreads =
     destinationEnvironmentId === undefined
       ? []
       : threadContextsOutsideEnvironment({
           text: imported.text,
-          records: imported.context.records,
+          records: imported.records,
           environmentId: destinationEnvironmentId,
           linkedEnvironments,
         });
   const skippedIds = new Set(skippedThreads.map((record) => record.contextId));
-  const retained = imported.context.records.filter((record) => !skippedIds.has(record.contextId));
+  const retained = imported.records.filter((record) => !skippedIds.has(record.contextId));
   if (existingContextCount + retained.length > COMPOSER_CONTEXT_MAX_RECORDS)
     throw new Error(m(msg("Remove some context items from the draft before pasting more.")));
   const attachments: DraftComposerAttachment[] = [];
@@ -161,7 +134,7 @@ export async function importComposerContextClipboard(
       checkAborted(signal);
       if (
         !("attachmentId" in record) ||
-        (fragment.source.environmentId === destinationEnvironmentId &&
+        (imported.environmentId === destinationEnvironmentId &&
           sentAttachmentIds.has(record.attachmentId))
       ) {
         records.push(record);
@@ -170,7 +143,7 @@ export async function importComposerContextClipboard(
       try {
         if (existingCount + attachments.length >= PROVIDER_SEND_TURN_MAX_ATTACHMENTS)
           throw new Error(m(msg("Attachment limit reached")));
-        const file = await importAttachment(record, fragment.source.environmentId, signal);
+        const file = await importAttachment(record, imported.environmentId, signal);
         attachments.push(file);
         records.push({ ...record, attachmentId: file.id });
       } catch (error) {
@@ -274,9 +247,7 @@ async function persistImportedAttachment(
   const fileUri = await persistComposerAttachmentFile(
     uri,
     record.name,
-    record.kind === "image"
-      ? PROVIDER_SEND_TURN_MAX_IMAGE_BYTES
-      : PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+    record.kind === "image" ? PROVIDER_SEND_TURN_MAX_IMAGE_BYTES : UNLIMITED_FILE_BYTES,
   );
   if (signal.aborted) {
     await removePersistedComposerAttachmentFile(fileUri);

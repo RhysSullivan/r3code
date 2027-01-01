@@ -119,7 +119,7 @@ export function useReviewCacheForThread(input: {
   };
 }
 
-/** Opens the thread's review on a section, as a file link's Open diff does before navigating. */
+/** Opens the thread's review on a section, as a repository's Review changes does before navigating. */
 export function setReviewSelectedSectionIdForThread(
   ref: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId },
   sectionId: string,

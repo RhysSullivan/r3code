@@ -8,8 +8,7 @@ import { useWorkspacePaneState } from "../adaptive-workspace-context";
 import { WorkspaceEmptyDetail } from "../WorkspaceEmptyDetail";
 
 /**
- * The thread list's route in split view, where the list is the sidebar beside it: an empty
- * detail. iOS clears the list's bar and keeps only New task.
+ * The all-threads page beside the sidebar when no conversation is selected.
  */
 export function WorkspaceListEmptyDetail(props: {
   readonly hasConnections: boolean;
@@ -43,7 +42,7 @@ export function WorkspaceListEmptyDetail(props: {
           Platform.OS === "android" && !props.hasConnections ? props.onAddConnection : undefined
         }
         onStartNewTask={
-          Platform.OS === "android" && panes.primarySidebarVisible
+          Platform.OS !== "android" || panes.primarySidebarVisible
             ? undefined
             : props.onStartNewTask
         }

@@ -28,6 +28,8 @@ export function newTaskFlowKey(route: {
 
 export interface NewTaskFlowState {
   readonly environmentId: EnvironmentId | null;
+  /** The draft's machine is settled: the user picked it by hand, or reopened a saved draft. */
+  readonly environmentPicked: boolean;
   readonly projectKey: string | null;
   readonly draftKey: string | null;
   readonly submitting: boolean;
@@ -36,6 +38,7 @@ export interface NewTaskFlowState {
 
 export const INITIAL_NEW_TASK_FLOW_STATE: NewTaskFlowState = {
   environmentId: null,
+  environmentPicked: false,
   projectKey: null,
   draftKey: null,
   submitting: false,
@@ -122,6 +125,7 @@ export function resolveRouteDraft(input: {
     flow: {
       ...input.flow,
       environmentId: stamp.environmentId,
+      environmentPicked: true,
       projectKey: scopedProjectKey(stamp.environmentId, stamp.projectId),
       draftKey: routeDraftId,
     },

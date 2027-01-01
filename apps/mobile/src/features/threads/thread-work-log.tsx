@@ -73,7 +73,11 @@ import { commandNotificationLabel } from "@t3tools/shared/toolActivity";
 import { toolActivityFaviconUrl } from "@t3tools/shared/favicon";
 import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
 import { useMarkdownCodeHighlight } from "./markdownCodeHighlightState";
-import { highlightCommand, type HighlightedLines, withTokenStarts } from "../../lib/highlights";
+import {
+  type HighlightedLines,
+  withTokenStarts,
+} from "@t3tools/client-runtime/work-log/code-highlighter";
+import { highlightCommand } from "../../lib/highlights";
 import {
   commandHighlightLanguage,
   withVisibleControlCharacters,
@@ -84,7 +88,7 @@ import { T3Wordmark } from "../../components/T3Wordmark";
 import { BrowserAppIcon } from "./BrowserAppIcon";
 import { useAppActive, useReduceMotionEnabled } from "../../lib/appState";
 import { cn } from "../../lib/cn";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { THREAD_WORK_ROW_MIN_HEIGHT, type deriveThreadWorkLogSizing } from "../../lib/layout";
 import {
   formatItemFullDetail,
@@ -106,7 +110,7 @@ import { useTurnItemDetail } from "../../state/queries";
 import {
   resolveThreadWorkGroupInitialScroll,
   type ThreadWorkGroupScrollPosition,
-} from "./thread-feed-scroll-position";
+} from "@t3tools/client-runtime/thread-viewport";
 import {
   resolveWorkEntryToolPresentation,
   toolGroupAction,
@@ -1342,7 +1346,7 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
             label={gt`Verify Google account`}
             size="compact"
             tone="secondary"
-            onPress={() => void tryOpenExternalUrl(verificationUrl, "provider-auth")}
+            onPress={() => void openExternalLink(verificationUrl, "provider-auth")}
           />
         </View>
       </View>

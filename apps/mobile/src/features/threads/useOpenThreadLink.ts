@@ -1,19 +1,20 @@
-import { RegistryContext } from "@effect/atom-react";
-import { resolveLinkedThreadOpen } from "@t3tools/client-runtime/linked-thread";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import { useContext } from "react";
+import { useGT } from "gt-react-native";
 
 import { useLinkedEnvironmentNameReader } from "../../state/peerLinks";
 import { environmentPresentations } from "../../state/presentation";
+import { threadLinkOpensReadOnly } from "./threadLinkOpen";
 import { useOpenLinkedThread, useOpenLinkedThreadRead } from "./useOpenLinkedThread";
+import { useSourceRegistry } from "../../native/useSourceRegistry";
 
 /**
  * Opens a thread that a link or chip in `viaEnvironmentId` points at: in place when this app is
  * connected to its environment, else read-only through `viaEnvironmentId`'s link to it.
  */
 export function useOpenThreadLink(viaEnvironmentId: EnvironmentId | null) {
-  const registry = useContext(RegistryContext);
+  const gt = useGT();
+  const registry = useSourceRegistry();
   const openThread = useOpenLinkedThread();
   const openLinkedRead = useOpenLinkedThreadRead();
   const linkedName = useLinkedEnvironmentNameReader(viaEnvironmentId);
@@ -22,15 +23,14 @@ export function useOpenThreadLink(viaEnvironmentId: EnvironmentId | null) {
     const own = registry.get(environmentPresentations.presentationAtom(thread.environmentId));
     if (
       viaEnvironmentId !== null &&
-      label !== undefined &&
-      resolveLinkedThreadOpen({
+      threadLinkOpensReadOnly({
         environmentId: thread.environmentId,
         viaEnvironmentId,
-        own: own ? { connected: own.connection.phase === "connected" } : undefined,
-        linked: true,
-      }) === "linked"
+        linkedName: label,
+        own,
+      })
     ) {
-      openLinkedRead(thread, { viaEnvironmentId, label }, title);
+      openLinkedRead(thread, { viaEnvironmentId, label: label ?? gt`a linked environment` }, title);
       return;
     }
     openThread({

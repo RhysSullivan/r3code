@@ -15,6 +15,7 @@ import { AppState, Dimensions, Platform } from "react-native";
 import { appState } from "./connection/background-activity";
 import { environmentCatalog } from "./connection/catalog";
 import { expectHomeShells, readHomeShells } from "./connection/environment-cache-store";
+import { workspaceLaunchThread } from "./features/layout/workspace/navigation-tab-order";
 import { prewarmDpopProofKeyPair } from "./features/cloud/dpop";
 import { relaySessionRestore } from "./features/cloud/relaySessionRestore";
 import { savedLanguageLocales } from "./i18n/savedLanguage";
@@ -79,7 +80,7 @@ function startRememberedThreadPreopen(): () => void {
       stop();
       return;
     }
-    const thread = prefsResult.value.workspaceSelections?.threads;
+    const thread = workspaceLaunchThread(prefsResult.value);
     if (!thread) {
       stop();
       return;

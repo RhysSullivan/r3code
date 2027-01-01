@@ -1,10 +1,7 @@
-import { managedRuntimeModeDenial } from "@t3tools/client-runtime/contract-labels";
-import {
-  clampManagedRuntimeMode,
-  type ManagedPolicySummary,
-} from "@t3tools/contracts/managedPolicy";
+import { managedRuntimeModeNotice } from "@t3tools/client-runtime/thread-notices";
+import type { ManagedPolicySummary } from "@t3tools/contracts/managedPolicy";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
-import { useGT, useMessages } from "gt-react-native";
+import { useMessages } from "gt-react-native";
 import { View } from "react-native";
 
 import { AppText } from "../../components/ui/AppText";
@@ -25,28 +22,27 @@ export function ManagedRuntimeModeNotice(props: {
   readonly supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined;
   readonly policy: ManagedPolicySummary | undefined;
 }) {
-  const gt = useGT();
   const messages = useMessages();
   const draftSettings = useComposerDraftSettings(props.threadKey);
-  const runtimeMode = draftSettings.runtimeMode ?? props.threadRuntimeMode;
-  const denial = managedRuntimeModeDenial(props.policy, runtimeMode, messages);
-  if (denial === undefined) return null;
-  const choices = runtimeModeChoicesForSupportedModes(props.supportedRuntimeModes);
-  const target = clampManagedRuntimeMode(
-    props.policy,
-    runtimeMode,
-    choices.map((choice) => choice.mode),
+  const notice = managedRuntimeModeNotice(
+    {
+      policy: props.policy,
+      runtimeMode: draftSettings.runtimeMode ?? props.threadRuntimeMode,
+      choices: runtimeModeChoicesForSupportedModes(props.supportedRuntimeModes),
+    },
+    messages,
   );
-  const targetLabel = choices.find((choice) => choice.mode === target)?.label;
+  if (notice === null) return null;
+  const { fix, text } = notice;
   return (
     <View className="gap-2 px-4 pb-3">
       <AppText textRole="footnote" className="text-foreground-muted">
-        {gt`${{ denial }} Switch this thread's mode to continue.`}
+        {text}
       </AppText>
-      {target === undefined || targetLabel === undefined ? null : (
+      {fix === null ? null : (
         <Button
-          label={gt`Switch to ${{ mode: messages(targetLabel) }}`}
-          onPress={() => updateComposerDraftSettings(props.threadKey, { runtimeMode: target })}
+          label={fix.label}
+          onPress={() => updateComposerDraftSettings(props.threadKey, { runtimeMode: fix.mode })}
         />
       )}
     </View>

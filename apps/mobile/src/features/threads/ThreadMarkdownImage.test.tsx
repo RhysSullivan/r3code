@@ -88,7 +88,9 @@ vi.mock("react-native-svg", () => ({ parse: vi.fn(), SvgAst: () => null }));
 vi.mock("react-native-svg/css", () => vi.importActual("react-native-svg/src/css/css.tsx"));
 vi.mock("../../components/ui/AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
 vi.mock("../../components/ui/AppText", () => ({
-  AppText: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
+  AppText: (props: { children?: ReactNode; "aria-hidden"?: boolean }) => (
+    <span aria-hidden={props["aria-hidden"]}>{props.children}</span>
+  ),
 }));
 vi.mock("../../components/MediaActionsMenu", () => ({ MediaActionsMenu: harness.Passthrough }));
 vi.mock("../../components/ui/NativePresentation", () => ({
@@ -105,6 +107,7 @@ import { parse, type JsxAST, type XmlAST } from "react-native-svg";
 import { FilePreviewGallery } from "../../components/ui/FilePreviewGallery";
 import { filePreviewSourceIdentifier } from "../../lib/filePreviewGallery";
 import { useImageAssetUrlState } from "../../state/assets";
+import { MarkdownMediaRow } from "./MarkdownMediaRow";
 import {
   MarkdownImageAvailableWidthContext,
   ThreadMarkdownImage,
@@ -142,6 +145,52 @@ it("keeps the frame size when the same image reports a different decoded width",
 
     await act(async () => harness.loadImage({ source: { width: 969, height: 567 } }));
     expect(frameSize()).toEqual(first);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it("writes each picture's label once, and leaves it to the picture to be read out", async () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const picture = (image: { readonly href: string; readonly alt: string | null }) => (
+    <ThreadMarkdownImageView
+      uri={image.href}
+      sourceKey={image.href}
+      unavailable={false}
+      alt={image.alt}
+      onPressPreview={() => {}}
+    />
+  );
+  const captions = () =>
+    [...container.querySelectorAll("span")]
+      .filter((element) => element.textContent !== "Loading image…")
+      .map((element) => [element.textContent, element.getAttribute("aria-hidden")]);
+  try {
+    await act(async () =>
+      root.render(picture({ href: "https://example.test/a.png", alt: "Alone" })),
+    );
+    expect(captions()).toEqual([["Alone", "true"]]);
+
+    await act(async () =>
+      root.render(
+        <MarkdownMediaRow
+          media={["Before", "After", "", " "].map((alt, offset) => ({
+            alt,
+            href: `https://example.test/${offset}.png`,
+            offset,
+          }))}
+          renderImage={picture}
+        />,
+      ),
+    );
+    expect(captions()).toEqual([
+      ["Before", "true"],
+      ["After", "true"],
+    ]);
+    expect(harness.pressablesByLabel).toHaveProperty("Before");
+    expect(harness.pressablesByLabel).toHaveProperty("After");
   } finally {
     await act(async () => root.unmount());
   }
@@ -212,7 +261,8 @@ it("still renders an SVG whose stylesheet the CSS middleware cannot apply", asyn
         />,
       ),
     );
-    await vi.waitFor(() => expect(parse).toHaveBeenLastCalledWith(xml));
+    // Loading the parser alone takes over a second when the whole suite runs.
+    await vi.waitFor(() => expect(parse).toHaveBeenLastCalledWith(xml), { timeout: 10_000 });
     expect(container.textContent).not.toContain("Image unavailable");
   } finally {
     await act(async () => root.unmount());

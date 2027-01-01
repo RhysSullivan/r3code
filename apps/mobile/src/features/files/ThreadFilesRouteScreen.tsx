@@ -41,7 +41,7 @@ import { LoadingScreen } from "../../components/LoadingScreen";
 import { attachmentTextAtom, noAttachmentText } from "../../lib/attachmentDocument";
 import { useShownValue } from "../../lib/useShownValue";
 import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { useUniwindTheme } from "../../lib/useUniwindTheme";
 import type { VideoPlayerRef } from "../../components/MediaVideoPlayer";
 import type { MediaVideoPreviewSource } from "../../lib/videoPreviewSource";
@@ -1105,7 +1105,7 @@ export function ThreadFileScreen(props: ThreadFileRouteScreenProps) {
             title: Platform.OS === "ios" ? gt`Open in Safari` : gt`Open in browser`,
             icon: "safari",
             inline: false,
-            onPress: () => tryOpenExternalUrl(assetPreviewUri, "file-preview"),
+            onPress: () => openExternalLink(assetPreviewUri, "file-preview"),
           } as const)
         : null,
       resolvedActiveMode === "preview" &&

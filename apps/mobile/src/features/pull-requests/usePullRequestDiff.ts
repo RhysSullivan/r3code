@@ -1,11 +1,11 @@
 import type { ChangeRequestTerminology } from "@t3tools/client-runtime/source-control-clients";
 import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { PullRequestListEntry, PullRequestSummary } from "@t3tools/contracts/pullRequest";
-import { RegistryContext, useAtomRefresh, useAtomValue } from "@effect/atom-react";
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import * as Atom from "effect/reactivity/Atom";
 import type * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useLocale, useMessages } from "gt-react-native";
-import { useContext, useLayoutEffect, useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 
 import { diffIgnoreWhitespaceAtom } from "../../state/diff-preferences";
 import { composerPullRequests } from "../../state/pull-requests";
@@ -18,6 +18,7 @@ import {
   type PullRequestDiffPage,
   type WithheldFileLoad,
 } from "./pullRequestDiffPages";
+import { useSourceRegistry } from "../../native/useSourceRegistry";
 
 export type PullRequestParams = {
   readonly environmentId: string;
@@ -136,7 +137,7 @@ export function usePullRequestDiff(
   const firstPageAtom = composerPullRequests.diff(target);
   const firstPage = useAtomValue(firstPageAtom);
   const refreshFirstPage = useAtomRefresh(firstPageAtom);
-  const registry = useContext(RegistryContext);
+  const registry = useSourceRegistry();
   const { refreshing, onRefresh } = usePullToRefresh(firstPageAtom);
   const [state, setState] = useState<{
     key: string;

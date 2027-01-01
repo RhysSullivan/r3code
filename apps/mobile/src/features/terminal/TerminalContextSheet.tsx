@@ -14,6 +14,7 @@ import { Sheet } from "../../components/ui/Sheet";
 import { Button } from "../../components/ui/Button";
 import { uuidv4 } from "../../lib/uuid";
 
+import { shownDraftKey } from "../../state/open-reply";
 import { insertComposerDraftContext } from "../../state/use-composer-drafts";
 
 export function TerminalContextSheet(props: {
@@ -49,7 +50,7 @@ export function TerminalContextSheet(props: {
       text: selectedText,
     };
     if (
-      !insertComposerDraftContext(`${props.environmentId}:${props.threadId}`, {
+      !insertComposerDraftContext(shownDraftKey(`${props.environmentId}:${props.threadId}`), {
         text: formatComposerContextReference(record),
         context: { version: 1, records: [record] },
       })

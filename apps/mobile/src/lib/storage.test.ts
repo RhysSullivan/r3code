@@ -127,13 +127,13 @@ describe("mobile connection storage", () => {
           },
         );
         expect(launch).toEqual(Array.from({ length: 5 }, () => ({ baseFontSize: 17 })));
-        yield* savePreferencesPatch({ threadListSettledShelfExpanded: true });
+        yield* savePreferencesPatch({ threadListWorkingShelfExpanded: true });
 
         expect(
           preferenceIoCalls(),
           "launch and a settled toggle redo preference reads or fallback deletes",
         ).toEqual({ selects: 1, upserts: 1, secureStore: 1 });
-        const expected = { baseFontSize: 17, threadListSettledShelfExpanded: true };
+        const expected = { baseFontSize: 17, threadListWorkingShelfExpanded: true };
         expect(yield* loadPreferences).toEqual(expected);
         expect(JSON.parse(mocks.getPreferencesJson() ?? "")).toEqual(expected);
       }).pipe(Effect.provide(PreferencesLayer)),
@@ -146,13 +146,13 @@ describe("mobile connection storage", () => {
         { concurrency: "unbounded" },
       );
       expect(launch).toEqual(Array.from({ length: 5 }, () => ({})));
-      yield* savePreferencesPatch({ threadListSettledShelfExpanded: true });
+      yield* savePreferencesPatch({ threadListWorkingShelfExpanded: true });
 
       expect(
         preferenceIoCalls(),
         "a fresh launch and its first toggle redo empty preference reads or fallback deletes",
       ).toEqual({ selects: 1, upserts: 1, secureStore: 2 });
-      expect(yield* loadPreferences).toEqual({ threadListSettledShelfExpanded: true });
+      expect(yield* loadPreferences).toEqual({ threadListWorkingShelfExpanded: true });
     }).pipe(Effect.provide(PreferencesLayer)),
   );
 

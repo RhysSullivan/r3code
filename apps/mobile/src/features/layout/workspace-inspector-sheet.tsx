@@ -11,13 +11,18 @@ import type { InspectorContent } from "./inspector-panes";
 /**
  * Closes the inspector sheet around the inspector, then runs `then` once it is gone: a route
  * presented over a sheet that isn't one of the stack's own would race its dismissal.
+ * With `returns`, going back from what `then` opened shows the sheet again.
  */
-export const InspectorSheetContext = createContext<((then?: () => void) => void) | null>(null);
+export const InspectorSheetContext = createContext<
+  ((then?: () => void, options?: { readonly returns: boolean }) => void) | null
+>(null);
 
 /** The inspector where the window has no column for it. Its panes draw their own bars. */
 export function WorkspaceInspectorSheet(props: {
   readonly open: boolean;
   readonly onClose: () => void;
+  /** Closes it for a page opened from it. */
+  readonly onLeave: () => void;
   readonly content: InspectorContent | undefined;
 }) {
   const insets = useSafeAreaInsets();
@@ -27,12 +32,16 @@ export function WorkspaceInspectorSheet(props: {
     open: props.open,
     mounted: props.open,
     session: 0,
+    opensAt: 0,
   });
+  /** How far up the sheet is, or was when the user left it for a page with a way back. */
+  const [detent, setDetent] = useState(0);
   if (presented.open !== props.open) {
     setPresented({
       open: props.open,
       mounted: presented.mounted || props.open,
       session: props.open ? presented.session + 1 : presented.session,
+      opensAt: props.open ? detent : presented.opensAt,
     });
   }
   const afterClose = useRef<(() => void) | null>(null);
@@ -42,9 +51,13 @@ export function WorkspaceInspectorSheet(props: {
     afterClose.current = null;
     then?.();
   };
-  const close = (then?: () => void) => {
+  const close = (then?: () => void, options?: { readonly returns: boolean }) => {
     afterClose.current = then ?? null;
-    props.onClose();
+    if (options?.returns === true) props.onLeave();
+    else {
+      setDetent(0);
+      props.onClose();
+    }
   };
   if (!presented.mounted) return null;
   return (
@@ -52,10 +65,13 @@ export function WorkspaceInspectorSheet(props: {
       key={presented.session}
       isOpen={props.open}
       detents={formSheetDetents(0.6, 0.95)}
+      initialDetentIndex={presented.opensAt}
+      onDetentChanged={({ nativeEvent }) => setDetent(nativeEvent.index)}
       // The inspector's bar holds its actions, so the Duo needs no rail inside this sheet.
       prefersHorizontalBars
       onDismiss={closed}
       onNativeDismiss={() => {
+        setDetent(0);
         props.onClose();
         closed();
       }}

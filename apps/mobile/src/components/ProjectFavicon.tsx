@@ -19,11 +19,10 @@ import { projectFaviconUrlAtom } from "../state/assets";
 import {
   countGlyphs,
   projectAutoMonogram,
-  projectIconColorClassNames,
   resolveProjectIconGlyph,
-  resolveProjectIconSymbol,
   type ProjectIconGlyph,
-} from "../lib/projectIcon";
+} from "@t3tools/client-runtime/project-chip-icon";
+import { projectIconColorClassNames, resolveProjectIconSymbol } from "../lib/projectIcon";
 import { resolveProjectFaviconColorScheme } from "@t3tools/shared/projectFaviconColorScheme";
 
 import {

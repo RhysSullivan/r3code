@@ -10,7 +10,7 @@ import { AppState, TextInput, View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
 import { ProviderIcon } from "../../components/ProviderIcon";
 import { Button } from "../../components/ui/Button";
-import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
+import { openExternalLink } from "../../lib/openExternalUrl";
 import { runSpeech } from "../voice-input/voiceDestination";
 
 type Phase =
@@ -40,7 +40,7 @@ export function OpenRouterSignIn({
     setPhase({ kind: "starting" });
     const signIn = await runSpeech(startOpenRouterSignIn(prepared)).catch(() => null);
     const opened =
-      signIn !== null && (await tryOpenExternalUrl(signIn.authorizationUrl, "provider-auth"));
+      signIn !== null && (await openExternalLink(signIn.authorizationUrl, "provider-auth"));
     if (!signIn || !opened) {
       setError(gt`Couldn’t start signing in with OpenRouter. Try again.`);
       setPhase({ kind: "idle" });

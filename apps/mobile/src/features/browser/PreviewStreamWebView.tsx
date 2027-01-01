@@ -38,6 +38,7 @@ import { copyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { beginForegroundHandoff } from "../../lib/foreground-handoff";
 import { usePreviewStreamAccess } from "../../state/preview";
 import { previewPromptText } from "./previewPromptText";
+import { type UserHold, UserHoldRow } from "./UserHoldRow";
 
 import {
   previewStreamDocument,
@@ -71,6 +72,8 @@ type NativeStreamBridge = {
   readonly onStreamingChange?: (streaming: boolean) => void;
   readonly compact?: boolean;
   readonly pdfUri?: string | null;
+  /** A step only the user may do. Its row replaces the control row. */
+  readonly userHold?: UserHold | undefined;
 };
 
 async function sendFilesToPage(chooser: PreviewStreamFileChooser, pick: boolean) {
@@ -132,7 +135,7 @@ function offerDownload(download: PreviewStreamDownload, m: M) {
 const MAX_REFUSALS = 3;
 
 export function PreviewStreamWebView(
-  props: Omit<PreviewStreamConfiguration, "access" | "labels"> &
+  props: Omit<PreviewStreamConfiguration, "access" | "labels" | "userHold"> &
     Omit<NativeStreamBridge, "onUnauthorized" | "onRefused"> & {
       readonly environmentId: EnvironmentId;
       readonly paused?: boolean;
@@ -183,7 +186,7 @@ export function PreviewStreamWebView(
 function AuthorizedPreviewStream({
   ref,
   ...props
-}: Omit<PreviewStreamConfiguration, "labels"> & NativeStreamBridge) {
+}: Omit<PreviewStreamConfiguration, "labels" | "userHold"> & NativeStreamBridge) {
   const gt = useGT();
   const [attempt, setAttempt] = useState(0);
   const [previousAccess, setPreviousAccess] = useState(props.access);
@@ -199,6 +202,7 @@ function AuthorizedPreviewStream({
     threadId: props.threadId,
     tabId: props.tabId,
     interactive: props.interactive,
+    userHold: props.userHold !== undefined,
     background: props.background,
     labels: {
       page: gt`Browser page`,
@@ -245,6 +249,7 @@ function PreviewStreamDocumentView({
   background,
   compact,
   pdfUri,
+  userHold,
   onUnauthorized,
   onGone,
   onViewport,
@@ -373,7 +378,9 @@ function PreviewStreamDocumentView({
   return (
     <View className="flex-1" style={{ backgroundColor: background }}>
       {/* With control, the bar's menu offers releasing it, so the row would only take space. */}
-      {!compact && control?.controller !== "you" ? (
+      {userHold ? (
+        <UserHoldRow hold={userHold} control={control} onInput={command} />
+      ) : !compact && control?.controller !== "you" ? (
         <View className="flex-row items-center justify-between gap-2 border-b border-secondary-border px-3 py-2">
           <AppText className="text-xs text-foreground-muted">
             {previewStreamControlLabel(control, messages)}

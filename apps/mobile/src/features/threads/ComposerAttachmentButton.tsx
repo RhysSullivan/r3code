@@ -1,3 +1,5 @@
+import { type PromptStashAction, stashedPrompts } from "@t3tools/client-runtime/state/prompt-stash";
+import { useMemo } from "react";
 import type { MenuAction } from "@react-native-menu/menu";
 import { msg, useGT, useMessages } from "gt-react-native";
 import type { ReactNode } from "react";
@@ -5,6 +7,8 @@ import { Pressable } from "react-native";
 
 import { useAndroidControlSizing } from "../../components/ui/useAndroidControlSizing";
 import { SymbolView } from "../../components/ui/AppSymbol";
+import * as Dialog from "../../components/ui/Dialog";
+import type { ComposerDraft } from "../../state/use-composer-drafts";
 import { Menu } from "../../components/ui/Menu";
 import type { ComposerMediaSource } from "../../lib/composerImages";
 import { useComposerCamera } from "./ComposerCamera";
@@ -20,6 +24,13 @@ export function ComposerAttachmentButton(props: {
   readonly disabled?: boolean;
   readonly size?: "regular" | "large";
   readonly supportsFiles?: boolean;
+  readonly stash?:
+    | {
+        readonly entries: Readonly<Record<string, ComposerDraft>>;
+        readonly hasContent: boolean;
+        readonly onAction: (action: PromptStashAction) => void;
+      }
+    | undefined;
   readonly children?: ReactNode;
   readonly onPickMedia: (source: ComposerMediaSource) => Promise<void>;
   readonly onPickFiles?: () => Promise<void>;
@@ -30,7 +41,25 @@ export function ComposerAttachmentButton(props: {
   const m = useMessages();
   const { scale } = useAndroidControlSizing();
   const { camera, captureMedia } = useComposerCamera();
-  const label = props.children ? gt`Add image` : gt`Add attachment`;
+  const stash = props.stash;
+  const entries = stash?.entries;
+  const prompts = useMemo(
+    () =>
+      stashedPrompts(
+        Object.entries(entries ?? {}).map(([id, { text, attachments }]) => ({
+          id,
+          text,
+          fileNames: attachments.map((file) => file.name),
+        })),
+      ),
+    [entries],
+  );
+  const label =
+    stash && (stash.hasContent || prompts.length > 0)
+      ? gt`Attachments and prompt stash`
+      : props.children
+        ? gt`Add image`
+        : gt`Add attachment`;
   const button = props.children ?? (
     <Pressable
       accessibilityLabel={label}
@@ -49,12 +78,29 @@ export function ComposerAttachmentButton(props: {
     </Pressable>
   );
 
-  const actions = [
+  const mediaActions = [
     ...MEDIA_MENU_ACTIONS,
     ...(props.supportsFiles && props.onPickFiles ? [FILES_MENU_ACTION] : []),
     ...(props.onAddSecret ? [SECRET_MENU_ACTION] : []),
   ];
 
+  const actions: MenuAction[] = mediaActions.map((action) => ({
+    ...action,
+    title: m(
+      action.id === "camera" && props.supportsFiles ? msg("Take Photo or Video") : action.title,
+    ),
+  }));
+  if (stash?.hasContent) {
+    actions.push({ id: "stash", title: gt`Stash prompt`, image: "archivebox" });
+  }
+  if (prompts.length > 0) {
+    actions.push({
+      id: "prompts",
+      title: gt`Stashed prompts (${{ count: prompts.length }})`,
+      image: "tray.full",
+      subactions: prompts.map(({ id, title }) => ({ id, title })),
+    });
+  }
   return (
     <>
       {camera}
@@ -65,14 +111,7 @@ export function ComposerAttachmentButton(props: {
           accessible
           accessibilityLabel={label}
           accessibilityRole="button"
-          actions={actions.map((action) => ({
-            ...action,
-            title: m(
-              action.id === "camera" && props.supportsFiles
-                ? msg("Take Photo or Video")
-                : action.title,
-            ),
-          }))}
+          actions={actions}
           onPressAction={({ nativeEvent }) => {
             if (nativeEvent.event === "camera") {
               void props.onPickMedia({ captureMedia });
@@ -82,6 +121,24 @@ export function ComposerAttachmentButton(props: {
               void props.onPickFiles?.();
             } else if (nativeEvent.event === "secret") {
               props.onAddSecret?.();
+            } else if (stash && nativeEvent.event === "stash") {
+              stash.onAction({ kind: "stash" });
+            } else if (stash) {
+              const prompt = prompts.find(({ id }) => id === nativeEvent.event);
+              if (!prompt) return;
+              const key = prompt.id;
+              Dialog.alert(gt`Stashed prompt`, prompt.preview, [
+                { text: gt`Cancel`, style: "cancel" },
+                {
+                  text: gt`Delete`,
+                  style: "destructive",
+                  onPress: () => stash.onAction({ kind: "delete", key }),
+                },
+                {
+                  text: stash.hasContent ? gt`Swap with current draft` : gt`Restore`,
+                  onPress: () => stash.onAction({ kind: "restore", key }),
+                },
+              ]);
             }
           }}
         >

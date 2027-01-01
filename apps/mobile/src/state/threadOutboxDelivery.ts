@@ -1,3 +1,8 @@
+import {
+  compactionTurn,
+  existingThreadTurn,
+  settingsCommandId,
+} from "@t3tools/client-runtime/state/outbox-delivery";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { trimMessageText } from "@t3tools/shared/model";
 import { changeRequestTermKind } from "../lib/changeRequestTerm";
@@ -20,7 +25,7 @@ import { currentThreadGroup } from "@t3tools/client-runtime/state/thread-groups"
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
 import { managedRuntimeModeDenial } from "@t3tools/client-runtime/contract-labels";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
-import { CommandId, MessageId, type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { MessageId, type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@t3tools/contracts/chatAttachment";
 import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
@@ -65,7 +70,7 @@ import { environmentServerConfigsAtom, serverEnvironment } from "./server";
 import { uploadComposerAttachmentShared } from "./composer-attachment-uploads";
 import { gitEnvironment } from "./git";
 import { environmentsGranting } from "./launch-fresh";
-import { readEnvironmentScope } from "./session";
+import { readDirectUploadRoute, readEnvironmentScope } from "./session";
 import {
   confirmThreadOutboxMessageQueued,
   threadOutboxManager,
@@ -85,7 +90,9 @@ import {
   type QueuedThreadMessage,
   type ThreadOutboxCommandStage,
   type ThreadOutboxFailureAction,
+  draftKeyOfQueuedMessage,
 } from "./thread-outbox-model";
+import { showUnsentReply } from "./open-reply";
 import { environmentThreadShells, threadEnvironment, threadFamilies } from "./threads";
 import {
   appendComposerDraftAttachments,
@@ -107,6 +114,7 @@ import {
   retryingQueuedMessageIdsAtom,
   threadOutboxShellStatusesAtom,
 } from "./use-thread-outbox";
+import { noteMessageSent } from "./message-send-attempts";
 import { clearThreadComposerError, setThreadComposerError } from "./thread-composer-error";
 import { workspaceConnections } from "./workspace";
 
@@ -212,10 +220,6 @@ function findCreationProject(
       candidate.environmentId === message.environmentId &&
       candidate.id === message.creation?.projectId,
   );
-}
-
-function settingsCommandId(message: QueuedThreadMessage, setting: string): CommandId {
-  return CommandId.make(`${message.commandId}:${setting}`);
 }
 
 /** Outbox or draft storage refused a step; the step decides what that means for the message. */
@@ -561,6 +565,7 @@ export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejec
           ? { interactionMode: queuedMessage.interactionMode }
           : {}),
         ...(queuedMessage.freshContext ? { freshContext: true } : {}),
+        ...(queuedMessage.creation?.captain ? { captain: true } : {}),
         ...(queuedMessage.creation
           ? {
               workspaceSelection: {
@@ -590,6 +595,7 @@ export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejec
       if (!removed) return yield* withdraw(restoredDraft);
       // After queue removal, the draft owns content and must never roll back.
       rollback = null;
+      showUnsentReply(draftKey);
       if (queuedMessage.creation) {
         clearThreadComposerError(threadKey, queuedMessage.messageId);
         recordPendingThreadCreationOutcome({
@@ -635,7 +641,7 @@ export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejec
 function recoveryDraftKey(queuedMessage: QueuedThreadMessage): string {
   return queuedMessage.creation
     ? restoredNewTaskDraftKey(queuedMessage.messageId)
-    : scopedThreadKey(queuedMessage.environmentId, queuedMessage.threadId);
+    : draftKeyOfQueuedMessage(queuedMessage);
 }
 
 function stampRecoveryDraftProject(queuedMessage: QueuedThreadMessage, draftKey: string): void {
@@ -1031,24 +1037,7 @@ export function createThreadOutboxDelivery(): {
       // Queued, since steering a running turn with a compaction is rejected.
       const compactionResult = yield* deliveryCommand(threadEnvironment.startTurn, {
         environmentId: queuedMessage.environmentId,
-        input: {
-          commandId: settingsCommandId(queuedMessage, "compact"),
-          creationSource: "mobile",
-          threadId: queuedMessage.threadId,
-          message: {
-            messageId: MessageId.make(`${queuedMessage.messageId}:compact`),
-            role: "user",
-            text: "/compact",
-            attachments: [],
-            idleCompaction: "onReturn",
-          },
-          modelSelection: sendSettings.modelSelection,
-          runtimeMode: sendSettings.runtimeMode,
-          interactionMode: sendSettings.interactionMode,
-          createdAt: queuedMessage.createdAt,
-          dispatchMode: "queue",
-          resendAfterSocketLoss: false,
-        },
+        input: compactionTurn(queuedMessage, sendSettings),
       });
       if (AsyncResult.isFailure(compactionResult) && !hasAccess()) return;
       const compactionFailure = reportCommandFailure(
@@ -1068,37 +1057,18 @@ export function createThreadOutboxDelivery(): {
       if (!isQueuedMessagePayloadCurrent(persistedMessage, deliveryRevision)) return;
     }
     if (!hasAccess()) return;
+    noteMessageSent(queuedMessage.messageId);
     const deliveryResult = yield* deliveryCommand(threadEnvironment.startTurn, {
       environmentId: queuedMessage.environmentId,
-      input: {
-        commandId: queuedMessage.commandId,
-        creationSource: "mobile",
-        threadId: queuedMessage.threadId,
-        message: {
-          messageId: queuedMessage.messageId,
-          role: "user",
-          ...serializeComposerMessageForServer(
-            queuedMessage.text,
-            uploadedComposerContext(
-              queuedMessage.context,
-              queuedMessage.attachments,
-              prepared.attachments,
-            ),
-          ),
-          attachments: prepared.attachments,
-        },
-        modelSelection: sendSettings.modelSelection,
-        titleSeed: deriveThreadTitleSeed(
+      input: existingThreadTurn(
+        queuedMessage,
+        sendSettings,
+        prepared.attachments,
+        deriveThreadTitleSeed(
           { text: queuedMessage.text, attachments: queuedMessage.attachments },
           m,
         ),
-        runtimeMode: sendSettings.runtimeMode,
-        interactionMode: sendSettings.interactionMode,
-        createdAt: queuedMessage.createdAt,
-        dispatchMode: queuedMessage.dispatchMode ?? "start",
-        ...(queuedMessage.freshContext ? { freshContext: true } : {}),
-        resendAfterSocketLoss: false,
-      },
+      ),
     });
     if (AsyncResult.isFailure(deliveryResult) && !hasAccess()) return;
     const failure = reportCommandFailure(queuedMessage, deliveryResult, "start-turn", m);
@@ -1267,6 +1237,7 @@ export function createThreadOutboxDelivery(): {
     const launch = { revision: deliveryRevision, workspace };
     launchedCreations.set(persistedMessage.messageId, launch);
     launchingCreationIds.add(persistedMessage.messageId);
+    noteMessageSent(persistedMessage.messageId);
     const deliveryResult = yield* deliveryCommand(threadEnvironment.startTurn, {
       environmentId: queuedMessage.environmentId,
       input: buildProjectThreadStartTurnInput(
@@ -1297,6 +1268,8 @@ export function createThreadOutboxDelivery(): {
           ...(workspace.repositories === undefined
             ? {}
             : { worktreeRepositories: workspace.repositories }),
+          ...(creation.captain ? { captain: true } : {}),
+          ...(creation.captainForProject ? { captainForProject: true } : {}),
           ...(creation.group &&
           appAtomRegistry.get(
             serverEnvironment.threadGroupsEnabledAtom(queuedMessage.environmentId),
@@ -1471,6 +1444,12 @@ export function createThreadOutboxDelivery(): {
       ),
       serverConfig: serverConfig
         ? {
+            directRoute:
+              nextQueuedMessage.attachments.some((file) => file.type === "file") &&
+              readDirectUploadRoute(
+                nextQueuedMessage.environmentId,
+                serverConfig.environment.capabilities.fileAttachments?.tailscalePeer,
+              ),
             maxFileUploadBytes:
               serverConfig.environment.capabilities.fileAttachments?.maxUploadBytes,
           }

@@ -220,42 +220,11 @@ export function resolveDraftProjectSelection(
   return onlyScope ? { kind: "select", project: onlyScope.representative } : { kind: "pick" };
 }
 
-/** The live copy of the thread list's filtered project a new thread starts in: the remembered one if it is a copy. */
-export function newTaskFilteredProject(
-  scope: HomeProjectScope,
-  preferredEnvironmentId: EnvironmentId | null,
-  connectedEnvironmentIds: ReadonlySet<EnvironmentId>,
-  lastProject: ProjectRef | undefined,
-): ProjectRef | undefined {
-  const project = selectOpenProjectScopeMember(
-    scope,
-    preferredEnvironmentId,
-    connectedEnvironmentIds,
-    lastProject,
-  );
-  return project && { environmentId: project.environmentId, projectId: project.id };
-}
-
-/** The thread list's environment filter as the list reads it: a removed or disabled host's reads as all. */
-export function newTaskListEnvironmentId(
-  environmentId: EnvironmentId | null | undefined,
-  environments: ReadonlyArray<{
-    readonly environmentId: EnvironmentId;
-    readonly isEnabled: boolean;
-  }>,
-) {
-  return (
-    environments.find((env) => env.environmentId === environmentId && env.isEnabled)
-      ?.environmentId ?? null
-  );
-}
-
 export function newTaskDestination(options: {
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly requestId: string;
   readonly useLastProject: boolean | undefined;
   readonly currentProject: ProjectRef | undefined;
-  readonly filteredProject: ProjectRef | undefined;
   readonly lastProject: ProjectRef | undefined;
   /** Moves the pick off a machine that cannot run a thread. */
   readonly onReadyMachine: (project: EnvironmentProject) => EnvironmentProject;
@@ -270,9 +239,7 @@ export function newTaskDestination(options: {
   const picked =
     options.useLastProject === false
       ? undefined
-      : (find(options.currentProject) ??
-        find(options.filteredProject) ??
-        (last?.archivedAt == null ? last : undefined));
+      : (find(options.currentProject) ?? (last?.archivedAt == null ? last : undefined));
   const project = picked && options.onReadyMachine(picked);
   return project
     ? {

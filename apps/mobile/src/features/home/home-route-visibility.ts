@@ -1,4 +1,3 @@
-import { RegistryContext } from "@effect/atom-react";
 import { useNavigation } from "@react-navigation/native";
 import { useContext, useRef, useSyncExternalStore } from "react";
 import type * as Atom from "effect/reactivity/Atom";
@@ -7,6 +6,7 @@ import {
   NativePrimaryColumnContext,
   NativeWorkspaceTabActivityContext,
 } from "../../native/v5-workspace-context";
+import { useSourceRegistry } from "../../native/useSourceRegistry";
 
 /**
  * Home stays mounted under a pushed Thread, and native-stack never freezes the
@@ -79,7 +79,7 @@ export function useHomeRouteVisible(): boolean {
 }
 
 export function useAtomValueWhileVisible<A>(atom: Atom.Atom<A>, visible: boolean): A {
-  const registry = useContext(RegistryContext);
+  const registry = useSourceRegistry();
   const held = useRef<{ readonly value: A } | null>(null);
   const subscribe = (onChange: () => void) =>
     visible ? registry.subscribe(atom, onChange) : () => undefined;

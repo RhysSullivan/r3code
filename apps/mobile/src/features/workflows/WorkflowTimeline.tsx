@@ -327,7 +327,7 @@ export function WorkflowTimeline(props: {
     if (asks(beat))
       return props.question(beat) === null
         ? null
-        : gt({ context: "workflow run status: it waits on a person" })`Needs you`;
+        : gt({ context: "workflow run status: it waits on a person" })`Waiting`;
     switch (beat.kind) {
       case "agent":
         return gt`working`;
@@ -543,7 +543,7 @@ export function WorkflowTimeline(props: {
             palette={palette}
             name={asked.name}
             aside={null}
-            verb={gt({ context: "workflow run status: it waits on a person" })`Needs you`}
+            verb={gt({ context: "workflow run status: it waits on a person" })`Waiting`}
             verbTone="input"
             time={null}
           />

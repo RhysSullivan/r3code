@@ -22,6 +22,7 @@ import { PresentationSource } from "../../components/ui/NativePresentation";
 import { useMediaActions } from "../../state/mediaActions";
 import type { MediaActionsSource } from "../../lib/mediaActionsSource";
 import { useImageAssetUrlState } from "../../state/assets";
+import { MarkdownMediaCaption, MarkdownMediaCaptionedContext } from "./MarkdownMediaCaption";
 import { WorkspaceMutationIdContext } from "./workspaceMutationIdContext";
 import { ZoomableImagePressable } from "./ZoomableImagePressable";
 import { filePreviewSourceIdentifier } from "../../lib/filePreviewGallery";
@@ -133,6 +134,7 @@ export function ThreadMarkdownImageView(props: {
   const sourceIdentifier = useId();
   const mediaActions = useMediaActions(props.actionsSource);
   const contextWidth = useContext(MarkdownImageAvailableWidthContext);
+  const captioned = useContext(MarkdownMediaCaptionedContext);
   const imageAlign = useContext(MarkdownImageAlignContext);
   const alignSelf: ViewStyle["alignSelf"] =
     imageAlign === "center" ? "center" : imageAlign === "right" ? "flex-end" : "flex-start";
@@ -246,15 +248,7 @@ export function ThreadMarkdownImageView(props: {
           </PresentationSource>
         </GalleryPresentationSource>
       )}
-      {props.alt ? (
-        <Text
-          selectable
-          className="text-xs text-foreground-muted"
-          style={imageAlign ? { textAlign: imageAlign } : undefined}
-        >
-          {props.alt}
-        </Text>
-      ) : null}
+      {captioned ? null : <MarkdownMediaCaption name={props.alt} align={imageAlign} />}
     </View>
   );
 }

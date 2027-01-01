@@ -10,7 +10,7 @@ python3 - "$module_dir" "$output/main.swift" <<'PYTHON'
 import sys
 from pathlib import Path
 module = Path(sys.argv[1])
-source = (module / "ios/T3ComposerEditorView.swift").read_text()
+source = (module / "ios/ComposerFileDrop.swift").read_text() + "\n" + (module / "ios/T3ComposerEditorView.swift").read_text()
 source = source.replace("import ExpoModulesCore\n", "")
 stubs = """
 public final class AppContext {}
@@ -29,7 +29,9 @@ enum T3ComposerClipboard {
   static func write(text: String, fragment: String) {}
 }
 """
-Path(sys.argv[2]).write_text(source + "\n" + stubs + "\n" + (module / "tests/ios/main.swift").read_text())
+# The tests run on the developer's Mac. Keep the paste inputs on a private pasteboard.
+suite = source + "\n" + stubs + "\n" + (module / "tests/ios/main.swift").read_text()
+Path(sys.argv[2]).write_text("private let testPasteboard = UIPasteboard.withUniqueName()\n" + suite.replace("UIPasteboard.general", "testPasteboard"))
 PYTHON
 "$compiler" -target "$(uname -m)-apple-ios16.1-macabi" -sdk "$sdk" \
   -F "$sdk/System/iOSSupport/System/Library/Frameworks" \
