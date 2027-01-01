@@ -121,7 +121,44 @@ export function resolveWebIconOverrides(
   ];
 }
 
-export const DEVELOPMENT_ICON_OVERRIDES = resolveWebIconOverrides("development", "dist/client");
+/** This fork's own icons, one set for every channel. */
+export const FORK_DESKTOP_ICON_PATHS = {
+  macIconPng: "assets/r3code/icon-macos-1024.png",
+  /** One solid line, where the three tracks would run together. */
+  macSmallIconPng: "assets/r3code/icon-macos-small-1024.png",
+  linuxIconPng: "assets/r3code/icon-1024.png",
+  windowsIconIco: "assets/r3code/icon.ico",
+} as const;
+
+/** For the phone's next signed app. See apps/mobile/app.config.ts. */
+export const FORK_PHONE_ASSET_PATHS = {
+  iconPng: "assets/r3code/icon-ios-1024.png",
+  iconComposerProject: "assets/r3code/app-icon.icon",
+  splashLightPng: "assets/r3code/splash-light.png",
+  splashDarkPng: "assets/r3code/splash-dark.png",
+} as const;
+
+const FORK_WEB_ICON_PATHS = {
+  faviconIco: "assets/r3code/icon.ico",
+  favicon16Png: "assets/r3code/icon-16.png",
+  favicon32Png: "assets/r3code/icon-32.png",
+  appleTouchIconPng: "assets/r3code/icon-180.png",
+  icon192Png: "assets/r3code/icon-192.png",
+  icon512Png: "assets/r3code/icon-512.png",
+} as const satisfies Record<keyof typeof WEB_ICON_TARGET_FILENAMES, string>;
+
+const forkWebIconNames = Object.keys(FORK_WEB_ICON_PATHS) as ReadonlyArray<
+  keyof typeof FORK_WEB_ICON_PATHS
+>;
+
+/** What every web build shows, in place of the icons in apps/web/public. */
+export const resolveForkWebIconOverrides = (targetDirectory: string): ReadonlyArray<IconOverride> =>
+  forkWebIconNames.map((name) => ({
+    sourceRelativePath: FORK_WEB_ICON_PATHS[name],
+    targetRelativePath: `${targetDirectory}/${WEB_ICON_TARGET_FILENAMES[name]}`,
+  }));
+
+export const DEVELOPMENT_ICON_OVERRIDES = resolveForkWebIconOverrides("dist/client");
 
 export const DEVELOPMENT_PUBLIC_ICON_OVERRIDES = resolveWebIconOverrides(
   "development",
