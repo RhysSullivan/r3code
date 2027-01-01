@@ -46,4 +46,4 @@ T3 Code records per-turn token usage from any ACP agent that returns standard `P
 
 ## Checkpoints
 
-Checkpoint rollback restores workspace files as usual. Because ACP agents cannot rewind their own conversation, the next turn starts a fresh session with the kept conversation history.
+**Edit from here** leaves your files as they are, as with every provider. Because ACP agents cannot rewind their own conversation, the next turn starts a fresh session with the kept conversation history.

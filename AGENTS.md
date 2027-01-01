@@ -76,7 +76,7 @@ The most common defect here is fixing only the path you tested.
 - Decide support for each [provider adapter](docs/internals/03_providers.md). Gate behavior on capabilities and keep accounts separate by provider instance.
 - Put non-rendering client logic in `packages/client-runtime` even for one client. Search the runtime and every app for copies and fix them together.
 - Add each command field to both the wire schema in `packages/contracts` and the matching MCP input. Expose user commands through a shared service reachable by MCP and scheduled tasks.
-- [Translate UI changes](docs/internals/14_i18n.md). Run `vp run i18n:generate` in each affected app (`apps/web`, `apps/desktop`, or `apps/mobile` for both mobile clients). Translate the catalogs and run `vp run i18n:check` at the root. Marketing uses `apps/marketing/src/i18n`.
+- Languages: English only here, see [On this fork](#on-this-fork).
 
 ## Taste
 
@@ -87,21 +87,33 @@ Consult the [internal docs](docs/README.md#internals) for unfamiliar constraints
 - In `apps/server`, keep transport handlers thin. Use [Effect services](docs/internals/02_effect-services.md) with `Effect.fn("Service.operation")`. For Effect API questions see `.repos/effect/LLMS.md`. Never edit or import vendored `.repos/` references. For sparse checkouts use `git show origin/main:.repos/<path>`.
 - Client mutations use `createEnvironmentRpcCommand`. Declare protected methods in `CLIENT_GUARDED_RPC_SCOPES`, gate UI with `permissionAtom` and enforce access on the server. Keep raw RPC clients inside `rpc/`.
 - [Web UI primitives](docs/internals/10_web-ui.md) own their styling. Derive state during render and act in handlers. Reserve effects for external synchronization and explain each with `// oxlint-disable-next-line t3code/no-unreasoned-state-sync -- <why>`. Avoid continuously repainting animations. They peg the GPU on high-refresh displays.
+- Never hide part of a list behind "Show more", "See all" or "Load more". Show the whole list, and load a long one as the user scrolls. Expanding one item for its details is fine.
 - Read [SECURITY.md](SECURITY.md) before audits or report triage. For auth, MCP, guest links and assets, check the [trust boundaries](docs/internals/04_environment-auth.md).
 
 ## Verifying
 
+- [On this fork](#on-this-fork) says how to check and land a finished change, and overrides the rest of this file.
 - Run `vp test run <files>` and `vp run check <paths>`. Omitting paths checks the entire workspace (~12 GB RAM). Plain `vp lint` and `vp check` fail on the `effecttsgo` plugin. Run Effect snippets from the owning package. Before pushing run `vp run check:changed`. Leave repo-wide checks to CI unless asked.
 - Prove every fix. Keep tests only for [realistic, consequential regressions](docs/internals/15_testing.md#what-to-test) missed by existing checks. Extend existing coverage at one layer. Avoid standalone test files for single fixes. Cosmetic polish needs captures only. Keep focused coverage for orchestration, persistence, auth, git safety and provider protocols. Drain async work without sleeps or polling. Use [browser tests](docs/internals/15_testing.md#web-browser-tests) only for behavior that needs a browser. For real-app proof see [Scenarios](docs/internals/15_testing.md#scenarios).
 - For visible changes the primary agent walks the integrated flow in a real client, inspects layout and interactions, and fixes rough edges. Use `test-t3-app` or `test-t3-mobile`. Subagents never launch dev servers. Run `vp run mobile:install <ios|android> [device-id]` before Metro. Use free Replay (dev) unless the behavior requires a real provider, then choose its cheapest suitable model.
 - Before changing model-facing instructions, MCP descriptions or schemas, or generated titles, read [evals/README.md](evals/README.md) and run the relevant evals. For behavior bugs add a case that fails before the fix and passes afterward.
 
+### On this fork
+
+- **If there is a folder `scripts/personal`,** read [`scripts/personal/AGENTS.md`](scripts/personal/AGENTS.md) before you start: it overrides this file, above all in how a change is checked and landed. The folder is not part of the public repository. What is private stays in it: no names of people or machines, no addresses, ids, quotes or real messages anywhere else, tests, comments and commit messages included.
+- **This fork is called R3Code.** Keep writing "T3 Code" in source and tests: the builds put our name in. Read [The name](docs/internals/19_product-name.md) before you compare saved text or add a logo.
+- **There are two phone apps:** `apps/mobile` (React Native) and `apps/mobile-nitro` (the new one). Every phone change covers both, in the same landing. What isn't drawing is written once, in `packages/client-runtime` without React; each app has a thin file under the same name that binds it to its screens, so look there before you write it a second time. `node scripts/phone/phone.mjs --app nitro …` shows the new one's screens. A `.swift` file, a native package or a patch of one reaches a phone only with a new build of the app; everything else can go over the air.
+- **Not maintained here:** Android, languages other than English, T3 Connect, and all providers but Claude, Codex, Antigravity, OpenCode and Grok Build (driver `cursor`, the former Cursor). Leave them out of the surfaces above: no parity work and no translations. Keep their files as upstream has them, so that merges from upstream stay easy.
+- **Languages.** English only: write the text in the code and stop there. Don't run `i18n:generate`, don't touch `src/i18n/translations`, and leave missing texts missing. Nothing checks them.
+- **See a phone screen with `node scripts/phone/phone.mjs list`** (or `chat`, `threads`, … and steps such as `pick="Recipe Box"`): pictures of the app's real code at the sizes of a folding phone, folded, upright and sideways, dark and light, uncommitted changes included, in under half a minute and with nothing installed. Add `--app nitro` for the Nitro app, for example `node scripts/phone/phone.mjs --app nitro new` or `node scripts/phone/phone.mjs --app nitro check`. `--help` has the rest and what it can't show. Don't build a test page of your own: add what is missing there.
+- **`vp run check:changed --importers`** checks a change in your own checkout: format, types, lint, unused code, the tests beside your files, and the `stories` and client tests that import them.
+- The 4 GB and five minutes under [Protect the running app](#protect-the-running-app) are for scripts whose loop has no natural end; a finite script gets the memory and time it needs.
+
 ## Pull requests
 
 - Only open a PR when asked. "Revert it", "ship it" and "get this in" count as asking. One request, one PR unless asked to split. Check `git remote get-url origin` before forge commands and use the matching tools. See [contribution policy](CONTRIBUTING.md#one-problem).
-- Use a plain conventional title and the [PR template](.github/pull_request_template.md), including **Surfaces**, verification and model/harness credit. Capture before/after images for UI changes, except reverts, and a short video for motion or timing. Upload PR evidence to GitHub. Never commit PR-only assets.
-- End commit messages with all `Co-authored-by` lines together: no blank line between them, nothing after them. GitHub drops the credit of any line outside the last paragraph.
-- When babysitting, call `watch_pull_request` and end the turn. Never poll. Verify findings against source, fix real ones and explain dismissals. Stay quiet until something changes. Stop when bots are green on the latest commit.
+- Use a plain conventional title and the [PR template](.github/pull_request_template.md), including **Surfaces** and verification. Capture before/after images for UI changes, except reverts, and a short video for motion or timing. Upload PR evidence to GitHub. Never commit PR-only assets.
+- When babysitting, wait with a background command and end the turn. Never poll. Verify findings against source, fix real ones and explain dismissals. Stay quiet until something changes. Stop when bots are green on the latest commit.
 
 ## Documentation
 

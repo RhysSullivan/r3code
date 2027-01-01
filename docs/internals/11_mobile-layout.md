@@ -24,3 +24,9 @@
 - [Hot reload](../../apps/mobile/src/lib/hot-swappable-atom-runtime.ts) must preserve the atom registry
   or mounted listeners disappear. Scope supervisors under it to close late sockets.
 - Remove fixed [compiler exceptions](../../apps/mobile/src/reactCompilerCoverage.test.ts) and manual memoization together.
+- On iPhone and iPad every visited workspace tab keeps its own copy of the open chat, and the
+  hidden copies have navigation focus too. What only the page on screen may do (take a message
+  jump, count a chat as read, announce something) asks `useIsScreenShown()` or `useIsTabShown()`.
+  Atom changes do not reach a hidden tab, or a card that another one covers, until it shows again
+  (`RestWhileHidden`), so work that must go on in the background cannot live in a page's components. Commands and lookups take their registry
+  from `useSourceRegistry()`: the one in `RegistryContext` is for drawing only.

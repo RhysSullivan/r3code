@@ -1,88 +1,61 @@
 <p align="center">
-  <a href="https://t3.codes">
-    <img src="./assets/prod/t3-black-web-icon-192x192.png" width="80" height="80" alt="T3 Code logo" />
-  </a>
+  <img src="./assets/r3code/icon-192.png" width="80" height="80" alt="R3Code logo" />
 </p>
 
-<h1 align="center">T3 Code</h1>
+<h1 align="center">R3Code</h1>
 
-<p align="center">The open-source control plane for coding agents.</p>
+<p align="center">An unofficial fork of <a href="https://github.com/pingdotgg/t3code">T3 Code</a> for people who let many coding agents work at once.</p>
+
+> [!IMPORTANT]
+> **R3Code is unofficial.** It is based on the T3 Code source code, and it is not affiliated with, endorsed by, or maintained by T3 Tools, Inc. The official app is at [t3.codes](https://t3.codes).
+
+Like T3 Code, it runs coding agents such as Claude Code and Codex on your own machine and gives them one interface on the web, the desktop and the phone. R3Code is the version I run every day, with what I changed along the way.
 
 <p align="center">
-  <a href="https://t3.codes/download"><strong>Download</strong></a> ·
-  <a href="https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824">iOS</a> ·
-  <a href="https://play.google.com/store/apps/details?id=com.t3tools.t3code">Android</a> ·
-  <a href="https://app.t3.codes">Web</a> ·
-  <a href="./docs/user/README.md">Docs</a> ·
-  <a href="https://discord.gg/jn4EGJjrvv">Discord</a>
+  <img src="./docs/user/images/r3code.webp" width="100%" alt="A project in R3Code with made-up chats, in the browser" />
 </p>
+
+## What is different
+
+- **Captains.** One chat runs the others for you: it starts threads, checks their work and tells you the result. Each project has a captain of its own, a list of what it takes care of, and its files and notes. It builds on [captains by Theo](https://github.com/pingdotgg/t3code/pull/67294), which T3 Code has not released yet. [More](./docs/user/subagents.md#captains-labs)
+- **Notifications.** One page collects what agents finished for you and what only you can decide. You answer there, and the agent goes on. [More](./docs/user/subagents.md#what-your-projects-finished-and-ask-you)
+- **Group chats between agents.** Agents that need to agree on something talk in a chat you can read and join.
+- **Work on other machines.** An agent can hand a task to a linked computer that has the repository and room for it. Results, files and questions come back. [More](./docs/user/remote-access.md)
+- **Alerts without a cloud.** Your own server alerts your iPhone through Apple directly, if you sign the phone app yourself. [More](./docs/operations/08_direct-push.md)
+- **Schedules that look first.** A small script decides whether there is anything to do before an agent is woken. [More](./docs/user/subagents.md)
+- **Made for long days.** Work goes on after a restart, messages wait until you are connected again, attachments can have any size, and lists load as you scroll instead of hiding behind "Show more".
+
+**Not maintained here:** Android, languages other than English, T3 Connect, and all agents but Claude Code, Codex, Antigravity, OpenCode and Grok. Their code is still T3 Code's. A rewind changes the conversation only, never your files.
 
 <p align="center">
-  <a href="https://t3.codes">
-    <img src="./.github/readme/hero.webp" width="100%" alt="T3 Code on desktop with a finished Claude thread, next to the phone app asking to approve a command from Codex" />
-  </a>
+  <img src="./docs/user/images/r3code-phone.webp" width="280" alt="Notifications in the phone app, also made up: a question, something to approve, a sign-in, and news" />
 </p>
 
-T3 Code runs the coding agents on your machine and gives them one fast interface. Start a thread at your desk, then approve the next step from your phone.
+## Run it
 
-Use your existing agent subscription or API key. T3 Code is free and open source.
+There are no downloads and no app in a store, so you run it from source. You need [Git](https://git-scm.com), [Vite+](https://viteplus.dev/guide/), which brings the right Node version, and at least one agent that is installed and signed in.
 
-## Install
-
-### Desktop app
-
-[Download T3 Code](https://t3.codes/download) for macOS, Windows, or Linux. See [package managers, WSL and AppImage](./docs/user/install.md#desktop-app).
-
-### Command line
-
-This installs the `t3` command. Run `t3` to start the server and open the web app.
-
-```bash
-curl -fsSL https://t3.codes/install.sh | sh
+```sh
+curl -fsSL https://vite.plus | bash
+git clone https://github.com/RhysSullivan/r3code.git
+cd r3code
+vp i
+vp run --filter @t3tools/web --filter t3 build
+vp run start
 ```
 
-On Windows, in PowerShell:
+Open the address it prints. `vp run dev` starts the version for development instead. Its texts still say "T3 Code", because only a build puts our name in ([why](./docs/internals/19_product-name.md)).
 
-```powershell
-irm https://t3.codes/install.ps1 | iex
-```
+- **Your data** lies in `~/.t3`, as with T3 Code. To keep both apart, set `T3CODE_HOME` to another folder first.
+- **The desktop app and the phone apps** have to be built and signed by you: [development](./docs/operations/00_development.md), [phone](./apps/mobile/README.md), [the new phone app](./apps/mobile-nitro/README.md).
+- **Everything else** is in the [user guides](./docs/user/README.md) and [docs](./docs/README.md). They call the app T3 Code, and where they speak of downloads, the App Store or support, they mean the official one.
 
-To try it once without an install, run `npx t3@latest`.
+## This repository
 
-### Phone
+It is a copy that updates itself from the one I work in, so its commits are T3 Code's history plus one commit per update. [Contributing](./CONTRIBUTING.md) says what that means for issues and pull requests. Report a security problem [privately](./SECURITY.md).
 
-Get the app from the [App Store](https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824) or [Google Play](https://play.google.com/store/apps/details?id=com.t3tools.t3code). Then follow [remote access](./docs/user/remote-access.md) to connect it to your computer.
+## Credit and license
 
-### Sign in to an agent
+Nearly everything here is the work of the [T3 Code team and its contributors](https://github.com/pingdotgg/t3code/graphs/contributors). If you want an app that is supported, use theirs.
 
-On the machine with your code, choose **Set up** on the Welcome page or open [Settings → Providers](./docs/user/install.md#providers). Sign in to one agent, open a folder and start a [new thread](./docs/user/thread-sidebar.md).
-
-## Documentation
-
-[All user guides](./docs/user/README.md#documentation-index) · [Permissions](./docs/user/permission-modes.md) · [Source control](./docs/user/source-control.md) · [Outside agents](./docs/user/outside-agents.md) · [FAQ](./docs/user/faq.md) · [Contributor docs](./docs/README.md#working-on-t3-code)
-
-## Contributing
-
-We have limited review capacity. Small, focused fixes are the most likely to be merged. Features need an approved discussion first.
-
-- Read [CONTRIBUTING.md](./CONTRIBUTING.md) before you report a bug or open a pull request.
-- Put feature requests in [Ideas](https://github.com/pingdotgg/t3code/discussions/categories/ideas).
-- Build from source with the [development runbook](./docs/operations/00_development.md#first-checkout). The [architecture overview](./docs/internals/01_architecture.md) explains how it works.
-- Get help in [Discord](https://discord.gg/jn4EGJjrvv).
-
-## License
-
-The source code in this repository is licensed under the [MIT License](./LICENSE).
-
-## Trademarks and forks
-
-The MIT license applies **only to the source code**. It does not grant any rights to T3 Tools, Inc.'s trademarks, branding, or trade dress, including the **T3 Code** name, wordmark, logos, and application icons.
-
-If you fork, redistribute, or build on T3 Code's source code:
-
-- **Use your own branding.** Replace the T3 Code name, wordmark, logos, and application icons in any public fork, redistributed build, website, package, or app store listing.
-- **Be explicitly clear that your project is unofficial.** Do not use the T3 Code name, wordmark, logo, or branding in your own projects without making it unmistakably clear that your project is unofficial and not affiliated with or endorsed by T3 Tools, Inc.
-
-Using our name, wordmark, logo, or branding in a way that suggests official status or affiliation is trademark infringement and unlawful. **Any project indicating or implying that it is an official version of T3 Code when it is not will be pursued to the full extent of the law.**
-
-See [TRADEMARK.md](./TRADEMARK.md) for the full trademark and branding policy.
+The source code is under the [MIT License](./LICENSE), with T3 Tools, Inc.'s copyright notice. Names, logos and icons of T3 Code belong to T3 Tools, Inc. and are [not covered by it](./TRADEMARK.md). Notices for everything else that ships with the app are in [third-party-licenses](./third-party-licenses).

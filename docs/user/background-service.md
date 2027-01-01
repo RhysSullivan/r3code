@@ -47,6 +47,21 @@ If an agent is missing, set **Settings → Providers → Command** to its absolu
 - Linux needs systemd user services and lingering. For memory pressure run `t3 service protect` as your user, review the changes before granting sudo, then restart the service. Reverse with `t3 service protect --undo`.
 - On macOS and Windows stay logged in and lock the screen. On macOS, if protected folders fail, grant Full Disk Access to the `t3` path in `~/Library/LaunchAgents/com.t3tools.t3code.service.plist`.
 
+### Memory limits for agents
+
+On Linux with systemd, all agents together can use two thirds of the machine's memory. One agent session, terminal or preview browser can use a third of it, or 16 GiB if that is more. Codex, OpenCode and Cursor run several threads in one process, so for them only the shared limit applies.
+
+At a limit, Linux first drops file caches, then stops a process under that limit, normally the one using the most memory. The rest of the agent session keeps working, and T3 Code tells the agent what happened and what the limit is. A terminal closes with everything in it.
+
+To choose other limits, set either value in `service.env`, in GiB, and run `t3 service restart`:
+
+```dotenv
+T3CODE_AGENT_SESSION_MEMORY_GB=48
+T3CODE_AGENTS_MEMORY_GB=120
+```
+
+The shared limit covers every T3 Code server your user runs on the machine.
+
 ## Troubleshooting
 
 Run `t3 service status` on the host to see the log path and health checks:

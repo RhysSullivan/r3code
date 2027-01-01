@@ -78,6 +78,6 @@ t3 workflow store set <key> '<json>'
 
 ## Follow runs and answer questions
 
-Keep the original server online and Workflows enabled. In the command palette choose **Open workflows → Needs you**. Select the run, press a choice number and Enter. **All runs** shows steps, agent threads and failures.
+Keep the original server online and Workflows enabled. In the command palette choose **Open workflows → Questions**. Select the run, press a choice number and Enter. **All runs** shows steps, agent threads and failures.
 
 Failed code steps retry after 5, 20 and 80 minutes. Choose **Resume** to retry now or restart a failed agent step. Cancel permanently stops active turns and child runs.

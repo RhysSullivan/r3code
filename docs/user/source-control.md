@@ -39,7 +39,7 @@ On web and desktop enable **Settings → Appearance → Thread details → Git a
 
 Choose **Add Project** to select a host or paste a Git URL. **New project** initializes a repository under `~/.t3/projects`. For a local repo without a remote, **Git actions → Publish Repository** adds `origin` and pushes your commits.
 
-## Review turn changes
+## Review changes
 
 On web or desktop open **Diff** in the right panel. In the source picker choose **Latest turn** or **Turn** and a number. Select lines and leave comments, then send the collected feedback from the composer. These comments go to the agent.
 

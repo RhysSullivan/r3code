@@ -4,7 +4,7 @@
 
 Drag, paste or pick up to 100 files. Mobile also accepts shares from other apps. Uploads start immediately on the thread's machine. Wait for them to finish before sending or reloading.
 
-- Images allow 10 MiB each and 80 MiB total. Other files allow 50 MiB each, up to 2 GiB on web and desktop for local or direct LAN/Tailscale connections. Provider limits still apply. Most agents get a video path. [Antigravity](./providers-antigravity.md#skills-and-attachments) can send video to Gemini.
+- Files and images can have any size that fits on the drive of the thread's machine. The agent sees a picture over 10 MiB scaled down and gets the path of the original. Provider limits still apply. Most agents get a video path. [Antigravity](./providers-antigravity.md#skills-and-attachments) can send video to Gemini.
 - On local desktop, **Folder…** gives the agent a path without uploading.
 - When answering an agent's **question**, choose **Attach files**, paste an image or tap the mobile attachment button. Only custom answers support files. The 100-file limit covers the entire set of answers. The agent gets saved paths.
 - Messages allow 120,000 characters. Pastes of 32 KiB or more become files. `Cmd/Ctrl+Shift+V` pastes inline and **skips [secret detection](./secrets.md)**.
@@ -23,15 +23,27 @@ Choose **Settings → Chat → Follow-up behavior → Queue** for the next turn 
 
 Find queued messages below the conversation or above the mobile composer. **Edit** preserves your draft. **Remove** cancels. **Send now** steers immediately, except for slash commands that must wait. On web and desktop, `Option/Alt+Up` at the start of the draft edits the newest queued message.
 
-After a stop or restart, choose **Resume** in an empty composer to release paused messages. Mobile queues offline and resumes uploads on reconnect.
+After a stop, choose **Resume** in an empty composer to release paused messages. After a server restart, queued messages go out in order by themselves once the interrupted turn has finished. They pause instead if **Continue threads after restarts** is off, or if they are more than a day old.
+
+## Send while disconnected
+
+A message you send while T3 Code restarts or reconnects isn't lost. It shows in the chat as **Sends once reconnected** and goes out by itself, once and in order, when the connection returns. It keeps its attachments and quoted reply, also if you reload the page or close the app. Remove it to stop it from being sent.
+
+On the web and desktop, a first message that needs a new worktree waits in the composer instead. After a reload, send it again.
+
+If the server refuses a message, it shows **Not sent** with the reason. Choose **Try again** to send it again. If your composer is empty, the text returns there instead.
+
+On mobile, drafts and waiting messages also survive signing out of T3 Connect. They return when you sign in to the same account.
 
 ## Prompt stash
 
 On web and desktop, `Cmd/Ctrl+S` stashes a draft after uploads finish. Press it in an empty composer to restore. Uploaded files require the original environment and expire after 24 hours. Choose **Attach again** if needed. Use Up and Down in an empty composer to recall sent prompts.
 
+On mobile, tap **+ → Stash prompt** to set aside the draft, including attachments and context. Open **+ → Stashed prompts** in any chat connected to the same environment on this device. Pick a prompt to restore or delete it. If you already have a draft, **Swap with current draft** stashes it and puts the selected prompt in the composer. Nothing is sent until you tap Send.
+
 ## Edit an earlier prompt
 
-Choose **Edit from here** on web or desktop. **Revert and keep changes** rewinds the conversation and preserves files. **Revert files too** restores the checkpoint, **discarding your own later edits**. It requires an unshared worktree. Rewind needs provider support and can't undo external actions.
+Choose **Edit from here** on web or desktop to rewind the conversation to before that message. Files stay as they are. Rewind needs provider support and can't undo external actions.
 
 ## Commands and skills
 

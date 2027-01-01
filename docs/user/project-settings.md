@@ -27,6 +27,14 @@ Open **Settings → Scheduled tasks**. Choose a new thread each run, continue on
 
 - **Once** uses your local time and catches up when the server returns. Recurring fixed times use the environment's time zone. A slot more than ten minutes late is missed.
 - Use **Run now** to test (except webhooks). Pause or resume from the list. Successful silent checks can settle without a notification.
+  A task can have a **gate script** that decides whether it runs, so an agent is not woken just to look. Ask an agent to set one up, or see `t3 ask --help` for a complete example:
+
+- The script keeps what it saw last in `$T3_STATE`, a folder that is removed with the task.
+- `t3 ask` puts one question about new text to a small model that has no tools.
+- `t3 thread start` and `t3 thread send` start and message agents under the thread that wrote the script, with no more rights than that thread. A script cannot answer questions meant for you.
+- Runs posted to a thread use that thread's model and read its whole history. An agent can give routine runs a smaller model instead. They work in a thread of their own, which stays out of your way, and message the first thread only when something needs it.
+- What a check found is kept until an agent has read it. If the run cannot start, it is tried again for a day with growing pauses, also after a restart, and the task's row shows the next try. After that the task's thread gets the message.
+- A check pauses and tells its thread when it has woken an agent 48 times or asked 200 questions in a day. The task's row shows when it last checked and what it used today.
 
 ### Webhook automations
 

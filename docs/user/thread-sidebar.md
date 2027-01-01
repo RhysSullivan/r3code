@@ -1,5 +1,22 @@
 # Working with threads
 
+## Projects, Notifications and Threads
+
+The sidebar is one list with these parts. Select a heading to fold its part away:
+
+- **Projects**: The **+** beside the heading adds one.
+- **Notifications** is one feed of [what your projects finished and what they ask you](./subagents.md#what-your-projects-finished-and-ask-you), and what any other chat needs you for, from every machine. A dot beside the heading means something came in that you haven't seen yet. It clears once the newest message has been on screen for a second. What waits for you stands on top, marked **Reply**, **Approve**, **Sign in** or **To do**, and the number beside the heading counts it. The mark stays when you only read it, and goes once you reply, settle it, or its agent needs nothing any more. Everything without a mark is news.
+- **Group chats** are the chats agents have with each other. The part shows once there is one, and only while **Settings → Labs → Group chats** is on. A dot means an agent mentioned you.
+- **Threads**: The **+** beside the heading starts one. A mark beside it shows when a thread is working or asks you something.
+
+Older entries load as you scroll. The headings below **Projects** stay at the bottom while their part is further down. Select one to go there. In a low window, only **Threads** stays.
+
+In the mobile app, each of these is a page of its own, one tap away in the tab bar. A dot there means that something in it is new or waits for you. The app opens on the page you left it on, and tapping an alert opens its chat with Notifications behind it. Sections that the tab bar has no room for, such as Usage, are at the top of **Settings**, and **Settings → Navigation tabs** changes the order.
+
+On web and desktop, the sidebar is where you left it after a reload. **Go to Notifications** and **Go to Group chats** in the command palette (`mod+k`) open the sidebar and go there. The arrow keys then move through it, and `Enter` opens a row.
+
+To find a thread, search for its title or its messages in the command palette. On a phone, use search in the thread list.
+
 ## Start a thread
 
 Choose **New thread** and a project. On web or desktop, Shift-click to use the current project. Mobile reuses the last project unless you turn off **Settings → General → Use last project**.
@@ -20,7 +37,7 @@ For a missing workspace, restore it and choose **Check again**, **Choose folder*
 
 ## Find and organize work
 
-- Search by title, branch, PR, project or message with `Cmd/Ctrl+K` or mobile thread search. Quote an exact phrase. Missing results? On web or desktop check **Projects → All environments** beside Search. Drag the left window edge to restore a hidden sidebar.
+- Search by title, branch, PR, project or message with `Cmd/Ctrl+K` or mobile thread search. Quote an exact phrase. Drag the left window edge to restore a hidden sidebar.
 - **Copy reference** prefers the PR. Use **Copy link** (**Copy thread** on mobile) for the conversation or **Copy other → Thread ID** for scripts.
 - Pin or drag threads to reorder them. On mobile use **Arrange threads**. **Settings → General → Working section** moves busy threads out of Active until they finish or need you. **Boring sidebar (group by project)** disables this and manual thread ordering.
 - Enable **Settings → Labs → Thread groups** on each machine. From the thread menu choose **Add to group**, **Move to group** or **Remove from group** (long-press → **More** on mobile). Use the group menu to start a thread, edit or ungroup. Reopen a settled member to find a fully settled group. Joining an entirely snoozed group can snooze the new member too.

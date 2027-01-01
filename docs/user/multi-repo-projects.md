@@ -25,7 +25,7 @@ T3 Code automatically discovers every Git repository inside the project folderâ€
 
 ## Review, commit, and open pull requests
 
-- **Turn diffs**: Each turn groups changed files by repository. In the Diff pane (web/desktop), **Uncommitted**, **Changes**, and **Commits** read one repository at a time via the repository picker. See [Review turn changes](./source-control.md#review-turn-changes).
+- **Diffs**: In the Diff pane (web/desktop), **Uncommitted**, **Changes**, and **Commits** read one repository at a time via the repository picker. See [Review changes](./source-control.md#review-changes).
 - To commit, push, or open a PR on web and desktop, [turn on Git actions](./source-control.md#show-git-actions) and expand a repository. If the list is hidden, turn on **Repositories** too. On mobile, open **Git controls**. Use **Other repositoriesâ€¦** to include untouched repos. PRs link under their own repository.
 
 ## Worktree threads
@@ -34,6 +34,7 @@ T3 Code automatically discovers every Git repository inside the project folderâ€
 
 - Choose repositories from the repositories control next to the workspace picker before sending (all repos are selected by default when there are 8 or fewer; none when more; repos with no commits are excluded).
 - Add more repositories to a running thread from **Other repositoriesâ€¦** (web/desktop) or the mobile Git sheet.
+- Agents that ask for a worktree, and scheduled tasks, name the repositories they change when there are more than 8. A request that names none is refused, since each copy of a large workspace takes gigabytes.
 - Each repository branches from the thread's base branch if it has one, otherwise its own default branch.
 - In a plain project folder, files outside repositories are linked (shared) rather than copiedâ€”editing them affects all threads.
 
@@ -85,7 +86,6 @@ T3 Code prompts you to approve the exact `create` and `remove` command strings o
 - Agents can never approve commands and must be in **Full access** to trigger `worktreeLayout` or worktree-creation setup scripts.
 - Administrators can disable layout commands with [`worktreeLayoutCommands`](./managed-policy.md#other-capabilities).
 
-## Rewind and limits
+## Limits
 
-- **Rewind**: Restores every repository with an earlier snapshot. Plain-folder files outside repositories and repositories with no earlier snapshot keep their current contents (the rewind reports any skipped repos).
-- **Limits**: Git actions run one repository at a time; only the project folder's `t3.json` is read; the Diff pane repository picker and plain-folder base branch field are web/desktop only.
+Git actions run one repository at a time. Only the project folder's `t3.json` is read. The Diff pane repository picker and plain-folder base branch field are web/desktop only.

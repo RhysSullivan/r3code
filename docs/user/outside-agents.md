@@ -48,7 +48,8 @@ t3 thread list
 
 - Pass `--worktree <base-branch>`, `--title` / `--generate-title`, `--provider <id> --model <slug>`, `--option id=value` (e.g. `reasoningEffort=high` for Codex, `effort=high` for Claude), or `-` to read the prompt from stdin.
 - Without `--worktree`, a thread starts where the project's new threads do by default. Pass `--local` to start it in the project folder even when that default is a new worktree.
+- A thread an agent starts is listed under that agent's chat. A script outside any chat names the one it works for with `--for <threadId>`, or `--for <environmentId>/<threadId>` when that chat is on a linked machine.
 - `--wait` prints the reply and exits `1` on failure/stop or `2` when waiting for user input. Add `--json` for structured output including the thread ID.
 - `configure` changes the next turn's model. Wait for idle before switching providers.
-- `send` answers a pending question. Use `--fresh` for a new session after answering. Literal `/clear` here sends text.
+- `send` never answers a pending question and waits for its own turn. Answer in T3 Code. With `--fresh` it exits with an error until the question is answered. Literal `/clear` here sends text.
 - Use `t3 thread unsettle` or send a message to reopen.

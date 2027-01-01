@@ -18,8 +18,11 @@ connected hosts once. Client preferences stay local.
 ## Turn completion and checkpoints
 
 Provider duration and activity end with the provider turn. Until its checkpoint commits,
-readers show capture pending and commands wait behind it. Keep checkpoints off the user's branch.
-Reject unsupported conversation rollback before touching files. Only the server decides settlement.
+readers show capture pending and commands wait behind it; only a rewind overtakes it.
+Checkpoints record where a conversation can rewind to. This fork saves, compares and restores
+no files with them, unlike upstream: a rewind changes the conversation only, also when an older
+app asks for the files. Older checkpoints still decode, whatever their status and files.
+Reject unsupported conversation rollback first. Only the server decides settlement.
 
 ## Desktop process isolation
 

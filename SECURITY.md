@@ -1,7 +1,10 @@
 # Security
 
-Report vulnerabilities to [security@t3.codes](mailto:security@t3.codes). The
-[security policy](.github/SECURITY.md) covers disclosure and safe harbor.
+R3Code is an unofficial fork of T3 Code. Report a vulnerability that T3 Code has as
+well to [security@t3.codes](mailto:security@t3.codes), under
+[its policy](https://github.com/pingdotgg/t3code/blob/main/.github/SECURITY.md). Report
+one that only this fork has privately, with **Report a vulnerability** in the Security
+tab of this repository. Never open an issue for either.
 
 The rest of this file is for agents and maintainers auditing T3 Code or triaging
 reports. It defines who is trusted with what, which boundaries a real finding
