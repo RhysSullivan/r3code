@@ -1,3 +1,4 @@
+import { resolveInterfaceDirectory } from "@t3tools/shared/liveInterface";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -13,7 +14,7 @@ import * as Electron from "electron";
 
 import type { CustomFrontendSource } from "../app/DesktopCustomFrontend.ts";
 import { unavailableHtml } from "../window/DesktopFrontendPages.ts";
-import { proxyRequest } from "./FrontendServer.ts";
+import { proxyRequest, type ProxySource } from "./FrontendServer.ts";
 
 export const DESKTOP_HOST = "app";
 const DESKTOP_PRODUCTION_SCHEME = "t3code";
@@ -55,11 +56,17 @@ export class ElectronProtocolUnregistrationError extends Schema.TaggedError<Elec
   }
 }
 
+interface BundledInterface {
+  readonly assetDirectory: string;
+  /** Where a deploy can publish an interface newer than the one in this app. */
+  readonly published?: { readonly baseDir: string; readonly appVersion: string };
+}
+
 export type DesktopProtocolRegistrationInput = {
   readonly scheme: string;
   readonly clerkFrontendApiHostname: string | undefined;
   readonly custom: () => CustomFrontendSource | undefined;
-} & ({ readonly assetDirectory: string } | { readonly targetOrigin: URL });
+} & (BundledInterface | { readonly targetOrigin: URL });
 
 export class ElectronProtocol extends Context.Service<
   ElectronProtocol,
@@ -145,6 +152,24 @@ const registerDesktopSchemePrivileges = Effect.sync(registerDesktopSchemePrivile
 
 export const layerSchemePrivileges = Layer.effectDiscard(registerDesktopSchemePrivileges);
 
+const serveBundledInterface = Effect.fn("desktop.protocol.serveInterface")(function* (
+  request: Request,
+  source: BundledInterface,
+) {
+  const directory = source.published
+    ? yield* resolveInterfaceDirectory({
+        baseDir: source.published.baseDir,
+        bundledDirectory: source.assetDirectory,
+        bundledVersion: source.published.appVersion,
+      })
+    : source.assetDirectory;
+  const response = yield* serveDesktopAsset(request, directory, false);
+  // A page opened before the interface was replaced still loads its own chunks.
+  return response.status === 404 && directory !== source.assetDirectory
+    ? yield* serveDesktopAsset(request, source.assetDirectory, false)
+    : response;
+});
+
 const serveDesktopAsset = Effect.fn("desktop.protocol.serveAsset")(function* (
   request: Request,
   assetDirectory: string,
@@ -217,10 +242,12 @@ export const make = Effect.gen(function* () {
           try: () => {
             Electron.protocol.handle(input.scheme, async (request) => {
               const custom = input.custom();
-              const source = custom ?? input;
+              const source: CustomFrontendSource | BundledInterface | ProxySource = custom ?? input;
               const response = await runPromise(
                 "assetDirectory" in source
-                  ? serveDesktopAsset(request, source.assetDirectory, !!custom)
+                  ? custom
+                    ? serveDesktopAsset(request, source.assetDirectory, true)
+                    : serveBundledInterface(request, source)
                   : proxyRequest(request, source, DESKTOP_HOST).pipe(
                       Effect.catchTags({
                         ElectronProtocolFetchError: (error) =>

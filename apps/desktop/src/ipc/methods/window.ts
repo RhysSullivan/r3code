@@ -408,6 +408,8 @@ export const setTheme = DesktopIpc.makeIpcMethod({
   handler: Effect.fn("desktop.ipc.window.setTheme")(function* (theme) {
     const electronTheme = yield* ElectronTheme.ElectronTheme;
     yield* electronTheme.setSource(theme);
+    const settings = yield* DesktopAppSettings.DesktopAppSettings;
+    yield* settings.setMainWindowTheme(theme);
   }),
 });
 

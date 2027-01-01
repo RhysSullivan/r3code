@@ -172,7 +172,10 @@ function runShellEnvironment(input: {
   return Effect.acquireUseRelease(
     Effect.sync(() =>
       vi.spyOn(NodeOS, "userInfo").mockReturnValue({
-        ...NodeOS.userInfo(),
+        uid: 501,
+        gid: 20,
+        username: "test",
+        homedir: "/test-home",
         shell: input.userShell ?? null,
       }),
     ),

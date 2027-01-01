@@ -6,6 +6,7 @@ import { defaultInclude, defineConfig } from "vite-plus";
 import { Rolldown } from "vite-plus/pack";
 
 import { isDesktopRuntimeExternalDependency } from "../../scripts/lib/desktop-external-packages.ts";
+import { productNamePlugin } from "../../scripts/lib/product-name-build.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 import { testWorkerLimit } from "../../packages/shared/src/testing/workerLimit.ts";
 
@@ -132,7 +133,7 @@ export default defineConfig({
       },
       outputOptions: { codeSplitting: false },
       entry: ["src/main.ts"],
-      plugins: [rawAssets],
+      plugins: [rawAssets, productNamePlugin()],
       clean: true,
       deps: {
         alwaysBundle: (id) => !id.startsWith("node:") && !isMainProcessExternal(id),
@@ -147,6 +148,7 @@ export default defineConfig({
       dts: false,
       sourcemap: true,
       outExtensions: () => ({ js: ".cjs" }),
+      plugins: [productNamePlugin()],
       define: publicConfigDefine,
       entry: [
         "src/app/DesktopWaylandOutputWorker.ts",
@@ -170,6 +172,7 @@ export default defineConfig({
       dts: false,
       sourcemap: true,
       outExtensions: () => ({ js: ".cjs" }),
+      plugins: [productNamePlugin()],
       entry: ["src/boot.ts", "src/compileCache.ts", "src/serverCompileCache.ts"],
       clean: false,
       deps: {
@@ -182,6 +185,7 @@ export default defineConfig({
       dts: false,
       sourcemap: true,
       outExtensions: () => ({ js: ".cjs" }),
+      plugins: [productNamePlugin()],
       define: publicConfigDefine,
       entry: ["src/preload.ts"],
       deps: {
@@ -196,7 +200,7 @@ export default defineConfig({
       sourcemap: true,
       outExtensions: () => ({ js: ".cjs" }),
       entry: ["src/preview-pick-preload.ts"],
-      plugins: [pageWorldFunction()],
+      plugins: [pageWorldFunction(), productNamePlugin()],
       deps: {
         alwaysBundle: (id) => id === "@t3tools/shared/keybindingMatching",
       },
@@ -207,6 +211,7 @@ export default defineConfig({
       dts: false,
       sourcemap: true,
       outExtensions: () => ({ js: ".cjs" }),
+      plugins: [productNamePlugin()],
       entry: ["src/preview-pip-preload.ts"],
     },
     {
@@ -216,6 +221,7 @@ export default defineConfig({
       dts: false,
       sourcemap: true,
       outExtensions: () => ({ js: ".cjs" }),
+      plugins: [productNamePlugin()],
       entry: ["src/mac-permission-preload.ts"],
     },
   ],

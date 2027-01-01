@@ -23,6 +23,7 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopPrimaryPaste from "../app/DesktopPrimaryPaste.ts";
 import { makeComponentLogger } from "../app/DesktopObservability.ts";
 import * as DesktopState from "../app/DesktopState.ts";
+import { isWaylandSession } from "../snapShot/snapShot.ts";
 import { writeClipboardPng } from "../electron/ElectronClipboard.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
 import * as ElectronPowerMonitor from "../electron/ElectronPowerMonitor.ts";
@@ -350,6 +351,7 @@ function restoredOnAnotherDisplay(
 function makeWindowStateReader(
   window: Electron.BrowserWindow,
   initialState: WindowState | null,
+  initialMaximizedBounds?: () => DisplayBounds | undefined,
 ): () => WindowState | null {
   let lastState = initialState;
   return () => {
@@ -361,13 +363,18 @@ function makeWindowStateReader(
     if (window.isMinimized()) {
       return lastState;
     }
-    const isMaximized = window.isMaximized();
+    const restoreBounds = initialMaximizedBounds?.();
+    const isMaximized = restoreBounds !== undefined || window.isMaximized();
     let bounds = window.getBounds();
     let displayId: number | undefined;
     if (window.isFullScreen() || isMaximized) {
       const displays = readDisplayBoundsOrEmpty();
       displayId = displayMatching(bounds, displays)?.id;
-      bounds = normalBoundsOnWindowDisplay(window.getNormalBounds(), bounds, displays);
+      bounds = normalBoundsOnWindowDisplay(
+        restoreBounds ?? window.getNormalBounds(),
+        bounds,
+        displays,
+      );
     }
     const normalizedBounds = DesktopAppSettings.normalizeMainWindowBounds({
       x: Math.round(bounds.x),
@@ -652,8 +659,12 @@ export const make = Effect.gen(function* () {
     const applicationUrl = getDesktopUrl(environment.isDevelopment);
     const iconPaths = yield* assets.iconPaths;
     const iconOption = getIconOption(iconPaths, environment.platform);
-    shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;
     const persistedSettings = yield* desktopSettings.get;
+    // Electron paints the native background before the renderer can send its theme.
+    shouldUseDarkColors =
+      persistedSettings.mainWindowTheme === "system"
+        ? yield* electronTheme.shouldUseDarkColors
+        : persistedSettings.mainWindowTheme === "dark";
     const persistedBounds = persistedSettings.mainWindowBounds;
     const displayBoundsResult = yield* Effect.sync(() => {
       try {
@@ -716,11 +727,34 @@ export const make = Effect.gen(function* () {
     let boundsPersistFiber: Fiber.Fiber<void, never> | undefined;
     let pendingBoundsPersistFiber: Fiber.Fiber<void, never> | undefined;
     let boundsPersistenceEnabled = persistedBounds === null || restoredPersistedBounds;
+    // X11 maps the first painted frame before its maximize resize reaches Chromium.
+    // Lay it out at the work area while hidden and retain the real frame for Restore.
+    let restoreBounds: DisplayBounds | undefined;
+    if (
+      environment.platform === "linux" &&
+      persistedSettings.mainWindowMaximized &&
+      restoredPersistedBounds &&
+      !isWaylandSession(environment.platform, env)
+    ) {
+      restoreBounds = persistedBounds;
+      window.setBounds(Electron.screen.getDisplayMatching(persistedBounds).workArea);
+      window.once("unmaximize", () => {
+        restoreBounds = undefined;
+        window.setBounds(
+          normalBoundsOnWindowDisplay(
+            persistedBounds,
+            window.getBounds(),
+            readDisplayBoundsOrEmpty(),
+          ),
+        );
+      });
+    }
     const readPersistableState = makeWindowStateReader(
       window,
       restoredPersistedBounds
         ? { bounds: persistedBounds, isMaximized: persistedSettings.mainWindowMaximized }
         : null,
+      () => restoreBounds,
     );
     const fallbackWindowBounds = boundsPersistenceEnabled
       ? null

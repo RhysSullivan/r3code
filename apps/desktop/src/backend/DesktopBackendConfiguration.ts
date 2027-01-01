@@ -32,6 +32,7 @@ import * as DesktopCliShim from "../app/DesktopCliShim.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopState from "../app/DesktopState.ts";
 import * as DesktopServerExposure from "./DesktopServerExposure.ts";
+import { resolveServerEnvironment } from "./DesktopServerOverride.ts";
 import { m } from "../i18n/messages.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
@@ -890,26 +891,38 @@ export const make = Effect.gen(function* () {
   });
 
   const buildWindowsPrimaryConfig = Effect.gen(function* () {
+    // First, since it can wait for a deploy, and the token below is only good for a while.
+    const resolved = yield* resolveServerEnvironment().pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+    );
+    const serverEnvironment = resolved ?? environment;
     const shared = yield* sharedInputs;
     const resourceMonitorPath = yield* resolveResourceMonitorPath().pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+      Effect.provideService(DesktopEnvironment.DesktopEnvironment, serverEnvironment),
     );
     const cliPath = yield* DesktopCliShim.install.pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
-      Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+      Effect.provideService(DesktopEnvironment.DesktopEnvironment, serverEnvironment),
     );
     const shellEnvironmentPrepared = yield* shellEnvironment.installIntoProcess;
-    return yield* resolvePrimaryStartConfig({
+    const config = yield* resolvePrimaryStartConfig({
       ...shared,
       resourceMonitorPath,
       cliPath,
       shellEnvironmentPrepared,
       desktopAppUpdate: yield* Ref.get(desktopState.canInstallUpdates),
     }).pipe(
-      Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
+      Effect.provideService(DesktopEnvironment.DesktopEnvironment, serverEnvironment),
       Effect.provideService(DesktopServerExposure.DesktopServerExposure, serverExposure),
     );
+    return resolved === null
+      ? {
+          ...config,
+          preflightFailure: Option.some({ reason: "the app is being replaced", fatal: false }),
+        }
+      : config;
   });
 
   // Resolve on each restart so toggling wsl-only takes effect without recreating the pool.

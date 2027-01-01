@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { DesktopSnapShotId } from "@t3tools/contracts/ipc";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
@@ -28,7 +29,10 @@ vi.mock("electron", async (importOriginal) => ({
         bounds: { x: 0, y: 0, width: 1920, height: 1080 },
       },
     ]),
-    getDisplayMatching: vi.fn(() => ({ workAreaSize: { width: 1024, height: 1040 } })),
+    getDisplayMatching: vi.fn(() => ({
+      workAreaSize: { width: 1024, height: 1040 },
+      workArea: { x: 0, y: 0, width: 1024, height: 1040 },
+    })),
   },
 }));
 
@@ -280,6 +284,7 @@ function layerTest(input: {
     get: Effect.sync(() => desktopSettings),
     getPreferences: Effect.sync(() => desktopSettings),
     load: Effect.sync(() => desktopSettings),
+    setMainWindowTheme: () => Effect.die("unexpected window theme update"),
     setMainWindowBounds: (bounds, isMaximized) =>
       Effect.gen(function* () {
         if (input.beforeMainWindowBoundsUpdate) {
@@ -709,6 +714,44 @@ describe("DesktopWindow", () => {
         assert.isTrue(Option.isNone(yield* Ref.get(mainWindow)));
         assert.equal(fake.send.mock.calls.length, 0);
       }).pipe(Effect.provide(layerTest({ window: fake.window, createCount, mainWindow })));
+    }),
+  );
+
+  it.effect("keeps the saved X11 restore frame when the first layout is maximized", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeBrowserWindow();
+      const bounds = { x: 50, y: 80, width: 900, height: 700 };
+      const area = { x: 0, y: 0, width: 1024, height: 1040 };
+      const updates: DesktopAppSettings.DesktopWindowBounds[] = [];
+      const layer = layerTest({
+        window: fake.window,
+        platform: "linux",
+        createCount: yield* Ref.make(0),
+        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+        mainWindowBoundsUpdates: updates,
+        desktopSettings: {
+          ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
+          mainWindowBounds: bounds,
+          mainWindowMaximized: true,
+        },
+      });
+      yield* Effect.gen(function* () {
+        const windows = yield* DesktopWindow.DesktopWindow;
+        yield* windows.ensureMain;
+        assert.deepEqual(fake.setBounds.mock.calls, [[area]]);
+        assert.isEmpty(fake.maximize.mock.calls);
+        fake.getNormalBounds.mockReturnValue(area);
+        fake.getBounds.mockReturnValue(area);
+        fake.isMaximized.mockReturnValue(true);
+        yield* windows.flushMainWindowBounds;
+        assert.isEmpty(updates);
+        fake.isMaximized.mockReturnValue(false);
+        fake.windowListeners.get("unmaximize")?.();
+        assert.deepEqual(fake.setBounds.mock.lastCall, [bounds]);
+      }).pipe(
+        Effect.provide(layer),
+        Effect.provideService(HostProcess.Environment, { XDG_SESSION_TYPE: "x11" }),
+      );
     }),
   );
 
@@ -1233,7 +1276,7 @@ describe("DesktopWindow", () => {
     { platform: "linux" as const, expectedHeight: 52 },
     { platform: "win32" as const, expectedHeight: 40 },
   ])(
-    "sets titleBarOverlay height to $expectedHeight on $platform",
+    "applies the saved dark theme and $expectedHeight title bar before showing on $platform",
     ({ platform, expectedHeight }) =>
       Effect.gen(function* () {
         const fakeWindow = makeFakeBrowserWindow();
@@ -1244,6 +1287,10 @@ describe("DesktopWindow", () => {
           mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
           platform,
           createdWindowOptions,
+          desktopSettings: {
+            ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
+            mainWindowTheme: "dark",
+          },
         });
 
         yield* Effect.gen(function* () {
@@ -1252,6 +1299,7 @@ describe("DesktopWindow", () => {
         }).pipe(Effect.provide(layer));
 
         assert.equal(createdWindowOptions.length, 1);
+        assert.equal(createdWindowOptions[0]?.backgroundColor, "#000000");
         const overlay = createdWindowOptions[0]?.titleBarOverlay;
         assert.isObject(overlay);
         if (typeof overlay === "object") {
