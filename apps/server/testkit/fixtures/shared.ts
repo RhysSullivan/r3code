@@ -209,6 +209,12 @@ export type OrchestratorFixtureInputStep =
       readonly inSubagentThread?: boolean;
     }
   | {
+      /** Waits until a helper of this run has had this many turns and none is still going. */
+      readonly type: "await_subagent_turns";
+      readonly targetRunIndex: number;
+      readonly count: number;
+    }
+  | {
       readonly type: "stop_background_work";
       readonly targetRunIndex: number;
     }
@@ -842,6 +848,14 @@ export function materializeFixtureInput(input: {
             { advanceClockAfter: false },
           );
           steps.push({ type: "await_no_background_work", threadId: ids.threadId });
+          break;
+        case "await_subagent_turns":
+          steps.push({
+            type: "await_subagent_turns",
+            threadId: ids.threadId,
+            runId: runIdFor(step.targetRunIndex),
+            count: step.count,
+          });
           break;
         case "release_replay_gate_after_waiting":
           steps.push({

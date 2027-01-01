@@ -10,6 +10,7 @@ import {
   type PreviewResizeInput,
   type PreviewAdjustInput,
   type PreviewSessionSnapshot,
+  type PreviewUserHold,
   PreviewInvalidUrlError,
   FILL_PREVIEW_VIEWPORT,
   PreviewSessionLookupError,
@@ -38,6 +39,7 @@ export class PreviewManager extends Context.Service<
       input: PreviewOpenInput & {
         readonly automationOwner?: string;
         readonly openerTabId?: string;
+        readonly userHold?: PreviewUserHold;
         /** Runs before the `opened` event publishes, so subscribers find state keyed by the tab. */
         readonly beforePublish?: (snapshot: PreviewSessionSnapshot) => void;
       },
@@ -217,6 +219,8 @@ export const make = Effect.gen(function* PreviewManagerMake() {
           : {}),
         ...(input.reveal === undefined ? {} : { reveal: input.reveal }),
         ...(input.openerTabId === undefined ? {} : { openerTabId: input.openerTabId }),
+        // Headless from the start, or a desktop would load the site in a page of its own.
+        ...(input.userHold === undefined ? {} : { userHold: input.userHold, headless: true }),
         updatedAt,
       };
       yield* SynchronizedRef.modifyEffect(stateRef, (state) =>

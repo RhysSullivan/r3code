@@ -93,6 +93,7 @@ import {
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("claudeAgent");
+const MAX_SOON_PROBE_RETRIES = 3;
 const CAPABILITIES_PROBE_TTL = Duration.minutes(5);
 
 const withoutUsage = (capabilities: ClaudeCapabilitiesProbe): ClaudeCapabilitiesProbe => {
@@ -274,6 +275,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             onSessionInit: (cwd) => Queue.offer(workspaceRescans, cwd).pipe(Effect.asVoid),
             modelCatalog,
             routeModelCatalog: modelRoutes.route,
+            installedVersion: Effect.suspend(() => snapshot.getSnapshot).pipe(
+              Effect.map((current) => current.version ?? undefined),
+            ),
           },
         ),
     });
@@ -567,6 +571,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     );
 
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
+    let failedProbes = 0;
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<ClaudeSettings>>({
       resolveMaintenance,
       getSettings: snapshotSettings.getSettings,
@@ -584,6 +589,14 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       awaitEnrichmentOnRefresh: true,
       // Counted from creation, the first check would land before the startup usage reading expires.
       delayFirstInterval: true,
+      // Clients hide Claude's models while its sign-in is unknown, so a failed probe is rechecked
+      // soon. A CLI that keeps failing, perhaps by hanging until the timeout, waits the full interval.
+      retryCheckSoon: (provider) => {
+        const probeFailed =
+          provider.enabled && provider.status === "warning" && provider.auth.status === "unknown";
+        failedProbes = probeFailed ? failedProbes + 1 : 0;
+        return probeFailed && failedProbes <= MAX_SOON_PROBE_RETRIES;
+      },
       enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(
           Effect.flatMap((maintenanceCapabilities) =>

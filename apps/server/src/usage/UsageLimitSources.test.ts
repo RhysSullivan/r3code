@@ -1,3 +1,5 @@
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as FileSystem from "effect/FileSystem";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { expect, it } from "@effect/vitest";
 import { AuthSessionId, EnvironmentId, RpcClientId } from "@t3tools/contracts/baseSchemas";
@@ -881,4 +883,41 @@ it.effect(
       );
     });
   },
+);
+
+it.effect("reads only typed local plan facts, independent of hub routing", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const file = (yield* fs.makeTempDirectoryScoped()) + "/plans.json";
+    expect(yield* UsageLimitSources.readPlanReport(file)).toBeUndefined();
+    yield* fs.writeFileString(file, "invalid data");
+    expect(yield* UsageLimitSources.readPlanReport(file)).toMatchObject({
+      error: "Plan readings unavailable.",
+      accounts: [],
+    });
+    const generatedAt = "2026-09-01T12:00:00.000Z";
+    yield* fs.writeFileString(
+      file,
+      JSON.stringify({
+        generatedAt,
+        accounts: [
+          { provider: "codex", number: 2, used: 28, status: "ready", email: "private@example.com" },
+        ],
+        pace: [],
+      }),
+    );
+    const result = yield* UsageLimitSources.readPlanReport(file);
+    expect(result).toEqual({
+      id: "local-plans",
+      kind: "plans",
+      label: "Shared plans",
+      checkedAt: generatedAt,
+      accounts: [],
+      report: {
+        generatedAt,
+        accounts: [{ provider: "codex", number: 2, status: "ready", used: 28 }],
+        pace: [],
+      },
+    });
+  }).pipe(Effect.provide(NodeFileSystem.layer)),
 );

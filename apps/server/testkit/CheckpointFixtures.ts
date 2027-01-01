@@ -18,11 +18,8 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/provi
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
-import * as CheckpointStore from "../src/checkpointing/CheckpointStore.ts";
-import * as WorkspaceFolders from "../src/workspace/WorkspaceFolders.ts";
 import { CodexProviderCapabilities } from "../src/orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import { TEST_PROVIDER_DRIVER, TEST_PROVIDER_INSTANCE_ID } from "./PersistenceFixtures.ts";
 
@@ -146,43 +143,6 @@ export function makeRootTurnNode(
 }
 
 const unused = (name: string) => () => Effect.die(new Error(`Unexpected call to ${name}`));
-
-export function checkpointStoreTestLayer(
-  overrides: Partial<CheckpointStore.CheckpointStore["Service"]> = {},
-): Layer.Layer<CheckpointStore.CheckpointStore> {
-  return Layer.succeed(CheckpointStore.CheckpointStore, {
-    isGitRepository: () => Effect.succeed(false),
-    prepareProjectCheckpoint: unused("CheckpointStore.prepareProjectCheckpoint"),
-    captureCheckpoint: unused("CheckpointStore.captureCheckpoint"),
-    resolveCleanHead: () => Effect.succeed(null),
-    captureHeadCheckpoint: unused("CheckpointStore.captureHeadCheckpoint"),
-    hasCheckpointRef: () => Effect.succeed(false),
-    listCheckpointRefs: () => Effect.succeed([]),
-    markCheckpointScope: () => Effect.void,
-    copyCheckpointRef: () => Effect.succeed(false),
-    copyCheckpointRefIfUnchanged: () => Effect.succeed(false),
-    prepareRestore: () => Effect.undefined,
-    isIndexLocked: () => Effect.succeed(false),
-    restoreCheckpoint: unused("CheckpointStore.restoreCheckpoint"),
-    saveIndex: unused("CheckpointStore.saveIndex"),
-    diffCheckpoints: unused("CheckpointStore.diffCheckpoints"),
-    listAuthoredPaths: () => Effect.succeed(null),
-    deleteCheckpointRefs: () => Effect.void,
-    ...overrides,
-  });
-}
-
-export function workspaceFoldersTestLayer(
-  overrides: Partial<WorkspaceFolders.WorkspaceFolders["Service"]> = {},
-): Layer.Layer<WorkspaceFolders.WorkspaceFolders> {
-  return Layer.succeed(WorkspaceFolders.WorkspaceFolders, {
-    forThread: () => Effect.succeed({ folders: [], extraRoots: [] }),
-    submodules: () => Effect.succeed([]),
-    list: unused("WorkspaceFolders.list"),
-    scan: unused("WorkspaceFolders.scan"),
-    ...overrides,
-  });
-}
 
 export function makeRollbackAdapter(options: {
   readonly instanceId: ProviderInstanceId;

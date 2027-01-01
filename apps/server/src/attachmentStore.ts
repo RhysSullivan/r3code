@@ -5,15 +5,21 @@ import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
 
-import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import {
+  PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+  type ChatAttachment,
+} from "@t3tools/contracts/chatAttachment";
 import {
   htmlRenderFromToolItem,
+  sentMessageExtrasFromToolItem,
   mcpAppFromToolItem,
   previewRecordingIdFromToolItem,
 } from "@t3tools/shared/toolOutput";
 
 import {
   attachmentStoragePaths,
+  largeAttachmentPiecesDir,
+  largeAttachmentsDir,
   normalizeAttachmentRelativePath,
   resolveAttachmentRelativePath,
 } from "./attachmentPaths.ts";
@@ -34,6 +40,8 @@ const THREAD_UUID_PATTERN = new RegExp(`^${ATTACHMENT_ID_UUID_PATTERN}$`);
 export const PENDING_ATTACHMENT_THREAD_SEGMENT = "pending";
 const PENDING_ATTACHMENT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const PARTIAL_UPLOAD_MAX_AGE_MS = 60 * 60 * 1000;
+/** Counted from the last piece, so an upload can go on the next day. */
+const RESUMABLE_UPLOAD_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 export function toSafeThreadAttachmentSegment(threadId: string): string | null {
   const segment = threadId
@@ -97,18 +105,35 @@ export function createAttachmentId(threadId: string, extension?: string): string
   return `${threadSegment}-${NodeCrypto.randomUUID()}${attachmentIdExtensionSuffix(extension)}`;
 }
 
+function deterministicUuid(parts: ReadonlyArray<string | number>): string {
+  const hash = NodeCrypto.createHash("sha256")
+    .update(JSON.stringify(parts))
+    .digest("hex")
+    .slice(0, 32);
+  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-${hash.slice(12, 16)}-${hash.slice(16, 20)}-${hash.slice(20)}`;
+}
+
 export function createDeterministicAttachmentId(
   threadId: string,
   stableKey: string,
 ): string | null {
   const threadSegment = toSafeThreadAttachmentSegment(threadId);
   if (!threadSegment) return null;
-  const hash = NodeCrypto.createHash("sha256")
-    .update(JSON.stringify([threadId, stableKey]))
-    .digest("hex")
-    .slice(0, 32);
-  const uuid = `${hash.slice(0, 8)}-${hash.slice(8, 12)}-${hash.slice(12, 16)}-${hash.slice(16, 20)}-${hash.slice(20)}`;
-  return `${threadSegment}-${uuid}`;
+  return `${threadSegment}-${deterministicUuid([threadId, stableKey])}`;
+}
+
+/** Where the scaled copy of a large picture lives: beside the thread's images, as one of them. */
+export function scaledImageAttachmentId(attachmentId: string): string | null {
+  const segment = parseThreadSegmentFromAttachmentId(attachmentId);
+  return segment && `${segment}-${deterministicUuid(["scaled-image", attachmentId])}`;
+}
+
+/** The same parts name the same upload, which is how a client finds it again after a break. */
+export function createResumableAttachmentId(
+  parts: ReadonlyArray<string | number>,
+  extension: string,
+): string {
+  return `${PENDING_ATTACHMENT_THREAD_SEGMENT}-${deterministicUuid(parts)}${attachmentIdExtensionSuffix(extension)}`;
 }
 
 /** Retries keep ids; changed bytes must get new ids because clients cache images by id. */
@@ -141,8 +166,13 @@ export const canReadThreadAttachment = (
   Effect.fn("canReadThreadAttachment")(
     function* (threadId: string, attachmentPath: string) {
       const file = yield* fileSystem.realPath(attachmentPath);
+      const directory = NodePath.dirname(file);
       return (
-        NodePath.dirname(file) === (yield* fileSystem.realPath(attachmentsDir)) &&
+        (directory === (yield* fileSystem.realPath(attachmentsDir)) ||
+          directory ===
+            (yield* fileSystem
+              .realPath(largeAttachmentsDir(attachmentsDir))
+              .pipe(Effect.orElseSucceed(() => null)))) &&
         // Names hold a cleaned id. No other id the apps or server create is cleaned into a plain UUID.
         THREAD_UUID_PATTERN.test(threadId) &&
         parseThreadSegmentFromAttachmentId(NodePath.basename(file).split(".", 1)[0] ?? "") ===
@@ -162,6 +192,7 @@ export function threadHtmlRenderAttachmentIds(
   return Array.from(items).flatMap((item) => {
     const attachmentId =
       htmlRenderFromToolItem(item)?.attachmentId ??
+      sentMessageExtrasFromToolItem(item).htmlRender?.attachmentId ??
       mcpAppFromToolItem(item)?.attachmentId ??
       previewRecordingIdFromToolItem(item);
     return attachmentId !== undefined &&
@@ -169,6 +200,13 @@ export function threadHtmlRenderAttachmentIds(
       ? [attachmentId]
       : [];
   });
+}
+
+/** Files past the usual cap lie in the folder that may be on a roomier drive. */
+export function attachmentFolderFor(attachmentsDir: string, sizeBytes: number): string {
+  return sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES
+    ? largeAttachmentsDir(attachmentsDir)
+    : attachmentsDir;
 }
 
 export function attachmentRelativePath(attachment: ChatAttachment): string | null {
@@ -195,8 +233,21 @@ export function resolveAttachmentPath(input: {
   if (!relativePath) {
     return null;
   }
-  return resolveAttachmentRelativePath({
+  const path = resolveAttachmentRelativePath({
     attachmentsDir: input.attachmentsDir,
+    relativePath,
+  });
+  if (
+    path === null ||
+    input.attachment.type !== "file" ||
+    input.attachment.sizeBytes <= PROVIDER_SEND_TURN_MAX_FILE_BYTES ||
+    // Large files that earlier releases stored are still here.
+    NodeFS.existsSync(path)
+  ) {
+    return path;
+  }
+  return resolveAttachmentRelativePath({
+    attachmentsDir: largeAttachmentsDir(input.attachmentsDir),
     relativePath,
   });
 }
@@ -205,8 +256,16 @@ export const removeAttachmentFiles = Effect.fn("AttachmentStore.removeAttachment
   fileSystem: FileSystem.FileSystem,
   path: string,
 ) {
+  const folder = NodePath.dirname(path);
+  // A large original lies one folder below its scaled copy.
+  const attachmentsDir =
+    folder === largeAttachmentsDir(NodePath.dirname(folder)) ? NodePath.dirname(folder) : folder;
+  const scaledId = scaledImageAttachmentId(NodePath.parse(path).name);
   return Effect.forEach(
-    attachmentStoragePaths(path),
+    [
+      ...attachmentStoragePaths(path),
+      ...(scaledId === null ? [] : [NodePath.join(attachmentsDir, `${scaledId}.webp`)]),
+    ],
     (stored) => fileSystem.remove(stored, { force: true }),
     { discard: true },
   );
@@ -222,11 +281,17 @@ export function resolveAttachmentPathById(input: {
   }
   const fileExtension = parseAttachmentFileExtension(normalizedId);
   if (fileExtension) {
-    const filePath = resolveAttachmentRelativePath({
-      attachmentsDir: input.attachmentsDir,
-      relativePath: `${normalizedId}.${fileExtension.toLowerCase()}`,
-    });
-    return filePath && NodeFS.existsSync(filePath) ? filePath : null;
+    for (const attachmentsDir of [
+      input.attachmentsDir,
+      largeAttachmentsDir(input.attachmentsDir),
+    ]) {
+      const filePath = resolveAttachmentRelativePath({
+        attachmentsDir,
+        relativePath: `${normalizedId}.${fileExtension.toLowerCase()}`,
+      });
+      if (filePath && NodeFS.existsSync(filePath)) return filePath;
+    }
+    return null;
   }
   for (const extension of ATTACHMENT_FILENAME_EXTENSIONS) {
     const maybePath = resolveAttachmentRelativePath({
@@ -281,7 +346,7 @@ export function planAttachmentClaim(input: {
   }
 
   const expectedFinalPath = resolveAttachmentRelativePath({
-    attachmentsDir: input.attachmentsDir,
+    attachmentsDir: NodePath.dirname(currentPath),
     relativePath: `${finalId}${NodePath.extname(currentPath)}`,
   });
   if (!expectedFinalPath) {
@@ -296,6 +361,21 @@ export function planAttachmentClaim(input: {
 }
 
 export function sweepStalePendingAttachments(input: {
+  readonly attachmentsDir: string;
+  readonly nowMs: number;
+}): { readonly deleted: number } {
+  let deleted = 0;
+  for (const attachmentsDir of [
+    input.attachmentsDir,
+    largeAttachmentsDir(input.attachmentsDir),
+    largeAttachmentPiecesDir(input.attachmentsDir),
+  ]) {
+    deleted += sweepStalePendingFolder({ attachmentsDir, nowMs: input.nowMs }).deleted;
+  }
+  return { deleted };
+}
+
+function sweepStalePendingFolder(input: {
   readonly attachmentsDir: string;
   readonly nowMs: number;
 }): { readonly deleted: number } {
@@ -329,7 +409,12 @@ export function sweepStalePendingAttachments(input: {
       continue;
     }
     try {
-      const maxAgeMs = isPartial ? PARTIAL_UPLOAD_MAX_AGE_MS : PENDING_ATTACHMENT_MAX_AGE_MS;
+      const maxAgeMs = !isPartial
+        ? PENDING_ATTACHMENT_MAX_AGE_MS
+        : // A resumable upload's pieces carry the attachment's plain name.
+          parseAttachmentIdFromRelativePath(entry.slice(0, -".part".length)) !== null
+          ? RESUMABLE_UPLOAD_MAX_AGE_MS
+          : PARTIAL_UPLOAD_MAX_AGE_MS;
       if (input.nowMs - NodeFS.statSync(resolved).mtimeMs > maxAgeMs) {
         NodeFS.unlinkSync(resolved);
         deleted += 1;

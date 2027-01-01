@@ -153,6 +153,7 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
     return {
       url,
       auth,
+      stateDir: Context.get(authContext, ServerConfig.ServerConfig).stateDir,
       settings: Context.get(authContext, ServerSettings.ServerSettingsService),
       descriptor,
       bearers,

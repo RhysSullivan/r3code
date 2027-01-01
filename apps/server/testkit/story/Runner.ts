@@ -1,3 +1,5 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { CommandId, MessageId, ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
@@ -14,6 +16,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FiberSet from "effect/FiberSet";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
@@ -21,10 +24,15 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerConfig from "../../src/config.ts";
 import * as SqlitePersistence from "../../src/persistence/Sqlite.ts";
 import * as PreviewAgentActivity from "../../src/preview/PreviewAgentActivity.ts";
+import * as ChatNotificationStore from "../../src/topicProjects/ChatNotificationStore.ts";
+import * as TopicProjectStore from "../../src/topicProjects/TopicProjectStore.ts";
 import * as EffectWorker from "../../src/orchestration-v2/EffectWorker.ts";
+import * as CaptainReplyReactor from "../../src/orchestration-v2/CaptainReplyReactor.ts";
 import * as EventSink from "../../src/orchestration-v2/EventSink.ts";
+import * as ProjectionStore from "../../src/orchestration-v2/ProjectionStore.ts";
 import * as Orchestrator from "../../src/orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../../src/orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "../../src/orchestration-v2/ProviderSessionManager.ts";
@@ -37,10 +45,10 @@ import { describeStep, renderReport, StepFailed, type StepReport, StoryFailure }
 import type { BuiltProviderEvents, ProviderEventBuilder } from "./ProviderEvents.ts";
 import type { Step, Steps } from "./Step.ts";
 import * as StubAdapter from "./StubAdapter.ts";
-import { type CommandContext, projectionOf } from "./ThreadCommands.ts";
+import { type CommandBuilder, type CommandContext, projectionOf } from "./ThreadCommands.ts";
 
-/** Real time a step may take before the story fails with a report instead of hanging. */
-const STEP_TIMEOUT = "5 seconds";
+/** So long a step may wait, or work, before the story fails with a report instead of hanging. */
+const STEP_LIMIT_MS = 5_000;
 /**
  * Provider events reach the server through untracked stream fibers, so idle is only trusted
  * after this many scheduler turns pass with no new work.
@@ -56,9 +64,14 @@ export interface StoryOptions extends Pick<
 > {
   readonly name?: string;
   readonly defaultModel?: ModelSelection;
-  readonly settings?: { readonly backgroundCompactionEnabled?: boolean };
+  readonly settings?: {
+    readonly backgroundCompactionEnabled?: boolean;
+    readonly captainsEnabled?: boolean;
+  };
   /** Effect types the story makes fail on purpose; any other failed effect fails the story. */
   readonly expectedFailedEffects?: ReadonlyArray<string>;
+  /** Starts the reactor that wakes a captain, as server.ts does. */
+  readonly captainReactor?: boolean;
 }
 
 export interface StoryRunner<Key extends string> {
@@ -81,6 +94,7 @@ const run = Effect.fn("Story.run")(function* (
     name,
     defaultModel,
     expectedFailedEffects = [],
+    captainReactor = false,
     providers,
     settings,
     ...harnessOptions
@@ -144,6 +158,23 @@ const run = Effect.fn("Story.run")(function* (
   const sql = Context.get(runtime, SqlClient.SqlClient);
   const previewActivity = Context.get(runtime, PreviewAgentActivity.PreviewAgentActivity);
 
+  if (captainReactor) {
+    const reactor = yield* Layer.build(
+      CaptainReplyReactor.layer.pipe(
+        Layer.provide(ProjectionStore.layer),
+        // No topic projects here. Reading the real folder would take time that the story's clock
+        // does not see.
+        Layer.provide(Layer.merge(ChatNotificationStore.layer, TopicProjectStore.layer)),
+        Layer.provide(FileSystem.layerNoop({})),
+        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-story-" })),
+        Layer.provide(
+          Layer.mergeAll(Layer.succeedContext(runtime), NodeServices.layer, NodeCrypto.layer),
+        ),
+      ),
+    ).pipe(Effect.orDie);
+    yield* Context.get(reactor, CaptainReplyReactor.CaptainReplyReactor).start();
+  }
+
   const recorded: Array<OrchestrationV2StoredEvent> = [];
   let recordedSignal = Deferred.makeUnsafe<void>();
   yield* eventSink.stream({ afterSequence: 0 }).pipe(
@@ -181,6 +212,10 @@ const run = Effect.fn("Story.run")(function* (
     nextCommandId: (prefix) => CommandId.make(`${storyName}:${prefix}:${++commandSeq}`),
     nextMessageId: (prefix) => MessageId.make(`${storyName}:${prefix}:${++messageSeq}`),
   };
+  const buildCommand = (builder: CommandBuilder, threadId: ThreadId) =>
+    builder.peerId === undefined
+      ? builder.build(commandContext, threadId)
+      : builder.build(commandContext, threadId, resolve(builder.peerId));
 
   const workers = yield* FiberSet.make<void, never>();
   let workerFailure: string | undefined;
@@ -266,11 +301,9 @@ const run = Effect.fn("Story.run")(function* (
         for (const builder of step.commands) {
           const threadId = resolve(builder.threadId);
           touched.add(threadId);
-          const command =
-            builder.peerId === undefined
-              ? yield* builder.build(commandContext, threadId)
-              : yield* builder.build(commandContext, threadId, resolve(builder.peerId));
-          const result = yield* orchestrator.dispatch(command).pipe(Effect.result);
+          const result = yield* orchestrator
+            .dispatch(yield* buildCommand(builder, threadId))
+            .pipe(Effect.result);
           if (result._tag === "Success") {
             lastOutcome = { _tag: "Accepted" };
             const bound = builder.bindAlias?.(result.success.storedEvents);
@@ -472,7 +505,18 @@ const run = Effect.fn("Story.run")(function* (
         yield* recovery
           .reconcile(step.trigger)
           .pipe(Effect.mapError((cause) => new StepFailed({ message: cause.message })));
-        if (step.trigger === "startup") yield* orchestrator.recoverDelegatedTasks;
+        if (step.trigger === "startup") {
+          yield* orchestrator.recoverDelegatedTasks;
+          yield* orchestrator.resumeQueuedRuns.pipe(
+            Effect.mapError((cause) => new StepFailed({ message: cause.message })),
+          );
+        }
+        if (step.beforeEffects !== undefined) {
+          const threadId = resolve(step.beforeEffects.threadId);
+          yield* orchestrator
+            .dispatch(yield* buildCommand(step.beforeEffects, threadId))
+            .pipe(Effect.mapError((error) => new StepFailed({ message: rejectionText(error) })));
+        }
         return yield* settle;
       }
       case "RestartWhileLocked": {
@@ -514,13 +558,26 @@ const run = Effect.fn("Story.run")(function* (
     }
   });
 
-  const watchdog = TestClock.withLive(Effect.sleep(STEP_TIMEOUT)).pipe(
-    Effect.andThen(
-      Effect.fail(
-        new StepFailed({ message: `the step did not finish within ${STEP_TIMEOUT} of real time` }),
+  // The clock would also count the time in which other processes have the processor, and a busy
+  // machine would fail steps that never hung.
+  const watchdog = Effect.suspend(() => {
+    const loop = performance.eventLoopUtilization();
+    const cpu = process.threadCpuUsage();
+    const spent = () => {
+      const { user, system } = process.threadCpuUsage(cpu);
+      return Math.max(performance.eventLoopUtilization(loop).idle, (user + system) / 1_000);
+    };
+    return TestClock.withLive(Effect.sleep("100 millis")).pipe(
+      Effect.repeat({ until: () => spent() >= STEP_LIMIT_MS }),
+      Effect.andThen(
+        Effect.fail(
+          new StepFailed({
+            message: `the step did not finish within ${STEP_LIMIT_MS / 1_000} seconds of waiting or work`,
+          }),
+        ),
       ),
-    ),
-  );
+    );
+  });
 
   const endOfStoryProblems = Effect.gen(function* () {
     const problems: Array<string> = [];

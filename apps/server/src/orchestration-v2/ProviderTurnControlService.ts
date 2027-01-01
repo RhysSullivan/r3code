@@ -22,6 +22,8 @@ import * as Stream from "effect/Stream";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
+import { markMovesTold, readUntoldMoves, withCaptainNote, withUntoldMoves } from "./captain.ts";
+import { MAY_HAVE_BEEN_READ_NOTE } from "./restartSteerPrompt.ts";
 import { isLaunchCompletion, withMessageReferences } from "./NotificationMailbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -66,6 +68,7 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly providerTurnId: ProviderTurnId;
     readonly messageId: MessageId;
     readonly modelSelection?: ModelSelection;
+    readonly mayHaveBeenRead?: boolean;
   }) => Effect.Effect<void, ProviderTurnControlError>;
   /** Best effort: a turn that ended or moved sessions picks the selection up when it next starts. */
   readonly applyModelSelection: (input: {
@@ -436,6 +439,24 @@ export const layer: Layer.Layer<
             mcpAppModelContext,
             input.threadId,
           );
+          const thread = yield* projections.getThread(input.threadId);
+          const ownText = withMessageSenderNote(
+            message,
+            projectComposerContextForProvider({
+              text: message.text,
+              records: message.context?.records ?? [],
+            }),
+            thread,
+          );
+          const steerText =
+            input.mayHaveBeenRead === true ? `${ownText}\n\n${MAY_HAVE_BEEN_READ_NOTE}` : ownText;
+          const { captain } = thread;
+          const untoldMoves =
+            captain == null ? [] : yield* readUntoldMoves(projections, input.threadId);
+          const captainText =
+            captain == null
+              ? steerText
+              : withUntoldMoves(withCaptainNote(steerText, storedMessage), untoldMoves);
           yield* loaded.session.value
             .steerTurn({
               threadId: input.threadId,
@@ -449,13 +470,7 @@ export const layer: Layer.Layer<
               ...(isLaunchCompletion(storedMessage) ? { requeuedIfUnread: true } : {}),
               message: {
                 messageId: message.id,
-                text: withMessageSenderNote(
-                  message,
-                  projectComposerContextForProvider({
-                    text: message.text,
-                    records: message.context?.records ?? [],
-                  }),
-                ),
+                text: captainText,
                 attachments: message.attachments,
                 createdBy: message.createdBy,
                 creationSource: message.creationSource,
@@ -501,6 +516,19 @@ export const layer: Layer.Layer<
                 }),
               ),
             );
+          if (untoldMoves.length === 0) return;
+          // The message is out. Saying it twice is better than sending the message again.
+          yield* markMovesTold(projections, storedMessage, untoldMoves).pipe(
+            Effect.flatMap((events) =>
+              events.length === 0 ? Effect.void : eventSink.write({ events }),
+            ),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Could not record what a captain was told", {
+                threadId: input.threadId,
+                cause,
+              }),
+            ),
+          );
         },
         (effect, input) =>
           effect.pipe(

@@ -59,6 +59,7 @@ function withFakeClaudeEnv<A, E, R>(
     stderr?: string;
     argsMustContain?: string;
     expectedTools?: string;
+    rejectsNoSessionPersistence?: boolean;
     argsMustNotContain?: string;
     stdinMustContain?: string;
     stdinMustNotContain?: string;
@@ -79,6 +80,9 @@ function withFakeClaudeEnv<A, E, R>(
     const hostEnv = yield* HostProcess.Environment;
     const fakeClaudeEnv: Record<string, string | undefined> = {
       T3_FAKE_CLAUDE_OUTPUT: input.output,
+      T3_FAKE_CLAUDE_REJECTS_NO_SESSION_PERSISTENCE: input.rejectsNoSessionPersistence
+        ? "1"
+        : undefined,
       T3_FAKE_CLAUDE_EXIT_CODE: input.exitCode === undefined ? undefined : String(input.exitCode),
       T3_FAKE_CLAUDE_STDERR: input.stderr,
       T3_FAKE_CLAUDE_EXPECTED_TOOLS: input.expectedTools,
@@ -126,6 +130,37 @@ const reviewGuideInput = {
 };
 
 it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
+  it.effect.each([false, true])(
+    "runs tool-free triage outside the project and never retries with persistence (legacy CLI %s)",
+    (rejectsNoSessionPersistence) =>
+      withFakeClaudeEnv(
+        {
+          output: JSON.stringify({ structured_output: { prompt: null } }),
+          cwdMustNotBe: process.cwd(),
+          argsMustContain: `--model ${SYNTHETIC_CLAUDE_STANDARD_MODEL}[expanded]`,
+          rejectsNoSessionPersistence,
+        },
+        (service) =>
+          Effect.gen(function* () {
+            const run = service.runToolFree!({
+              operation: "triageAutomation",
+              cwd: process.cwd(),
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("claudeAgent"),
+                model: SYNTHETIC_CLAUDE_STANDARD_MODEL,
+              },
+              prompt: "Does this need attention?",
+              outputSchema: Schema.Struct({ prompt: Schema.NullOr(Schema.String) }),
+            });
+            if (rejectsNoSessionPersistence) {
+              expect((yield* Effect.flip(run)).detail).toContain("unknown option");
+            } else {
+              expect(yield* run).toEqual({ prompt: null });
+            }
+          }),
+      ),
+  );
+
   it.effect("gives a review guide the user's settings without their pre-approved tools", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

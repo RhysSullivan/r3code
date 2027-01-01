@@ -28,6 +28,9 @@ import {
 
 import { graphemePrefix } from "@t3tools/shared/graphemes";
 
+import { withoutHiddenToolCall } from "@t3tools/shared/hiddenToolCall";
+import { withoutHiddenToolOutput, withoutT3Prompt, withoutT3PromptText } from "./hiddenContent.ts";
+
 // A checkpoint over vendored or generated trees can list 15k+ files; the card needs a prefix.
 const MAX_WIRE_CHECKPOINT_FILES = 200;
 const MAX_DETAIL_STRING_BYTES = 32_768;
@@ -471,6 +474,8 @@ function capCheckpointItemFiles(item: OrchestrationV2TurnItem): OrchestrationV2T
 
 function projectTurnItemForWireBase(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {
+    case "user_message":
+      return withoutT3PromptText(item);
     case "notification": {
       if (item.source.kind !== "command") return item;
       const detail = truncateDetail(item.detail);
@@ -507,11 +512,11 @@ function projectTurnItemForWireBase(item: OrchestrationV2TurnItem): Orchestratio
         result: item.result === null ? null : (truncateDetail(item.result) ?? null),
       };
     case "dynamic_tool": {
-      const { output: rawOutput, ...projected } = item;
+      const { output: rawOutput, ...projected } = withoutHiddenToolCall(item);
       const output = compactDynamicToolOutput(rawOutput, item.toolName);
       return {
         ...projected,
-        input: summarizeDynamicValue(item.input),
+        input: summarizeDynamicValue(projected.input),
         ...(output === undefined ? {} : { output }),
         ...(hasDynamicValue(rawOutput) || item.outputExpired ? { outputOmitted: true } : {}),
       };
@@ -633,6 +638,8 @@ export const isToolOutputExpired = (item: OrchestrationV2TurnItem): boolean =>
 
 export function projectTurnItemForDetail(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {
+    case "user_message":
+      return withoutT3PromptText(item);
     case "notification":
       return item.source.kind === "command" && item.detail !== undefined
         ? { ...item, detail: truncateDetail(item.detail, MAX_ON_DEMAND_BYTES) ?? "" }
@@ -643,12 +650,14 @@ export function projectTurnItemForDetail(item: OrchestrationV2TurnItem): Orchest
         input: truncateDetail(item.input, MAX_ON_DEMAND_BYTES) ?? "",
         output: truncateDetail(item.output, MAX_ON_DEMAND_BYTES),
       };
-    case "dynamic_tool":
+    case "dynamic_tool": {
+      const shown = withoutHiddenToolOutput(item);
       return {
-        ...item,
-        input: boundDynamicValue(item.input),
-        output: boundToolOutput(item.output),
+        ...shown,
+        input: boundDynamicValue(shown.input),
+        output: boundToolOutput(shown.output),
       };
+    }
     case "reasoning": {
       if (item.textOmitted === undefined) return item;
       const { textOmitted: _textOmitted, ...detail } = item;
@@ -726,6 +735,7 @@ export function projectThreadProjectionForWire(
     ...projection,
     checkpoints: projection.checkpoints.map(projectRewindCheckpoint),
     contextHandoffs: projection.contextHandoffs.map(projectContextHandoffForWire),
+    messages: projection.messages.map(withoutT3Prompt),
     ...(options?.compactItemBodies === true
       ? { subagents: projection.subagents.map(compactSubagentRecordForWire) }
       : {}),
@@ -737,6 +747,13 @@ export function projectThreadProjectionForWire(
   };
 }
 
+function withT3PromptHidden(
+  event: Extract<OrchestrationV2DomainEvent, { readonly type: "message.updated" }>,
+): OrchestrationV2DomainEvent {
+  const payload = withoutT3Prompt(event.payload);
+  return payload === event.payload ? event : { ...event, payload };
+}
+
 export function projectDomainEventForWire(
   event: OrchestrationV2DomainEvent,
 ): OrchestrationV2DomainEvent {
@@ -744,9 +761,11 @@ export function projectDomainEventForWire(
     ? { ...event, payload: projectTurnItemForWire(event.payload) }
     : event.type === "context-handoff.updated"
       ? { ...event, payload: projectContextHandoffForWire(event.payload) }
-      : event.type === "checkpoint.captured"
-        ? { ...event, payload: projectRewindCheckpoint(event.payload) }
-        : event;
+      : event.type === "message.updated"
+        ? withT3PromptHidden(event)
+        : event.type === "checkpoint.captured"
+          ? { ...event, payload: projectRewindCheckpoint(event.payload) }
+          : event;
 }
 
 // Keyed on the stored event PubSub hands every subscriber, so all of them share one projection

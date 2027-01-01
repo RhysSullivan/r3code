@@ -27,6 +27,8 @@ import {
   TextGeneratorRequestError,
 } from "./textGeneratorDrivers.ts";
 
+type GeneratorRunner = TextGenerationOperations.Runner<TextGenerationOperations.AnyOperation>;
+
 /** Text generators configured in settings: model APIs that generate text but cannot run agents. */
 export class TextGenerators extends Context.Service<
   TextGenerators,
@@ -34,7 +36,7 @@ export class TextGenerators extends Context.Service<
     /** The runner for a text generator id, or undefined when the id names no text generator. */
     readonly runner: (
       id: ProviderInstanceId,
-    ) => Effect.Effect<TextGenerationOperations.Runner | undefined>;
+    ) => Effect.Effect<GeneratorRunner | undefined, TextGeneratorRequestError>;
     readonly listModels: (
       input: ListTextGeneratorModelsInput,
     ) => Effect.Effect<ListTextGeneratorModelsResult, TextGeneratorError>;
@@ -88,7 +90,7 @@ export const make = Effect.gen(function* () {
   });
 
   const runnerFor =
-    (config: TextGeneratorConfig): TextGenerationOperations.Runner =>
+    (config: TextGeneratorConfig): GeneratorRunner =>
     (request) => {
       const driver = TEXT_GENERATOR_DRIVERS[config.kind];
       const label = generatorLabel(config);
@@ -110,7 +112,7 @@ export const make = Effect.gen(function* () {
     };
 
   const runner = Effect.fn("TextGenerators.runner")(function* (id: ProviderInstanceId) {
-    const config = yield* readConfig(id).pipe(Effect.orElseSucceed(() => undefined));
+    const config = yield* readConfig(id);
     if (config === undefined) return undefined;
     const label = generatorLabel(config);
     if (!config.enabled) {
@@ -120,7 +122,7 @@ export const make = Effect.gen(function* () {
             operation: request.operation,
             detail: `${label} is off. Turn it on in Settings → Providers.`,
           }),
-        )) satisfies TextGenerationOperations.Runner;
+        )) satisfies GeneratorRunner;
     }
     return TextGenerationOperations.withoutInvestigation(label, runnerFor(config));
   });

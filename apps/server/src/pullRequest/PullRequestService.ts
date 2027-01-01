@@ -1,3 +1,4 @@
+import { pullRequestTracking } from "@t3tools/shared/personalSwitches";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
 import { parseDiffFilePaths } from "@t3tools/source-control-core/server/diffFileRevisions";
 import * as Cache from "effect/Cache";
@@ -5014,6 +5015,7 @@ const make = Effect.gen(function* () {
   const refreshAfterTurn: PullRequestService["Service"]["refreshAfterTurn"] = Effect.fn(
     "PullRequestService.refreshAfterTurn",
   )(function* (projectId, options) {
+    if (!pullRequestTracking) return;
     yield* refreshProjectState(projectId, options);
   });
 

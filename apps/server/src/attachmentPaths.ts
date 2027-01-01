@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- pure synchronous path containment helpers with no Effect context to yield Path from
+import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 // Bump only the formats whose extracted text changed. The original .txt sidecar has no version suffix.
@@ -43,6 +44,33 @@ export function attachmentStoragePaths(path: string) {
   }
   paths.push(`${path}.txt`);
   return paths;
+}
+
+/**
+ * Files past the usual cap live here, below the attachments, so that an operator can link the
+ * folder to a roomier drive than the database's. Nothing falls back to the parent folder: when the
+ * link leads nowhere, large uploads are refused.
+ */
+export function largeAttachmentsDir(attachmentsDir: string): string {
+  return NodePath.join(attachmentsDir, "large");
+}
+
+/** Large files that have not arrived in full. Backups commonly skip folders of this name. */
+export function largeAttachmentPiecesDir(attachmentsDir: string): string {
+  return NodePath.join(largeAttachmentsDir(attachmentsDir), ".cache");
+}
+
+/** The folders an agent reads attachments from, as real ones: its sandbox may follow a link. */
+export function attachmentRoots(attachmentsDir: string): ReadonlyArray<string> {
+  let large: string;
+  try {
+    large = NodeFS.realpathSync(largeAttachmentsDir(attachmentsDir));
+  } catch {
+    return [attachmentsDir];
+  }
+  return NodePath.dirname(large) === NodeFS.realpathSync(attachmentsDir)
+    ? [attachmentsDir]
+    : [attachmentsDir, large];
 }
 
 export function normalizeAttachmentRelativePath(rawRelativePath: string): string | null {

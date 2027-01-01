@@ -244,11 +244,15 @@ export const runningLauncherVersion = Effect.gen(function* () {
     // Linux servers can spawn preflight through their long-lived process launcher.
     let pid = String(parentPid);
     for (let fromServer = false; ; fromServer = true) {
-      const command = (yield* fs.readFileString(`/proc/${pid}/cmdline`)).split("\0")[1];
+      const commandLine = yield* fs.readFileString(`/proc/${pid}/cmdline`);
+      const command = commandLine.split("\0")[1];
       if (command === "__service-launcher") {
         return versionOf(yield* fs.readLink(`/proc/${pid}/exe`));
       }
-      if (command !== "__process-launcher" && command !== "serve") {
+      // A server can hide its command line, so that a reader without a CPU cannot hold it up.
+      const hiddenServer =
+        commandLine === "" && (yield* fs.readFileString(`/proc/${pid}/comm`)).trim() === "t3";
+      if (command !== "__process-launcher" && command !== "serve" && !hiddenServer) {
         return fromServer ? null : undefined;
       }
       const status = yield* fs.readFileString(`/proc/${pid}/status`);

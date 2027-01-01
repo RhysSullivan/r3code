@@ -279,14 +279,22 @@ function codexAccountEmail(account: CodexSchema.V2GetAccountResponse["account"])
   return account.email;
 }
 
-export function codexDefaultReasoningEffortOverride(model: string): "medium" | undefined {
-  return codexModelFamily(model) === "gpt-6-astra" ? "medium" : undefined;
+/** The effort for a turn that names none, unless the user's Codex config sets one. */
+export function codexDefaultReasoningEffortOverride(model: string): "medium" | "high" | undefined {
+  const family = codexModelFamily(model);
+  if (family === "gpt-6.3-astra") return "high";
+  return family === "gpt-6-astra" ? "medium" : undefined;
 }
 
 export function mapCodexModelCapabilities(model: CodexSchema.V2Model): ModelCapabilities {
+  const effortOverride = codexDefaultReasoningEffortOverride(model.model);
+  const defaultEffort = model.supportedReasoningEfforts.some(
+    ({ reasoningEffort }) => reasoningEffort === effortOverride,
+  )
+    ? effortOverride
+    : model.defaultReasoningEffort;
   const reasoningOptions = model.supportedReasoningEfforts.map(({ reasoningEffort }) =>
-    reasoningEffort ===
-    (codexDefaultReasoningEffortOverride(model.model) ?? model.defaultReasoningEffort)
+    reasoningEffort === defaultEffort
       ? {
           id: reasoningEffort,
           label: reasoningEffortLabel(reasoningEffort),

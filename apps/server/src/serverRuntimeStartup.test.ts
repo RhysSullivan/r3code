@@ -38,7 +38,6 @@ import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as HostPowerMonitor from "./background/HostPowerMonitor.ts";
-import * as CheckpointStore from "./checkpointing/CheckpointStore.ts";
 import * as EnvironmentKeys from "./cloud/environmentKeys.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "./cloud/serviceProtocol.ts";
@@ -145,6 +144,7 @@ const layerStubVcsDriverRegistry = Layer.effect(
       get: () => Effect.succeed(driver),
       detect: ({ cwd }) => Effect.succeed(handleFor(cwd)),
       resolve: ({ cwd }) => Effect.succeed(handleFor(cwd)),
+      isGitRepository: () => Effect.succeed(true),
     });
   }),
 ).pipe(
@@ -316,9 +316,7 @@ const layerStartupDependencies = (options: {
             runForThread: () => Effect.succeed({ status: "no-script" }),
           }),
         ),
-        CheckpointStore.layer.pipe(
-          Layer.provide(Layer.merge(layerStubVcsDriverRegistry, layerUnusedVcsProcess)),
-        ),
+        layerStubVcsDriverRegistry,
         ProviderTurnStartServiceTestkit.layer,
       ),
     ),
@@ -426,6 +424,7 @@ const layerStartupDependencies = (options: {
             )),
         checkWorktreeBase: () => Effect.void,
         isNonGitProject: () => Effect.succeed(false),
+        startsWithoutNamedRepositories: () => Effect.succeed(true),
         childWorktreeRepositories: () => Effect.undefined,
         admitChild: () => Effect.undefined,
         resolveClientWorkspaceStrategy: () => Effect.succeed({ type: "root" }),

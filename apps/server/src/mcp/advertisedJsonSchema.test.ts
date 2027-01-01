@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import * as Tool from "effect/ai/Tool";
 
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
+import { EnvironmentToolkit } from "./toolkits/environment/tools.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
@@ -140,6 +141,15 @@ it("advertises null for t3_queue beforeRunId, which moves a queued message to th
   };
   expect(schema.properties.beforeRunId).toEqual({
     anyOf: [{ type: "string" }, { type: "null" }],
+  });
+});
+
+it("advertises null for phoneQuietHours, which switches Quiet at night off", () => {
+  const schema = advertisedJsonSchema(
+    EnvironmentToolkit.tools.t3_environment_preferences_update,
+  ) as { properties: Record<string, unknown> };
+  expect(schema.properties.phoneQuietHours).toMatchObject({
+    anyOf: [{ type: "object" }, { type: "null" }],
   });
 });
 

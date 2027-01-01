@@ -1,9 +1,13 @@
 import type { ProviderThreadId } from "@t3tools/contracts/baseSchemas";
 import {
+  isDelegatedAppThread,
   isListedThreadLineage,
+  isProviderNativeSubagentThread,
+  type OrchestrationV2AppThread,
   type OrchestrationV2PendingBackgroundTask,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
+import type { IdleCompactionMode } from "@t3tools/contracts/settings";
 import {
   COMPACTION_SUGGESTION_MIN_TOKENS,
   resumeCompactionAvailableAtMs,
@@ -20,8 +24,11 @@ import { runOutcome } from "./RestartBackgroundNote.ts";
 // saving.
 const MIN_CONTEXT_TOKENS = COMPACTION_SUGGESTION_MIN_TOKENS;
 // Start this long before the cache expires: enough for the session to resume
-// and send the compaction while the cache is still warm.
+// and send the compaction while the cache is still warm. A busy machine takes minutes for that,
+// which only a cache that lasts an hour has room for.
 const LEAD_MS = 2 * 60_000;
+const LONG_CACHE_LEAD_MS = 5 * 60_000;
+const LONG_CACHE_MS = 30 * 60_000;
 const CLAUDE_SESSION_CRON_TASK_PREFIX = "claude-session-cron:";
 
 // ScheduleWakeup and session crons live only in the Claude process without
@@ -35,6 +42,26 @@ function blocksIdleCompaction(
     (task.kind === "command" && task.taskId.startsWith(CLAUDE_SESSION_CRON_TASK_PREFIX))
   );
 }
+
+/**
+ * A thread that another agent started for its work, with a session of its own to compact. A chat
+ * that a captain took over is still the user's.
+ */
+export const isWorker = (thread: OrchestrationV2AppThread) =>
+  isDelegatedAppThread(thread) &&
+  !isProviderNativeSubagentThread(thread) &&
+  thread.takenOver == null &&
+  thread.lineage.sideChat !== true &&
+  thread.lineage.workflowStep !== true;
+
+/**
+ * "When you return" asks the person who comes back. Other agents wake a worker, and nobody is
+ * asked, so it compacts while its cache is still warm.
+ */
+export const idleCompactionModeFor = (
+  thread: OrchestrationV2AppThread,
+  mode: IdleCompactionMode,
+): IdleCompactionMode => (mode === "onReturn" && isWorker(thread) ? "beforeCacheExpires" : mode);
 
 function latestTokenUsage(
   providerTurns: OrchestrationV2ThreadProjection["providerTurns"],
@@ -101,10 +128,12 @@ export function idleCompactionWindow(
   readonly hasNativeBackgroundWork: boolean;
 } | null {
   if (thread.deletedAt !== null || thread.archivedAt !== null) return null;
-  if (thread.settledAt !== null || thread.settledOverride === "settled") return null;
+  // A worker settles by itself as soon as it has reported, and half of them get more work later.
+  if (!isWorker(thread) && (thread.settledAt !== null || thread.settledOverride === "settled"))
+    return null;
   if (thread.snoozedUntil != null && DateTime.toEpochMillis(thread.snoozedUntil) > nowMs)
     return null;
-  if (!isListedThreadLineage(thread.lineage)) return null;
+  if (!isListedThreadLineage(thread.lineage) && !isWorker(thread)) return null;
   // A removed or steered queued message leaves a cancelled run that never started.
   const latestRun = runs
     .filter((run) => run.status !== "cancelled" || run.startedAt !== null)
@@ -154,10 +183,11 @@ export function idleCompactionWindow(
   const usage = latestTokenUsage(providerTurns, providerThread.id);
   if ((usage?.usedTokens ?? 0) < MIN_CONTEXT_TOKENS) return null;
   const endMs = promptCacheEndMs(usage);
-  if (endMs === null || nowMs >= endMs) return null;
+  if (usage === undefined || endMs === null || nowMs >= endMs) return null;
+  const isLongCache = endMs - Date.parse(usage.updatedAt) >= LONG_CACHE_MS;
   return {
     runId: latestRun.id,
-    startMs: endMs - LEAD_MS,
+    startMs: endMs - (isLongCache ? LONG_CACHE_LEAD_MS : LEAD_MS),
     endMs,
     hasNativeBackgroundWork: pendingNativeBackgroundWork.length > 0,
   };

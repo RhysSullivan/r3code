@@ -23,6 +23,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -66,6 +67,8 @@ import { getServerOwners } from "./telemetry/Identify.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { headlessServeOutput, resolveLocalOrigin } from "./startupAccess.ts";
+import { startupStep } from "./startupStep.ts";
+import { makeStopNotes, SERVICE_NOTED_MARKER_FILE } from "./stopNotes.ts";
 
 export class ServerRuntimeStartupError extends Schema.TaggedError<ServerRuntimeStartupError>()(
   "ServerRuntimeStartupError",
@@ -462,6 +465,7 @@ export const maybeOpenBrowser = Effect.fn("serverRuntimeStartup.maybeOpenBrowser
 
 const runStartupPhase = <A, E, R>(phase: string, effect: Effect.Effect<A, E, R>) =>
   effect.pipe(
+    startupStep(phase),
     // Use span attributes; annotations would follow long-lived forked fibers for the server's lifetime.
     Effect.withSpan(`server.startup.${phase}`, { attributes: { "startup.phase": phase } }),
   );
@@ -558,11 +562,32 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   const random = yield* SecureRandom.SecureRandom;
   const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
   const healthTelemetry = yield* Effect.serviceOption(HealthTelemetry.HealthTelemetry);
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
 
   const commandGate = yield* makeCommandGate;
   const httpListening = yield* Deferred.make<void>();
   const effectWorkerFiber = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
 
+  const stopNotes = yield* makeStopNotes(
+    Effect.gen(function* () {
+      // Notes are work for the next server. This one's worker must not take them.
+      const workerFiber = yield* Ref.getAndSet(effectWorkerFiber, null);
+      if (workerFiber !== null) {
+        yield* Fiber.interrupt(workerFiber).pipe(Effect.ignore);
+      }
+      const complete = yield* providerRuntimeRecovery.prepareForShutdown;
+      yield* Effect.logInfo("Noted the working threads for the next start", { complete });
+      if (!complete || !launcher.managed) return;
+      // Our updater need not wait for the rest then: the next start does it as well.
+      yield* fileSystem
+        .writeFileString(
+          path.join(serverConfig.baseDir, "runtime", SERVICE_NOTED_MARKER_FILE),
+          DateTime.formatIso(yield* DateTime.now),
+        )
+        .pipe(Effect.ignore);
+    }),
+  );
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
       yield* commandGate.failCommandReady(
@@ -573,13 +598,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           cause: "Server runtime is shutting down.",
         }),
       );
-      const workerFiber = yield* Ref.getAndSet(effectWorkerFiber, null);
-      if (workerFiber !== null) {
-        yield* Fiber.interrupt(workerFiber).pipe(Effect.ignore);
-      }
-      yield* providerRuntimeRecovery.prepareForShutdown.pipe(
-        Effect.ensuring(providerSessions.shutdown),
-      );
+      yield* stopNotes.notes.pipe(Effect.ensuring(providerSessions.shutdown));
       // Provider sessions no longer need the device helpers. Keep the database alive for reconciliation.
       const [reconciliation] = yield* Effect.all(
         [
@@ -675,6 +694,17 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
               startRelay: agentAwarenessRelay.start(),
               workerFiberRef: effectWorkerFiber,
             }),
+          ),
+        ),
+        // A queue whose turn the restart cut has nothing else to start it.
+        Effect.andThen(
+          runStartupPhase(
+            "orchestration-v2.queued-runs.resume",
+            orchestrator.resumeQueuedRuns.pipe(
+              Effect.catch((cause) =>
+                Effect.logWarning("Failed to resume queued messages after a restart", { cause }),
+              ),
+            ),
           ),
         ),
       ),
@@ -809,6 +839,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
     yield* options?.activate ?? Effect.void;
     yield* Effect.logDebug("Accepting commands");
     yield* commandGate.signalCommandReady;
+    yield* stopNotes.arm;
     yield* Effect.logDebug("startup phase: publishing ready event");
     yield* runStartupPhase(
       "ready.publish",

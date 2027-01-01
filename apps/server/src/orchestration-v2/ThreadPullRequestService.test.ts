@@ -42,6 +42,7 @@ import * as ServerActivation from "../serverActivation.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadPullRequestService from "./ThreadPullRequestService.ts";
@@ -179,8 +180,9 @@ describe("ThreadPullRequestServiceV2 reads", () => {
   interface HarnessOptions {
     readonly projects?: ReadonlyArray<OrchestrationProjectShell>;
     readonly threads?: ReadonlyArray<OrchestrationV2AppThread>;
+    /** What the thread's own worktree holds. */
+    readonly folders?: ReadonlyArray<WorkspaceFolders.ThreadFolder>;
     readonly events?: ReadonlyArray<OrchestrationV2DomainEvent>;
-    readonly checkpointScopes?: ReadonlyArray<OrchestrationV2CheckpointScope>;
     readonly domainEvents?: Stream.Stream<OrchestrationV2DomainEvent>;
     readonly gitManager?: Partial<GitManager.GitManager["Service"]>;
     readonly pullRequestService?: Partial<PullRequestService.PullRequestService["Service"]>;
@@ -256,19 +258,6 @@ describe("ThreadPullRequestServiceV2 reads", () => {
           });
         }
         if (options.events !== undefined) yield* eventSink.write({ events: options.events });
-        for (const scope of options.checkpointScopes ?? []) {
-          yield* eventSink.write({
-            events: [
-              {
-                id: EventId.make(`seed:scope:${scope.id}`),
-                type: "checkpoint-scope.created",
-                threadId: scope.threadId,
-                occurredAt: scope.createdAt,
-                payload: scope,
-              },
-            ],
-          });
-        }
       }),
     ).pipe(Layer.provide(Layer.mergeAll(projectStoreLayer, baseRuntime)));
 
@@ -314,6 +303,19 @@ describe("ThreadPullRequestServiceV2 reads", () => {
       backgroundPolicyTestLayer(options.backgroundPolicy),
       Layer.succeed(ServerActivation.ServerActivation, options.activation ?? Effect.void),
       Layer.succeed(SecureRandom.SecureRandom, testCrypto),
+      Layer.succeed(
+        WorkspaceFolders.WorkspaceFolders,
+        WorkspaceFolders.WorkspaceFolders.of({
+          forThread: ({ worktreePath }) =>
+            Effect.succeed({
+              folders: worktreePath === null ? [] : (options.folders ?? []),
+              extraRoots: [],
+            }),
+          submodules: () => Effect.succeed([]),
+          list: () => Effect.succeed({ folders: [] }),
+          scan: () => Effect.die("no scan in this test"),
+        }),
+      ),
       FileSystem.layerNoop(options.fileSystem ?? {}),
       Path.layer,
     );
@@ -652,24 +654,12 @@ describe("ThreadPullRequestServiceV2 reads", () => {
               path: `/workspace/wrapper/${name}`,
             })),
           });
-          // The thread changed api and web, and a folder the project no longer tracks.
-          const checkpointScopes: ReadonlyArray<OrchestrationV2CheckpointScope> = [
-            "api",
-            "web",
-            "removed",
-          ].map((name, index) => ({
-            id: CheckpointScopeId.make(`scope-${name}`),
-            threadId: thread.id,
-            runId: null,
-            nodeId: NodeId.make(`node-${name}`),
-            parentScopeId: null,
-            providerThreadId: null,
-            kind: "manual",
-            ordinalWithinParent: index,
-            advancesAppRunCount: false,
-            cwd: `${checkouts}/${name}`,
+          // Its worktree holds api and web, and a folder the project no longer tracks.
+          const folders = ["api", "web", "removed"].map((name) => ({
+            name,
+            path: `${checkouts}/${name}`,
+            isGitRepository: true,
             repositoryPath: `/workspace/wrapper/${name}`,
-            createdAt: NOW,
           }));
           const activation = yield* Deferred.make<void>();
           const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
@@ -680,7 +670,7 @@ describe("ThreadPullRequestServiceV2 reads", () => {
           const dependencies = makeHarnessLayer({
             projects: [project],
             threads: [thread],
-            checkpointScopes,
+            folders,
             domainEvents: Stream.fromQueue(domainEvents),
             onPullRequestSnapshot: () => Queue.offer(refreshed, undefined).pipe(Effect.asVoid),
             onDispatch: (command) => {
@@ -723,8 +713,7 @@ describe("ThreadPullRequestServiceV2 reads", () => {
             yield* service.drain;
             expect(lookups).toEqual([]);
 
-            // The first capture that finds a changed repository records its scope.
-            yield* Queue.offer(domainEvents, scopeCreatedEvent(checkpointScopes[0]!));
+            yield* Queue.offer(domainEvents, runCompletedEvent(thread));
             yield* Queue.take(refreshed);
             if (!links) {
               yield* service.drain;
@@ -942,21 +931,27 @@ describe("ThreadPullRequestServiceV2 reads", () => {
         const dependencies = makeHarnessLayer({
           projects: [project],
           threads: [thread, otherThread],
-          events: shared ? [otherRun] : [],
-          checkpointScopes: shared
+          events: shared
             ? [
+                otherRun,
                 {
-                  id: CheckpointScopeId.make("scope-other"),
+                  id: EventId.make("scope-other"),
+                  type: "checkpoint-scope.created",
                   threadId: otherThread.id,
-                  runId: RunId.make("other-run"),
-                  nodeId: NodeId.make("node-other"),
-                  parentScopeId: null,
-                  providerThreadId: null,
-                  kind: "root_run",
-                  ordinalWithinParent: 0,
-                  advancesAppRunCount: true,
-                  cwd: project.workspaceRoot,
-                  createdAt: NOW,
+                  occurredAt: NOW,
+                  payload: {
+                    id: CheckpointScopeId.make("scope-other"),
+                    threadId: otherThread.id,
+                    runId: RunId.make("other-run"),
+                    nodeId: NodeId.make("node-other"),
+                    parentScopeId: null,
+                    providerThreadId: null,
+                    kind: "root_run",
+                    ordinalWithinParent: 0,
+                    advancesAppRunCount: true,
+                    cwd: project.workspaceRoot,
+                    createdAt: NOW,
+                  },
                 },
               ]
             : [],

@@ -11,6 +11,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
+import { ChatAttachmentId, ChatImageAttachment } from "@t3tools/contracts/chatAttachment";
 import { ComposerContextId } from "@t3tools/contracts/composerContext";
 import type {
   OrchestrationV2AppThread,
@@ -29,7 +30,7 @@ import { ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
 const layerTest = ContextHandoffService.layer.pipe(
   Layer.provide(IdAllocator.layer),
   Layer.provide(NodeCrypto.layerSecureRandom),
-  Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-handoff-" })),
+  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-handoff-" })),
   Layer.provide(NodeServices.layer),
 );
 
@@ -224,7 +225,7 @@ it.layer(layerTest)("ContextHandoffService token cap", (it) => {
   );
 
   it.effect(
-    "preserves attached Thread context sources across provider handoff and fork delta",
+    "preserves attached Thread and Project sources across provider handoff and fork delta",
     () =>
       Effect.gen(function* () {
         const service = yield* ContextHandoffService.ContextHandoffServiceV2;
@@ -234,10 +235,18 @@ it.layer(layerTest)("ContextHandoffService token cap", (it) => {
         const contextId = ComposerContextId.make(
           "thread_mcp-launch-0123456789abcdef0123456789abcd-1a2b3c4d5e6f7890",
         );
+        const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+        const image = ChatImageAttachment.make({
+          type: "image",
+          id: ChatAttachmentId.make("handed-off-image"),
+          name: "phone.png",
+          mimeType: "image/png",
+          sizeBytes: 4,
+        });
         const followUp = importedItem({
           role: "user",
           id: "attached-thread",
-          text: `Coordinate with [Example attached thread](t3-context://v1/thread/${contextId}).`,
+          text: `Coordinate with [Example attached thread](t3-context://v1/thread/${contextId}) in [Evergreen](t3-context://v1/project/project_evergreen).`,
           ordinal: 1,
         });
         if (followUp.type !== "user_message") return assert.fail("Expected a user message");
@@ -250,6 +259,16 @@ it.layer(layerTest)("ContextHandoffService token cap", (it) => {
           threadId: attachedThreadId,
           title: "Example attached thread",
         } as const;
+        const project = {
+          version: 1,
+          kind: "project",
+          contextId: ComposerContextId.make("project_evergreen"),
+          label: "Evergreen",
+          environmentId: EnvironmentId.make("env-remote"),
+          slug: "evergreen",
+          name: "Evergreen",
+          mainThreadId: ThreadId.make("thread:evergreen-main"),
+        } as const;
         const unreferenced = {
           ...attached,
           contextId: ComposerContextId.make("thread_removed"),
@@ -258,8 +277,9 @@ it.layer(layerTest)("ContextHandoffService token cap", (it) => {
         const items = [
           {
             ...followUp,
-            context: { version: 1, records: [attached, attached, unreferenced] } as const,
-          },
+            attachments: [image],
+            context: { version: 1, records: [attached, attached, project, unreferenced] } as const,
+          } as const,
         ];
         const handoff = yield* service.prepareProviderHandoff({
           threadId: ThreadId.make("thread:legacy-context"),
@@ -289,7 +309,9 @@ it.layer(layerTest)("ContextHandoffService token cap", (it) => {
         });
         const expected = [
           followUp.text +
-            `\n[Thread ${contextId}: t3_thread_read({"threadId":"${attachedThreadId}","environmentId":"env-remote"})]`,
+            `\n[Thread ${contextId}: t3_thread_read({"threadId":"${attachedThreadId}","environmentId":"env-remote"})]` +
+            '\n[Claude Project project_evergreen: {"slug":"evergreen","environmentId":"env-remote","mainThreadId":"thread:evergreen-main"}]' +
+            `\n[Attached image: {"path":"${attachmentsDir}/handed-off-image.png"}]`,
         ];
         assert.deepEqual(
           handoff.history?.messages.map((message) => message.text),

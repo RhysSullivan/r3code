@@ -17,7 +17,6 @@ import * as Stream from "effect/Stream";
 
 import * as PendingUploadOwners from "../src/assets/PendingUploadOwners.ts";
 import * as ServerSecretStore from "../src/auth/ServerSecretStore.ts";
-import * as CheckpointStore from "../src/checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../src/config.ts";
 import * as ServerEnvironment from "../src/environment/ServerEnvironment.ts";
 import * as GitWorkflow from "../src/git/GitWorkflowService.ts";
@@ -35,6 +34,7 @@ import * as ThreadSearch from "../src/orchestration-v2/ThreadSearch.ts";
 import * as HandoffGit from "../src/peer/handoff/HandoffGit.ts";
 import * as HandoffImport from "../src/peer/handoff/HandoffImport.ts";
 import * as ThreadHandoff from "../src/peer/handoff/ThreadHandoff.ts";
+import * as LinkedFiles from "../src/peer/LinkedFiles.ts";
 import * as PeerForwarding from "../src/peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../src/peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../src/peer/PeerLinks.ts";
@@ -57,10 +57,13 @@ import * as ProviderInstallationGate from "../src/provider/ProviderInstallationG
 import * as ProviderInstanceRegistry from "../src/provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../src/provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../src/scheduledTasks/ScheduledTaskService.ts";
+import * as ScriptChecks from "../src/scheduledTasks/ScriptChecks.ts";
+import * as StartFailureNotices from "../src/scheduledTasks/StartFailureNotices.ts";
 import * as Scheduler from "../src/scheduling/Scheduler.ts";
 import * as SecretRequests from "../src/secrets/SecretRequests.ts";
 import * as SecretResolver from "../src/secrets/SecretResolver.ts";
 import * as ServerSettings from "../src/serverSettings.ts";
+import * as TopicProjectStore from "../src/topicProjects/TopicProjectStore.ts";
 import * as SourceControlBuiltInDrivers from "../src/sourceControl/builtInDrivers.ts";
 import * as SourceControlProviderRegistry from "../src/sourceControl/SourceControlProviderRegistry.ts";
 import * as SourceControlRepositoryService from "../src/sourceControl/SourceControlRepositoryService.ts";
@@ -126,12 +129,12 @@ const layerVcsDerived = Layer.mergeAll(
   Layer.fresh(HandoffGit.layer),
   SecretRequests.layer,
   Layer.fresh(PeerForwarding.layer),
+  Layer.fresh(LinkedFiles.layer),
   Layer.fresh(PeerLinkRequests.layer),
 ).pipe(Layer.provideMerge(layerSourceControlDrivers));
 
 const layerProjectAndGit = Layer.mergeAll(
   GitWorkflow.layerGitOnly,
-  CheckpointStore.layer,
   ProjectEnrichmentService.layer,
   SourceControlProviderRegistry.layer,
   ProviderInstallationGate.layer,
@@ -152,6 +155,7 @@ const layerProjectOrchestration = Layer.mergeAll(
   Layer.fresh(LaunchNotices.layer),
   Layer.fresh(ThreadHandoff.layer),
 ).pipe(
+  Layer.provideMerge(TopicProjectStore.layer),
   Layer.provideMerge(ManagedProjectFolders.layer.pipe(Layer.provideMerge(layerWorkspaceServices))),
 );
 
@@ -163,6 +167,8 @@ const layerLaunch = ThreadLaunch.layer.pipe(Layer.provideMerge(layerProjectOrche
  * Tests that customize a service can provide their override before providing this layer.
  */
 export const layerMcpToolkitSupport = ScheduledTaskService.layer.pipe(
+  Layer.provideMerge(ScriptChecks.layer),
+  Layer.provide(StartFailureNotices.layer),
   Layer.provideMerge(layerLaunch),
 );
 
@@ -257,7 +263,7 @@ export const makeMcpTestBaseLayer = (options?: {
 
 export interface ScriptedStartedTurn {
   readonly turn: ProviderAdapter.ProviderAdapterTurnInput;
-  readonly events: Queue.Queue<ProviderAdapter.ProviderAdapterEvent>;
+  readonly events: Queue.Queue<ProviderAdapter.ProviderAdapterStreamEvent>;
 }
 
 /** Minimal in-memory provider adapter for MCP/recovery tests that drive turn events directly. */
@@ -279,7 +285,7 @@ export const makeScriptedProviderAdapter = (options: {
   openSession: (input) =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
-      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterStreamEvent>();
       return {
         instanceId: options.instanceId,
         driver: options.driver,

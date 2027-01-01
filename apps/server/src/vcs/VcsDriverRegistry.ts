@@ -16,7 +16,6 @@ import {
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import * as VcsProjectConfig from "./VcsProjectConfig.ts";
 import * as VcsDriver from "./VcsDriver.ts";
-import * as VcsProcess from "./VcsProcess.ts";
 
 const DETECTION_CACHE_CAPACITY = 2_048;
 // Cached hits still stat disk, so the TTL bounds only undetectable changes.
@@ -41,6 +40,8 @@ export class VcsDriverRegistry extends Context.Service<
       input: VcsDriverResolveInput,
     ) => Effect.Effect<VcsDriverHandle | null, VcsError>;
     readonly resolve: (input: VcsDriverResolveInput) => Effect.Effect<VcsDriverHandle, VcsError>;
+    /** Unlike `detect`, fails when Git cannot read the repository. */
+    readonly isGitRepository: (cwd: string) => Effect.Effect<boolean, VcsError>;
   }
 >()("t3/vcs/VcsDriverRegistry") {}
 
@@ -92,7 +93,7 @@ const make = Effect.gen(function* () {
     cwd: string,
   ) {
     // Status, review and source control show a repository Git cannot read as none at all.
-    // Checkpoints need the failure, so CheckpointStore asks the driver directly.
+    // `isGitRepository` needs the failure, so it asks the driver directly.
     const repository = yield* driver.detectRepository(cwd).pipe(
       Effect.catchTags({
         VcsProcessExitError: (error) =>
@@ -186,11 +187,7 @@ const make = Effect.gen(function* () {
     function* (input) {
       const requestedKind = yield* projectConfig.resolveKind(input);
       const kind = normalizeDetectionKind(requestedKind);
-      // Submit must never join a speculative probe, which can be cancelled at any time.
-      if (yield* VcsProcess.CheckpointPreparation) {
-        return yield* detectWithDriver(kind, yield* get(kind), input.cwd);
-      }
-      // Share cached Git probes across explicit checkpoint checks ("git") and project auto-detection.
+      // Share cached Git probes across explicit "git" checks and project auto-detection.
       const key = detectionCacheKey(input.cwd, kind);
       const cached = yield* Cache.get(detectionCache, key);
       if (cached === null) return null;
@@ -236,10 +233,20 @@ const make = Effect.gen(function* () {
     },
   );
 
+  // `detect` reads an unreadable repository as none; ask Git again so that fails here.
+  const isGitRepository: VcsDriverRegistry["Service"]["isGitRepository"] = Effect.fn(
+    "VcsDriverRegistry.isGitRepository",
+  )(function* (cwd) {
+    if ((yield* detectOrNone({ cwd, requestedKind: "git" })) !== null) return true;
+    const git = yield* get("git");
+    return (yield* git.detectRepository(cwd)) !== null;
+  });
+
   return VcsDriverRegistry.of({
     get,
     detect: detectOrNone,
     resolve,
+    isGitRepository,
   });
 });
 

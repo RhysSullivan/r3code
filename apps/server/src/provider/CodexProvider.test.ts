@@ -22,6 +22,7 @@ import {
   codexRoutesSpendNativeQuota,
   codexSupportedRuntimeModes,
   makeCodexSkillsProbe,
+  applyConfiguredCodexReasoningEffort,
   mapCodexModelCapabilities,
 } from "./CodexProvider.ts";
 
@@ -348,6 +349,28 @@ it("maps current Codex model capability fields", () => {
       currentValue: "standard",
     },
   ]);
+});
+
+it("defaults GPT-6.3 Astra to high unless the Codex config sets an effort", () => {
+  const capabilities = mapCodexModelCapabilities({
+    defaultReasoningEffort: "medium",
+    description: "Test model",
+    displayName: "GPT-6.3 Astra",
+    hidden: false,
+    id: "gpt-6.3-astra",
+    isDefault: true,
+    model: "gpt-6.3-astra",
+    supportedReasoningEfforts: ["low", "medium", "high"].map((reasoningEffort) => ({
+      description: reasoningEffort,
+      reasoningEffort,
+    })),
+  });
+  const models = [{ slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities }];
+  const effort = (configured: string | undefined) =>
+    applyConfiguredCodexReasoningEffort(models, configured)[0]?.capabilities?.optionDescriptors?.[0]
+      ?.currentValue;
+  assert.strictEqual(effort(undefined), "high");
+  assert.strictEqual(effort("low"), "low");
 });
 
 it("uses standard routing when the catalog has no default service tier", () => {

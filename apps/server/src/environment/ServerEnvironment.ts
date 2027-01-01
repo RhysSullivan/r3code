@@ -1,5 +1,5 @@
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
+import { UNLIMITED_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
 import {
   ORCHESTRATION_PROTOCOL_VERSION,
   type ExecutionEnvironmentDescriptor,
@@ -26,10 +26,11 @@ import { readAgentActivityPublishingActive } from "../cloud/config.ts";
 import { resolveServerSelfUpdateCapability } from "../cloud/selfUpdate.ts";
 import { resolveServiceLauncherMode } from "../cloud/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
+import { makeConfigReader } from "../push/directPushConfig.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { isSpeechPlatformSupported } from "../speech/platform.ts";
+import { hasSpeechPackage, isSpeechPlatformSupported } from "../speech/platform.ts";
 import { opensWindowsDrivePaths } from "../workspace/hostDrivePath.ts";
 import { resolveServerEnvironmentLabel } from "./ServerEnvironmentLabel.ts";
 import { detectServerEnvironmentMachineKind } from "./ServerEnvironmentMachine.ts";
@@ -233,7 +234,7 @@ export const make = Effect.gen(function* () {
       connectSessionRenewal: true,
       sessionKeyPairing: true,
       questionAttachments: true,
-      fileAttachments: { maxUploadBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES },
+      fileAttachments: { maxUploadBytes: UNLIMITED_FILE_BYTES, resumable: true },
       pullRequests: true,
       pullRequestChecks: true,
       issues: true,
@@ -246,6 +247,9 @@ export const make = Effect.gen(function* () {
       issueTrackerAccounts: true,
       sideChats: true,
       vcsBranchStatus: true,
+      topicProjectChanges: true,
+      chatNotifications: true,
+      userPresence: true,
       inlineMessageContext: true,
       requiredWorktreeBootstrap: true,
       worktreeLaunchWithoutBaseRef: true,
@@ -312,7 +316,8 @@ export const make = Effect.gen(function* () {
       scheduledTaskSendMode: true,
       scheduledTaskGateScripts: true,
       npmReleaseLookup: true,
-      voiceTranscription: isSpeechPlatformSupported(hostPlatform, hostArchitecture, hostLibc),
+      voiceTranscription:
+        isSpeechPlatformSupported(hostPlatform, hostArchitecture, hostLibc) && hasSpeechPackage(),
       cloudVoiceTranscription: true,
       voicePcm16: true,
       voiceM4a: (yield* findVoiceDecoder) ? "decode" : "passthrough",
@@ -327,9 +332,16 @@ export const make = Effect.gen(function* () {
       peerLinks: true,
       threadHandoffBlocked: true,
       threadGroups: true,
+      agentGroups: true,
+      hiddenStepContent: true,
+      topicProjectContext: true,
+      topicProjectMentions: true,
       mcpModeLimitHeader: true,
       linkFence: true,
       linkThreadStream: true,
+      linkThreadFiles: true,
+      linkedWorkerHome: true,
+      linkedMentions: true,
       linkClientPairing: true,
       linkPairingForLink: true,
       threadImport: true,
@@ -354,12 +366,18 @@ export const make = Effect.gen(function* () {
   // so they are read per request. The descriptor is the clients' liveness probe: when file I/O
   // stalls, answer with the last values read and keep one shared read in flight instead of hanging.
   const scope = yield* Effect.scope;
+  const readDirectPushConfig = yield* makeConfigReader(serverConfig.stateDir);
   const readRuntimeFields = Effect.all({
     agentActivityPublishing: readAgentActivityPublishingActive(secrets),
     alwaysOn: readAlwaysOn(secrets),
+    directPush: Effect.map(readDirectPushConfig, Option.isSome),
   });
   type RuntimeFields = Effect.Success<typeof readRuntimeFields>;
-  let lastRuntimeFields: RuntimeFields = { agentActivityPublishing: false, alwaysOn: undefined };
+  let lastRuntimeFields: RuntimeFields = {
+    agentActivityPublishing: false,
+    alwaysOn: undefined,
+    directPush: false,
+  };
   let pendingRead: Deferred.Deferred<RuntimeFields> | undefined;
   const startRead = Effect.suspend(() => {
     if (pendingRead !== undefined) return Effect.succeed(pendingRead);
@@ -402,10 +420,13 @@ export const make = Effect.gen(function* () {
   return ServerEnvironment.of({
     getEnvironmentId: Effect.succeed(environmentId),
     getDescriptor: Effect.gen(function* () {
-      const [{ label: machineLabel, machine }, { agentActivityPublishing, alwaysOn }, name] =
-        yield* Effect.all([Fiber.join(hostMetadataFiber), runtimeFields, environmentName], {
-          concurrency: "unbounded",
-        });
+      const [
+        { label: machineLabel, machine },
+        { agentActivityPublishing, alwaysOn, directPush },
+        name,
+      ] = yield* Effect.all([Fiber.join(hostMetadataFiber), runtimeFields, environmentName], {
+        concurrency: "unbounded",
+      });
       return {
         ...baseDescriptor,
         label: name || machineLabel,
@@ -415,7 +436,12 @@ export const make = Effect.gen(function* () {
           ...(machine === null ? {} : { machine }),
         },
         ...(alwaysOn === undefined ? {} : { alwaysOn }),
-        capabilities: { ...baseDescriptor.capabilities, agentActivityPublishing },
+        capabilities: {
+          ...baseDescriptor.capabilities,
+          agentActivityPublishing,
+          directPush,
+          alertOffers: directPush,
+        },
       };
     }),
   });

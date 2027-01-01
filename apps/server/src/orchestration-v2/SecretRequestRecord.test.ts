@@ -468,6 +468,21 @@ it.effect(
       // Interrupt-restart steer dismisses pending cards before the worker runs.
       const restartCard = TurnItemId.make("turn-item:secret:restart");
       yield* seeded.record("open:restart", seeded.rootNodeId, restartCard);
+      const refused = yield* Effect.flip(
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("restart-by-agent"),
+          threadId: seeded.threadId,
+          messageId: MessageId.make("message:restart-by-agent"),
+          text: "T3 restarts soon.",
+          attachments: [],
+          dispatchMode: { type: "restart_active", targetRunId: seeded.runId },
+          createdBy: "agent",
+          creationSource: "mcp",
+        }),
+      );
+      assert.match(String((refused as { cause?: unknown }).cause), /waiting on the user/);
+      assert.equal((yield* seeded.readCard(restartCard))?.secretStatus, "pending");
       yield* orchestrator.dispatch({
         type: "message.dispatch",
         commandId: CommandId.make("restart-steer"),

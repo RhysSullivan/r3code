@@ -9,6 +9,7 @@ import * as Queue from "effect/Queue";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
+import { groupUntilPrompt } from "./groupUntilPrompt.ts";
 import {
   LiveStreamBufferError,
   makeLiveStreamBudget,
@@ -49,16 +50,16 @@ function coalescibleUpdateKey(input: ThreadLiveEvent): string | null {
 
 // These events replace whole entities. Keep each survivor at its original
 // position/sequence so a resume cursor cannot skip an unrelated earlier update.
-export function coalesceLiveUpdatedEvents(
-  events: ReadonlyArray<ThreadLiveEvent>,
-): ReadonlyArray<ThreadLiveEvent> {
+export function coalesceLiveUpdatedEvents<A extends ThreadLiveInput>(
+  events: ReadonlyArray<A>,
+): ReadonlyArray<A> {
   const latestUpdates = new Map<string, number>();
   const superseded = new Set<number>();
   const pendingKeys = new Map<ThreadLiveEvent["event"]["type"], string>();
 
   for (const [index, event] of events.entries()) {
-    const key = coalescibleUpdateKey(event);
-    if (key === null) {
+    const key = event.kind === "event" ? coalescibleUpdateKey(event) : null;
+    if (event.kind !== "event" || key === null) {
       latestUpdates.clear();
       pendingKeys.clear();
       continue;
@@ -256,4 +257,47 @@ export const coalesceThreadLiveStream = <E, R>(source: Stream.Stream<ThreadLiveE
       );
       return coalescer.stream;
     }),
+  );
+
+/**
+ * How long an app's open chat waits to take the steps of a run together. Each message draws the
+ * chat again and wakes a phone's radio, and one tool call alone sends several.
+ */
+const APP_PROGRESS_WINDOW = Duration.seconds(1);
+
+const PROGRESS_ITEMS: ReadonlySet<string> = new Set([
+  "command_execution",
+  "file_change",
+  "file_search",
+  "web_search",
+  "dynamic_tool",
+  "reasoning",
+]);
+
+/** Steps of a run at work. Replies, questions and the run's own start and end are not. */
+function isProgress(input: ThreadLiveInput): boolean {
+  if (input.kind !== "event") return false;
+  const { event } = input;
+  switch (event.type) {
+    case "node.updated":
+    case "provider-turn.updated":
+    case "provider-thread.updated":
+    case "run-attempt.updated":
+      return true;
+    case "turn-item.updated":
+      return PROGRESS_ITEMS.has(event.payload.type);
+    default:
+      return false;
+  }
+}
+
+/** Sends the steps of a run together, and everything else at once with the steps before it. */
+export const groupProgress = <A extends ThreadLiveInput, E, R>(stream: Stream.Stream<A, E, R>) =>
+  stream.pipe(
+    groupUntilPrompt({
+      window: APP_PROGRESS_WINDOW,
+      maxItems: MAX_PENDING_UPDATES,
+      isPrompt: (event: A) => !isProgress(event),
+    }),
+    Stream.flatMap((events) => Stream.fromIterable(coalesceLiveUpdatedEvents(events))),
   );

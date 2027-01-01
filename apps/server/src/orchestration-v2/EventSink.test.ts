@@ -1844,7 +1844,7 @@ it.layer(layerTest)("EventSinkV2 streaming, guards, and atomicity", (it) => {
         })).committed,
       );
       assert.isTrue(Option.isSome(yield* outbox.get(captureEffect.id)));
-      yield* outbox.awaitAvailable("housekeeping");
+      yield* outbox.awaitAvailable("control");
 
       const staleCaptureEffect = { ...captureEffect, id: "effect:foundation-stale-capture" };
       const reachedPrecommitGap = yield* Deferred.make<void>();

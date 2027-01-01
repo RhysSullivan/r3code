@@ -461,6 +461,63 @@ describe("V2 thread find", () => {
     ),
   );
 
+  it.effect("finds what a captain sent or closed a turn with, and nothing its chat hides", () =>
+    Effect.gen(function* () {
+      const projection = yield* setup;
+      const captain = thread(threadId, projectId);
+      if (captain.type !== "thread.created") return;
+      yield* commit([
+        {
+          id: EventId.make("promoted"),
+          type: "thread.metadata-updated",
+          threadId,
+          occurredAt: at(50),
+          payload: { ...captain.payload, captain: { promotedAt: DateTime.formatIso(at(50)) } },
+        },
+      ]);
+      // `item` starts higher ordinals earlier, so these set their own time.
+      const put = (id: string, ordinal: number, minute: number, extra: object = {}) =>
+        ({
+          ...item(id, ordinal, "needle"),
+          startedAt: at(minute),
+          ...extra,
+        }) as OrchestrationV2TurnItem;
+      const agent = { type: "user_message", inputIntent: "turn_start", attachments: [] } as const;
+      const otherRun = RunId.make("run:find:other");
+      yield* putItems([
+        put("before", 1, 40),
+        put("from-agent", 2, 60, { ...agent, createdBy: "agent", creationSource: "mcp" }),
+        put("from-t3", 3, 61, { ...agent, createdBy: "agent", creationSource: "server" }),
+        put("hidden", 4, 62),
+        put("sent", 5, 63, {
+          type: "dynamic_tool",
+          toolName: "mcp__t3-code__message_user",
+          input: {},
+          output: { sentMessage: "a **needle**" },
+        }),
+        put("from-agent-2", 6, 64, {
+          ...agent,
+          createdBy: "agent",
+          creationSource: "mcp",
+          runId: otherRun,
+        }),
+        put("interim", 7, 65, { runId: otherRun }),
+        put("closing", 8, 66, { runId: otherRun }),
+        // A thread's report started this one, so its note stays out of the chat.
+        put("after-report", 9, 67, { runId: RunId.make("run:find:report") }),
+      ]);
+      const { totalMatches, navigation } = yield* projection.searchThread({
+        threadId,
+        query: "needle",
+      });
+      assert.equal(totalMatches, 5);
+      assert.deepEqual(
+        navigation?.map(({ entryId }) => entryId),
+        ["before", "from-agent", "sent", "from-agent-2", "closing"],
+      );
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("finds the question and same-run answer shown in an answered question card", () =>
     Effect.gen(function* () {
       const projection = yield* setup;

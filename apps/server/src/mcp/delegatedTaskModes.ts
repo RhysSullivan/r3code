@@ -154,5 +154,5 @@ export function taskPrompt(input: OrchestratorMcpDelegateTaskInput): string {
     input.role === "general" ||
     SLASH_COMMAND_PATTERN.test(input.task.trimStart())
     ? input.task
-    : `Act as the ${input.role} sub-agent for this task.\n\n${input.task}`;
+    : `Act as the ${input.role} sub-agent for this task. If something is missing in it, go on with the best assumption and name it in your report. Ask only if you cannot go on without the answer; the agent that gave you the task hears it first.\n\n${input.task}`;
 }

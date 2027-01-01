@@ -155,11 +155,12 @@ const DRIVE_INDEX_REFRESH_WAIT = Duration.seconds(3);
 // On macOS, APFS serializes metadata writes in the kernel; checkout.workers=0 spawns one worker
 // per logical core and saturates the host on high-core Macs or concurrent worktree checkouts.
 const MACOS_DEFAULT_CHECKOUT_WORKERS_CAP = 6;
-export const defaultCheckoutWorkers = (
-  platform: NodeJS.Platform,
-  parallelism = NodeOS.availableParallelism(),
-) =>
-  platform === "darwin" ? String(Math.min(parallelism, MACOS_DEFAULT_CHECKOUT_WORKERS_CAP)) : "0";
+export const defaultCheckoutWorkers = (platform: NodeJS.Platform, parallelism?: number) =>
+  platform === "darwin"
+    ? String(
+        Math.min(parallelism ?? NodeOS.availableParallelism(), MACOS_DEFAULT_CHECKOUT_WORKERS_CAP),
+      )
+    : "0";
 
 const DEFAULT_MAX_OUTPUT_BYTES = 1_000_000;
 const REF_SNAPSHOT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;

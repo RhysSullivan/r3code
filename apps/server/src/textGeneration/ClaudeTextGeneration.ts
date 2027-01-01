@@ -165,7 +165,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     );
 
   const encodeJsonForOperation = (
-    operation: TextGenerationOperations.Operation,
+    operation: TextGenerationOperations.AnyOperation,
     value: unknown,
     detail: string,
   ): Effect.Effect<string, TextGenerationError> =>
@@ -218,7 +218,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     modelSelection,
     investigate,
     attachments,
-  }: TextGenerationOperations.Request<S>): Effect.fn.Return<
+  }: TextGenerationOperations.Request<S, TextGenerationOperations.AnyOperation>): Effect.fn.Return<
     S["Type"],
     TextGenerationError,
     S["DecodingServices"] | Scope.Scope
@@ -226,7 +226,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     // One fixed folder: Claude Code keeps a ~/.claude/projects entry for every cwd it runs in.
     const titleDirectory = path.join(serverConfig.providerStatusCacheDir, "claude-title");
     const workingDirectory =
-      operation === "generateThreadTitle"
+      operation === "generateThreadTitle" || TextGenerationOperations.isToolFreeOperation(operation)
         ? yield* fileSystem.makeDirectory(titleDirectory, { recursive: true }).pipe(
             Effect.as(titleDirectory),
             Effect.mapError((cause) =>
@@ -363,8 +363,10 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
           ...(investigate ? ["--setting-sources", ""] : []),
           "--disable-slash-commands",
           ...(noSessionPersistence ? [NO_SESSION_PERSISTENCE] : []),
-          // managed-mcp.json already isolates servers and makes Claude reject this flag.
-          ...(managedMcpConfig ? [] : ["--strict-mcp-config"]),
+          // With managed MCP, Claude rejects strict mode. Triage must fail closed in that case.
+          ...(managedMcpConfig && !TextGenerationOperations.isToolFreeOperation(operation)
+            ? []
+            : ["--strict-mcp-config"]),
           "--permission-mode",
           "dontAsk",
         ],
@@ -413,7 +415,9 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       runClaudeCommand(true, withImages).pipe(
         Effect.filterOrElse(
           (result) =>
-            result.exitCode === 0 || !result.stderr.includes(NO_SESSION_PERSISTENCE_REJECTED),
+            TextGenerationOperations.isToolFreeOperation(operation) ||
+            result.exitCode === 0 ||
+            !result.stderr.includes(NO_SESSION_PERSISTENCE_REJECTED),
           () => runClaudeCommand(false, withImages),
         ),
       );
@@ -480,7 +484,11 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       ? output
       : output.findLast((message) => message.type === "result");
 
-    const decodeOutput = Schema.decodeEffect(outputSchemaJson);
+    const decodeOutput = Schema.decodeEffect(outputSchemaJson, {
+      onExcessProperty: TextGenerationOperations.isToolFreeOperation(operation)
+        ? "error"
+        : "ignore",
+    });
     return yield* decodeOutput(envelope?.structured_output).pipe(
       Effect.catchTags({
         SchemaError: (cause) =>
@@ -495,10 +503,12 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
     );
   });
 
-  return TextGenerationOperations.fromRunner(
-    "ClaudeTextGeneration",
-    <S extends Schema.Top>(request: TextGenerationOperations.Request<S>) =>
-      Effect.scoped(runClaudeJson(request)),
-    { enforcesOutputSchema: true },
-  );
+  const run: TextGenerationOperations.Runner<TextGenerationOperations.AnyOperation> = (request) =>
+    Effect.scoped(runClaudeJson(request));
+  return {
+    ...TextGenerationOperations.fromRunner("ClaudeTextGeneration", run, {
+      enforcesOutputSchema: true,
+    }),
+    runToolFree: TextGenerationOperations.withoutInvestigation("Claude", run),
+  };
 });

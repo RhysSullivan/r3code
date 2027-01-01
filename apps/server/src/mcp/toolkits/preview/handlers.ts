@@ -3,10 +3,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as Record from "effect/Record";
 import * as Schema from "effect/Schema";
 import type { ThreadId } from "@t3tools/contracts/baseSchemas";
-import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { PreviewTabId } from "@t3tools/contracts/preview";
 import {
+  PREVIEW_RECORDING_MAX_BYTES,
   PREVIEW_RECORDING_STOP_TIMEOUT_MS,
   PreviewAutomationRecordingTransferError,
   PreviewAutomationRecordingDesktopUpdateRequiredError,
@@ -25,6 +25,7 @@ import {
 import type { ToolActivityIcon } from "@t3tools/contracts/providerRuntime";
 
 import {
+  attachmentFolderFor,
   parseAttachmentUuid,
   parseAttachmentFileExtension,
   PENDING_ATTACHMENT_THREAD_SEGMENT,
@@ -151,12 +152,13 @@ export const claimPreviewRecording = Effect.fn("PreviewToolkit.claimRecording")(
     });
   }
   const finalId = `${threadSegment}-${uuid}-${extension}`;
+  const attachmentsDir = attachmentFolderFor(config.attachmentsDir, artifact.sizeBytes);
   const currentPath = resolveAttachmentRelativePath({
-    attachmentsDir: config.attachmentsDir,
+    attachmentsDir,
     relativePath: `${pendingId}.${extension}`,
   });
   const finalPath = resolveAttachmentRelativePath({
-    attachmentsDir: config.attachmentsDir,
+    attachmentsDir,
     relativePath: `${finalId}.${extension}`,
   });
   if (!currentPath || !finalPath) {
@@ -170,7 +172,7 @@ export const claimPreviewRecording = Effect.fn("PreviewToolkit.claimRecording")(
           stat.type === "File" &&
           Number(stat.size) === artifact.sizeBytes &&
           artifact.sizeBytes > 0 &&
-          artifact.sizeBytes <= PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+          artifact.sizeBytes <= PREVIEW_RECORDING_MAX_BYTES,
         () => new PreviewAutomationRecordingTransferError({ threadId }),
       ),
     );
@@ -277,7 +279,7 @@ const handlers = {
   ),
   preview_recording_start: McpToolAccess.actsAsCaller((input) =>
     invokeTargeted<PreviewAutomationRecordingStatus>("recordingStart", input ?? {}).pipe(
-      Effect.map((status) => ({ ...status, maxSizeBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES })),
+      Effect.map((status) => ({ ...status, maxSizeBytes: PREVIEW_RECORDING_MAX_BYTES })),
     ),
   ),
   preview_recording_stop: McpToolAccess.actsAsCaller((input) =>

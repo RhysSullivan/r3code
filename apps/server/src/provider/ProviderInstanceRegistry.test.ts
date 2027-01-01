@@ -33,9 +33,11 @@ import * as Scope from "effect/Scope";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
@@ -673,6 +675,7 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
           launches.acquire(id, ThreadId.make("parent"), RunAttemptId.make(id), {
             cwd: Effect.succeed(directory),
             capacity: 5,
+            accountCapacity: 5,
             release: Effect.void,
           });
         const canStart = (id: ProviderInstanceId, directory = cwd) =>
@@ -729,6 +732,7 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
           .acquire(relative, ThreadId.make("parent"), RunAttemptId.make("parked"), {
             cwd: Effect.succeed(cwd),
             capacity: 5,
+            accountCapacity: 5,
             release: Deferred.succeed(parked, undefined),
           })
           .pipe(Effect.forkScoped);
@@ -836,6 +840,8 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         expect(yield* canStart(sameToken)).toBe(true);
       }).pipe(
         Effect.provide(DelegateLaunches.layer.pipe(Layer.provide(reports))),
+        // Without a gateway, the reset that an error names holds as long as it says.
+        Effect.provideService(DelegateLaunches.UnconfirmedLimitWait, Number.POSITIVE_INFINITY),
         Effect.provideService(ProviderInstanceRegistry, registry),
       );
     }).pipe(Effect.provide(layerTest)),
@@ -865,6 +871,7 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
           'if (process.argv.includes("--version")) { process.stdout.write("claude 2.1.219\\n"); process.exit(0); }',
           `const statePath = ${JSON.stringify(probeStatePath)};`,
           `const logPath = ${JSON.stringify(probeLogPath)};`,
+          'if (JSON.parse(fs.readFileSync(statePath, "utf8")).exit) { process.stderr.write("synthetic-secret: unbound variable\\n"); process.exit(1); }',
           "const lines = readline.createInterface({ input: process.stdin });",
           'lines.on("line", (line) => {',
           "  const message = JSON.parse(line);",
@@ -896,6 +903,7 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       yield* fs.chmod(fakeClaudePath, 0o755);
       const setProbeState = (state: {
         readonly fail: boolean;
+        readonly exit?: boolean;
         readonly command: string;
         readonly email: string;
       }) => fs.writeFileString(probeStatePath, JSON.stringify(state));
@@ -1006,6 +1014,47 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         expect.arrayContaining([expect.objectContaining({ name: "recovered" })]),
       );
       expect(yield* readProbeCount).toBeGreaterThan(sameAccountFailureProbeCount);
+
+      const account = { command: "recovered", email: "account-b@example.com" };
+      yield* setProbeState({ fail: false, exit: true, ...account });
+      const launcherExit = yield* claude!.snapshot.refresh;
+      // The launcher's stderr can hold secrets, so only its exit status is shown.
+      expect(launcherExit).toMatchObject({
+        status: "warning",
+        auth: { status: "unknown" },
+        message:
+          "Claude Agent CLI failed while checking account status: Claude Code process exited with code 1. Check the custom binary path in this provider's settings.",
+      });
+
+      yield* setProbeState({ fail: false, ...account });
+      const nextReady = yield* claude!.snapshot.streamChanges.pipe(
+        Stream.filter((provider) => provider.status === "ready"),
+        Stream.runHead,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("30 seconds");
+      expect(Option.getOrThrow(yield* Fiber.join(nextReady))).toMatchObject({
+        auth: { status: "authenticated", email: "account-b@example.com" },
+      });
+
+      // A CLI that keeps failing is not probed every 30 seconds forever. The first failure reuses
+      // the last answer, so the fifth is the fourth one shown.
+      yield* claude!.invalidateCaches ?? Effect.void;
+      yield* setProbeState({ fail: false, exit: true, ...account });
+      yield* Effect.replicateEffect(claude!.snapshot.refresh, 5, { discard: true });
+      expect((yield* claude!.snapshot.getSnapshot).status).toBe("warning");
+      const stoppedAt = yield* DateTime.now;
+      yield* setProbeState({ fail: false, ...account });
+      const nextCheck = yield* claude!.snapshot.streamChanges.pipe(
+        Stream.runHead,
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("30 seconds");
+      yield* TestClock.adjust("270 seconds");
+      expect(Option.getOrThrow(yield* Fiber.join(nextCheck))).toMatchObject({
+        status: "ready",
+        checkedAt: DateTime.formatIso(DateTime.add(stoppedAt, { minutes: 5 })),
+      });
     }).pipe(Effect.provide(layerTest)),
   );
 

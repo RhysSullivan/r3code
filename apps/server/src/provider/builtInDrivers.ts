@@ -1,3 +1,4 @@
+import { unusedProviders } from "@t3tools/shared/personalSwitches";
 import {
   AcpRegistryDriver,
   type AcpRegistryDriverEnv,
@@ -30,6 +31,9 @@ export type BuiltInDriversEnv =
   | PiDriverEnv
   | MuseDriverEnv;
 
+const isUsed = ({ driverKind }: { readonly driverKind: string }) =>
+  !unusedProviders.has(driverKind);
+
 export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv>> = [
   CodexDriver,
   ClaudeDriver,
@@ -42,7 +46,7 @@ export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv
   PiDriver,
   MuseDriver,
   AcpRegistryDriver,
-];
+].filter(isUsed);
 
 export type BuiltInUsageReadersEnv =
   | ProviderUsageReaderEnv<typeof ClaudeDriver>
@@ -66,4 +70,4 @@ export const BUILT_IN_USAGE_DRIVERS: ReadonlyArray<
   MuseDriver,
   AntigravityDriver,
   CursorDriver,
-];
+].filter(isUsed);

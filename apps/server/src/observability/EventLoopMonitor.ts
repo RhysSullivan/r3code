@@ -91,6 +91,9 @@ const makeNodeSampler = Effect.gen(function* () {
     Effect.repeat(Schedule.spaced(`${LAG_TIMER_MS} millis`)),
     Effect.forkScoped,
   );
+  // Once: each time, Node opens the limits of every control group above this process. On a full Linux
+  // server those files waited 16 seconds for a lock, and the main thread with them.
+  const cpuCount = NodeOS.availableParallelism();
   let elu = NodePerfHooks.performance.eventLoopUtilization();
   let usage = process.resourceUsage();
   let sampledAt = NodePerfHooks.performance.now();
@@ -118,7 +121,7 @@ const makeNodeSampler = Effect.gen(function* () {
       elapsedMs: nextSampledAt - sampledAt,
       // Windows has no load average and reports 0, which a running process never sees elsewhere.
       loadAverage: NodeOS.loadavg()[0] || undefined,
-      cpuCount: NodeOS.availableParallelism(),
+      cpuCount,
     };
     elu = nextElu;
     usage = nextUsage;

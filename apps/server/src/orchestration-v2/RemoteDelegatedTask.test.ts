@@ -30,6 +30,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { hasReleasableDelegationClaim } from "./remoteDelegatedTask.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import { remoteQuestionMessagePrefix } from "../peer/remoteQuestion.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -599,6 +600,15 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
       yield* release("other-parent", { threadId: sender.threadId });
       yield* release("other-environment", { environmentId: remoteChild.environmentId });
       assert.deepEqual(yield* projections.getThread(threadId), before);
+
+      // A captain has no task for a thread it took over until it writes to it.
+      assert.isTrue(hasReleasableDelegationClaim(before));
+      assert.isFalse(
+        hasReleasableDelegationClaim({
+          ...before,
+          delegatedFrom: { ...delegatedFrom, takenOver: true },
+        }),
+      );
 
       yield* release("match");
       const { delegatedFrom: _claim, ...kept } = before;

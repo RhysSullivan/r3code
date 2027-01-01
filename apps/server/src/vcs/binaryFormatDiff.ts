@@ -1,4 +1,5 @@
-import { CHECKPOINT_DIFF_TRUNCATED_MARKER } from "@t3tools/contracts/checkpointDiff";
+/** Ends a diff the server cut off at its output size limit. */
+const CHECKPOINT_DIFF_TRUNCATED_MARKER = "\n\n[truncated]";
 import { filePreviewKind, type FilePreviewKind } from "@t3tools/shared/filePreview";
 
 const BINARY_FILE_KINDS: ReadonlySet<FilePreviewKind> = new Set([

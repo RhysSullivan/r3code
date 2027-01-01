@@ -103,10 +103,13 @@ export interface TaskFolderPlan {
  */
 export const requireSomeRepository = (
   plan: TaskFolderPlan | null,
+  /** Nobody chose: past the cap, a project that is a repository does not silently go without the rest. */
+  unnamed = false,
 ): Effect.Effect<void, TaskFolderError> => {
   if (
     plan === null ||
-    plan.projectIsRepository ||
+    (plan.projectIsRepository &&
+      !(unnamed && plan.trackedRepositories.length > TASK_FOLDER_DEFAULT_REPOSITORIES_MAX)) ||
     plan.laysOutFolder ||
     plan.repositories.length > 0 ||
     plan.trackedRepositories.length === 0
@@ -118,7 +121,7 @@ export const requireSomeRepository = (
       operation: "plan",
       detail:
         tracked > TASK_FOLDER_DEFAULT_REPOSITORIES_MAX
-          ? `The project tracks ${tracked} repositories, more than the ${TASK_FOLDER_DEFAULT_REPOSITORIES_MAX} a worktree gets by default, so the worktree would hold none of them.`
+          ? `The project tracks ${tracked} repositories, and a worktree of more than ${TASK_FOLDER_DEFAULT_REPOSITORIES_MAX} takes gigabytes. Name the ones this work changes in \`repositories\`.`
           : "None of the project's repositories can get a worktree, so the worktree would hold none of them.",
     }),
   );
@@ -150,13 +153,12 @@ export class TaskFolders extends Context.Service<
     /**
      * Null when the project tracks no Git folder: its worktree is then a single checkout, made as
      * it always was. Omitted `repositories` selects every tracked Git folder up to
-     * `TASK_FOLDER_DEFAULT_REPOSITORIES_MAX`, and none beyond that unless `uncapped`.
+     * `TASK_FOLDER_DEFAULT_REPOSITORIES_MAX`, and none beyond that: see `requireSomeRepository`.
+     * A chosen path may be relative to the project folder.
      */
     readonly plan: (input: {
       readonly projectId: ProjectId;
       readonly repositories?: ReadonlyArray<{ readonly path: string }> | undefined;
-      /** For a launch nobody chooses repositories for: the default takes them all, however many. */
-      readonly uncapped?: boolean | undefined;
       /**
        * `repositories` were picked for an agent that could not name them, so a discovered one
        * among them is skipped when it fails, as in a default selection.
@@ -240,6 +242,11 @@ export class TaskFolders extends Context.Service<
       readonly root: string;
       readonly force: boolean;
       readonly forget: boolean;
+      /**
+       * Removes nothing unless `inspect` passes every checkout, no other file is in the folder, and
+       * this answers null after that; else it says why the folder stays.
+       */
+      readonly whole?: Effect.Effect<string | null> | undefined;
       readonly resumeBranch?: string | null | undefined;
       /** Anything but permitted leaves the project's teardown command out. */
       readonly projectCommands: ProjectCommandsNow;
@@ -786,10 +793,7 @@ const make = Effect.gen(function* () {
     if (input.repositories === undefined) {
       // Counted after the unborn ones go, as the clients' checklist counts them.
       const eligible = yield* withCommits(reachable);
-      repositories =
-        input.uncapped === true || eligible.length <= TASK_FOLDER_DEFAULT_REPOSITORIES_MAX
-          ? eligible
-          : [];
+      repositories = eligible.length <= TASK_FOLDER_DEFAULT_REPOSITORIES_MAX ? eligible : [];
       // Nobody can add a folder inside the project (ProjectService refuses one), so every
       // repository the scan reports there is one nobody chose.
       optionalRepositories = reachable
@@ -801,7 +805,7 @@ const make = Effect.gen(function* () {
     } else {
       const selected = new Map<string, ProjectTrackedFolder>();
       for (const requested of input.repositories) {
-        const requestedPath = path.resolve(requested.path);
+        const requestedPath = path.resolve(projectRoot, requested.path);
         const folder = classified.find((candidate) => sameFolder(candidate.path, requestedPath));
         // A submodule comes with its repository's worktree; clients cannot tell one apart.
         if (folder?.submodule === true) continue;
@@ -985,18 +989,27 @@ const make = Effect.gen(function* () {
       return empty && (yield* removeEmptyDirectory(target));
     });
 
-  /** Whether `removeLinks` would leave nothing: only links and folders of links are inside. */
-  const holdsOnlyLinks: (target: string) => Effect.Effect<boolean, PlatformError.PlatformError> =
-    Effect.fnUntraced(function* (target) {
+  /**
+   * Whether `removeLinks` would leave nothing: only links and folders of links are inside, besides
+   * the `checkouts` that Git removes.
+   */
+  const holdsOnlyLinks: (
+    target: string,
+    checkouts?: ReadonlySet<string>,
+  ) => Effect.Effect<boolean, PlatformError.PlatformError> = Effect.fnUntraced(
+    function* (target, checkouts) {
+      if (checkouts?.has(target)) return true;
       if (Option.isSome(yield* fileSystem.readLink(target).pipe(Effect.option))) return true;
       if (!(yield* exists(target))) return true;
       if ((yield* fileSystem.stat(target)).type !== "Directory") return false;
       if (yield* isRepository(target)) return false;
       for (const { name, type } of yield* fileSystem.readDirectoryEntries(target)) {
-        if (type === "File" || !(yield* holdsOnlyLinks(path.join(target, name)))) return false;
+        if (type === "File" || !(yield* holdsOnlyLinks(path.join(target, name), checkouts)))
+          return false;
       }
       return true;
-    });
+    },
+  );
 
   const allocateRoot = Effect.fn("TaskFolders.allocateRoot")(function* (
     taskPlan: TaskFolderPlan,
@@ -1114,6 +1127,32 @@ const make = Effect.gen(function* () {
         return { ...inspection, keep: "thread's branch is checked out in another worktree" };
       return inspection;
     });
+    if (input.whole !== undefined) {
+      const checkouts = [
+        ...taskFolder.repositories,
+        ...(taskFolder.projectIsWorktree
+          ? [{ worktreePath: taskFolder.projectPath, repositoryPath: taskFolder.projectRoot }]
+          : []),
+      ];
+      const blocking: Array<{ path: string; reason: string }> = [];
+      for (const checkout of checkouts) {
+        if (!(yield* exists(checkout.worktreePath))) continue;
+        const { keep } = yield* inspect(checkout, "teardown");
+        if (keep !== null) blocking.push({ path: checkout.worktreePath, reason: keep });
+      }
+      const onlyLinks = yield* holdsOnlyLinks(
+        taskFolder.root,
+        new Set(checkouts.map((checkout) => checkout.worktreePath)),
+      ).pipe(Effect.orElseSucceed(() => false));
+      if (!onlyLinks)
+        blocking.push({
+          path: taskFolder.root,
+          reason: "has files that exist only in this folder",
+        });
+      const late = blocking.length > 0 ? null : yield* input.whole;
+      if (late !== null) blocking.push({ path: taskFolder.root, reason: late });
+      if (blocking.length > 0) return { removed, kept: blocking } satisfies TaskFolderRemoval;
+    }
     // The project's own teardown goes first; what it leaves is removed below as usual. Only when
     // every checkout may go: the command cannot be told which ones to keep.
     const layout = laidOut

@@ -79,19 +79,11 @@ describe("VcsDriverRegistry", () => {
 
         yield* fs.makeDirectory(path.join(repoDir, ".git"));
 
-        const [preparation, foreground] = yield* Effect.all(
-          [
-            registry
-              .detect({ cwd })
-              .pipe(Effect.provideService(VcsProcess.CheckpointPreparation, true)),
-            registry.detect({ cwd, requestedKind: "git" }),
-          ],
-          { concurrency: "unbounded" },
-        );
-        assert.equal(preparation?.repository.rootPath, repoDir);
-        assert.equal(foreground?.repository.rootPath, repoDir);
+        const found = yield* registry.detect({ cwd, requestedKind: "git" });
+        assert.equal(found?.repository.rootPath, repoDir);
+        assert.isTrue(yield* registry.isGitRepository(cwd));
         assert.equal((yield* registry.resolve({ cwd })).repository.rootPath, repoDir);
-        assert.equal(calls.filter((call) => call === DETECT_COMMAND).length, 3);
+        assert.equal(calls.filter((call) => call === DETECT_COMMAND).length, 2);
       }).pipe(Effect.provide(makeDiskBackedLayer(repoDir, calls)));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );

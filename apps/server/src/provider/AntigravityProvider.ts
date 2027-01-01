@@ -52,7 +52,10 @@ import {
   withUsageAccess,
 } from "@t3tools/provider-core/server/usageLimits";
 
-import { antigravityThinkingConfig } from "./acp/AntigravityConfig.ts";
+import {
+  antigravityDefaultThinkingLevel,
+  antigravityThinkingConfig,
+} from "./acp/AntigravityConfig.ts";
 
 const EMPTY_MODEL_CAPABILITIES = createModelCapabilities({ optionDescriptors: [] });
 const MAX_WORKSPACE_SNAPSHOTS = 32;
@@ -124,6 +127,13 @@ function selectOptionValues(config: ThinkingConfig): ReadonlyArray<string> {
   return config.options.flatMap((entry) =>
     "value" in entry ? [entry.value] : entry.options.map((option) => option.value),
   );
+}
+
+function withDefaultThinking(model: string, config: ThinkingConfig | null | undefined) {
+  const level = antigravityDefaultThinkingLevel(model);
+  return config && level !== undefined && selectOptionValues(config).includes(level)
+    ? { ...config, currentValue: level }
+    : config;
 }
 
 function mergeLiveThinkingConfig(
@@ -205,7 +215,7 @@ export function buildAntigravityModelsFromSession(
           : {}),
         // Levels differ per model. The registry keeps cached levels for a model reported without
         // any, and a cached default for one learned from a live session.
-        capabilities: thinkingCapabilities(observed),
+        capabilities: thinkingCapabilities(withDefaultThinking(entry.value, observed)),
       },
     ];
   });

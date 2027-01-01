@@ -141,6 +141,14 @@ const linuxHost = (
     Layer.provide(
       Layer.mergeAll(
         FileSystem.layerNoop({
+          readDirectory: (path) =>
+            Effect.succeed([
+              ...new Set(
+                Object.keys(files).flatMap((file) =>
+                  file.startsWith(`${path}/`) ? [file.slice(path.length + 1).split("/")[0]!] : [],
+                ),
+              ),
+            ]),
           readFileString: (path) => {
             const values = files[path];
             if (!values) {
@@ -240,6 +248,26 @@ describe("HostResources.layer", () => {
       ),
     ),
   );
+
+  it.effect("counts every CPU when only the server, not its agents, is pinned to some", () => {
+    const pinned = () =>
+      linuxHost({
+        ...unlimitedCgroup,
+        "/proc/self/status": ["Cpus_allowed_list:\t0-1\n"],
+        "/proc/stat": [100, 200].map(
+          (idle) => `cpu0 5 0 5 ${idle} 0 0 0 0\ncpu1 5 0 5 ${idle} 0 0 0 0\n`,
+        ),
+      });
+    const agentsBeside = Layer.succeed(AgentScope.AgentScope, {
+      ...AgentScope.AgentScope.defaultValue(),
+      controlGroups: Effect.succeed({ slice: "/t3-agents.slice", scopes: [] }),
+    });
+    return Effect.gen(function* () {
+      assert.strictEqual((yield* read.pipe(Effect.provide(pinned()))).cpuCount, 2);
+      const beside = pinned().pipe(Layer.provide(agentsBeside));
+      assert.strictEqual((yield* read.pipe(Effect.provide(beside))).cpuCount, 8);
+    });
+  });
 
   it.effect("keeps host values when the cgroup has no limits", () =>
     Effect.gen(function* () {
@@ -788,6 +816,70 @@ describe("HostResources pressure on Linux", () => {
       ]);
     }).pipe(Effect.provide(pressured({}, makeHostProbes({ busy: 0.98 })))),
   );
+
+  it.effect("names background services, and counts an agent's detached jobs as the agent's", () => {
+    const app = "/user.slice/app.slice";
+    const agents = `${app}/app-t3code.slice/app-t3code-agents.slice`;
+    const agent = `${agents}/owned.slice/t3code-claude-1.scope`;
+    // Two samples 5 s apart, so a unit's cores are its microseconds over five million.
+    const unit = (path: string, cores: number, pid: number, environ: string, comm: string) => ({
+      [`/sys/fs/cgroup${path}/cpu.stat`]: ["usage_usec 0\n", `usage_usec ${cores * 5_000_000}\n`],
+      [`/sys/fs/cgroup${path}/memory.current`]: [`${10 * MiB}\n`],
+      [`/sys/fs/cgroup${path}/cgroup.procs`]: [`${pid}\n`],
+      [`/proc/${pid}/environ`]: [environ],
+      [`/proc/${pid}/comm`]: [`${comm}\n`],
+    });
+    return Effect.gen(function* () {
+      const samples = yield* Stream.take((yield* HostResources.HostResources).pressure, 2).pipe(
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* TestClock.adjust("6 seconds");
+      const [, second] = yield* Fiber.join(samples);
+      expect(second?.heaviestAgents).toMatchObject([
+        { threadId: null, agent: "bird-photos", cpuCores: 6, background: true },
+        { threadId: "thread-1", agent: "claude", cpuCores: 5 },
+        { threadId: null, agent: "ffmpeg", cpuCores: 1, background: true },
+      ]);
+    }).pipe(
+      Effect.provide(
+        linuxHost(
+          {
+            "/proc/pressure/cpu": ["some avg10=90.00 avg60=75.00\nfull avg10=0.00 avg60=0.00\n"],
+            ...unit(agent, 2, 1, "", "claude"),
+            ...unit(
+              `${agents}/owned.slice/run-r1.scope`,
+              2,
+              2,
+              "A=1\0T3CODE_THREAD_ID=thread-1\0",
+              "node",
+            ),
+            ...unit(
+              `${agents}/app-org.chromium.Chromium-3.scope`,
+              1,
+              3,
+              "T3CODE_THREAD_ID=thread-1\0",
+              "chrome",
+            ),
+            ...unit(`${app}/bird-photos.service`, 6, 4, "", "node"),
+            ...unit(`${app}/run-r5.service`, 1, 5, "", "ffmpeg"),
+            ...unit(`${app}/quiet.service`, 0, 6, "", "node"),
+          },
+          makeHostProbes({ busy: 0.98 }),
+        ).pipe(
+          Layer.provide(
+            Layer.succeed(AgentScope.AgentScope, {
+              ...AgentScope.AgentScope.defaultValue(),
+              controlGroups: Effect.succeed({
+                slice: agents,
+                scopes: [{ path: agent, threadId: "thread-1", agent: "claude" }],
+              }),
+            }),
+          ),
+        ),
+      ),
+    );
+  });
 
   it.effect("stamps when each severe episode began, so a new one is told apart", () =>
     Effect.gen(function* () {

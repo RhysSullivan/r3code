@@ -637,10 +637,13 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
       const routes = yield* gateway.stdio(threadId, "credential");
       assert.isDefined(routes);
       const env = { HOME: dir, PATH: (yield* HostProcess.Environment).PATH };
+      let atLaunch: ClaudeSdk.Options | undefined;
+      let handedOver: Record<string, unknown> | undefined;
       const runner = yield* ClaudeAgentSdkQueryRunner.pipe(
         Effect.provide(
           makeTestQueryRunner({
             query: ({ options }) => {
+              atLaunch = options;
               const child = options!.spawnClaudeCodeProcess!({
                 command: cli,
                 args: [],
@@ -650,7 +653,10 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
               });
               return {
                 initializationResult: async () => ({}),
-                setMcpServers: async () => ({ errors: {} }),
+                setMcpServers: async (servers: Record<string, unknown>) => {
+                  handedOver = servers;
+                  return { errors: {} };
+                },
                 close: () => child.stdin.end(),
               } as unknown as ClaudeSdk.Query;
             },
@@ -686,6 +692,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
       const session = yield* runner.open({
         threadId,
         providerSessionId: ProviderSessionId.make("session-helper"),
+        takesServersAtLaunch: true,
         mcpSession: {
           threadId,
           environmentId: EnvironmentId.make("env"),
@@ -711,8 +718,15 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
           mcpServers: { files: { command, args } },
         },
       });
-      const [route] = routes.values();
+      const [[id, route] = []] = routes;
       assert.isDefined(route);
+      // Named at launch, Claude does not start a "files" of its own settings beside it.
+      assert.strictEqual(atLaunch?.mcpServersDelivery, "initialize");
+      assert.deepInclude(atLaunch?.mcpServers?.files, {
+        type: "http",
+        url: `${endpoint}/up/${id}`,
+      });
+      assert.deepEqual(handedOver?.files, atLaunch?.mcpServers?.files);
       yield* route.handle("POST", undefined, Buffer.from('{"method":"initialize","id":1}'));
       yield* Effect.promise(() => started);
       yield* session.close;

@@ -1,3 +1,4 @@
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
   HTML_RENDER_COLUMN_WIDTH,
@@ -8,6 +9,7 @@ import {
   HTML_RENDER_MIN_HEIGHT,
   HTML_RENDER_THEME_GUIDE,
   HTML_RENDER_TOOL_NAME,
+  SHOW_THREAD_VISUAL_TOOL_NAME,
 } from "@t3tools/shared/htmlRender";
 import * as Schema from "effect/Schema";
 import * as McpSchema from "effect/ai/McpSchema";
@@ -78,6 +80,13 @@ export const HtmlPreviewTool = Tool.make("html_preview", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+export const HtmlRenderReferenceSchema = Schema.Struct({
+  attachmentId: Schema.String,
+  title: Schema.String,
+  height: Schema.Number,
+  heights: Schema.optional(Schema.Array(Schema.Tuple([Schema.Int, Schema.Int]))),
+});
+
 // This affects only the caller's thread, not its workspace, so read-only sandboxes and plan mode may use it.
 const HtmlRenderTool = Tool.make(HTML_RENDER_TOOL_NAME, {
   description: `Show a finished HTML page (chart, diagram, mockup) inline in this thread, above your final reply. Do not announce or restate the page. Frame fits height to ${HTML_RENDER_MAX_FIT_HEIGHT}px. On mobile, content past the given height scrolls. ${HTML_RENDER_LAYOUT_GUIDE} ${HTML_RENDER_THEME_GUIDE}`,
@@ -93,12 +102,7 @@ const HtmlRenderTool = Tool.make(HTML_RENDER_TOOL_NAME, {
     }),
   }),
   success: Schema.Struct({
-    htmlRender: Schema.Struct({
-      attachmentId: Schema.String,
-      title: Schema.String,
-      height: Schema.Number,
-      heights: Schema.optional(Schema.Array(Schema.Tuple([Schema.Int, Schema.Int]))),
-    }),
+    htmlRender: HtmlRenderReferenceSchema,
     message: Schema.String,
   }),
   failure: OrchestratorMcpFailure,
@@ -116,8 +120,33 @@ const HtmlRenderTool = Tool.make(HTML_RENDER_TOOL_NAME, {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const ShowThreadVisualTool = Tool.make(SHOW_THREAD_VISUAL_TOOL_NAME, {
+  description:
+    "Show the user a page that a thread you run made with html_render, in this chat, on its own. It stays there after the thread is gone. To show it with words, use the visual of message_user instead.",
+  parameters: Schema.Struct({
+    threadId: ThreadId,
+    title: Schema.optional(
+      Schema.String.annotate({ description: "Which of its pages. Omit for the latest." }),
+    ),
+  }),
+  success: HtmlRenderTool.successSchema,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    ThreadManagementService.ThreadManagementService,
+    HtmlRender.HtmlRender,
+  ],
+})
+  .annotate(Tool.Title, "Show a thread's page")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, false)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.captainsOnly);
+
 export const HtmlPreviewToolkit = Toolkit.make(HtmlPreviewTool);
 
-export const HtmlRenderToolkit = Toolkit.make(HtmlRenderTool);
+export const HtmlRenderToolkit = Toolkit.make(HtmlRenderTool, ShowThreadVisualTool);
 
-export const HtmlToolkit = Toolkit.make(HtmlPreviewTool, HtmlRenderTool);
+export const HtmlToolkit = Toolkit.make(HtmlPreviewTool, HtmlRenderTool, ShowThreadVisualTool);

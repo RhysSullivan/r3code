@@ -15,12 +15,14 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { describe, expect } from "vite-plus/test";
 import {
   coalesceLiveUpdatedEvents,
   coalesceThreadLiveStream,
+  groupProgress,
   makeThreadLiveEventCoalescer,
 } from "./ThreadLiveEventCoalescer.ts";
 
@@ -444,4 +446,39 @@ it.effect("propagates an upstream failure instead of leaving the subscriber wait
     expect(result._tag).toBe("Failure");
     if (result._tag === "Failure") expect(result.failure).toBe("source stopped");
   }),
+);
+
+it.effect(
+  "sends an app the steps of a run together, and a reply at once with those before it",
+  () =>
+    Effect.gen(function* () {
+      const events = yield* Queue.unbounded<ThreadEvent>();
+      const messages: Array<ReadonlyArray<number>> = [];
+      yield* Stream.fromQueue(events).pipe(
+        groupProgress,
+        Stream.runForEachArray((items) =>
+          Effect.sync(() => messages.push(items.map(({ sequence }) => sequence))),
+        ),
+        Effect.forkScoped,
+      );
+      // The second state of the first command replaces its first one.
+      yield* Queue.offerAll(events, [
+        makeToolActivity(1),
+        makeToolActivity(2),
+        makeToolActivity(3, { kind: "tool.completed" }),
+      ]);
+      yield* TestClock.adjust("900 millis");
+      expect(messages).toEqual([]);
+      yield* TestClock.adjust("100 millis");
+      expect(messages).toEqual([[2, 3]]);
+
+      yield* Queue.offerAll(events, [
+        makeToolActivity(4, { toolCallId: "next" }),
+        makeStreamingMessage(5),
+      ]);
+      yield* TestClock.adjust("1 millis");
+      yield* Queue.offer(events, makeMessage(6));
+      yield* TestClock.adjust("1 millis");
+      expect(messages).toEqual([[2, 3], [4, 5], [6]]);
+    }).pipe(Effect.scoped),
 );

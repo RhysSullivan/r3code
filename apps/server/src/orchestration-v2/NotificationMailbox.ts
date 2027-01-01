@@ -95,6 +95,18 @@ export function isLaunchCompletion(
   );
 }
 
+export const MEMORY_KILL_MESSAGE_PREFIX = "message:memory-kill:";
+
+/** What `AgentMemoryNotices` sends. */
+export function isMemoryKillNotice(message: {
+  readonly creationSource: OrchestrationV2ConversationMessage["creationSource"];
+  readonly messageId: MessageId;
+}) {
+  return (
+    message.creationSource === "server" && message.messageId.startsWith(MEMORY_KILL_MESSAGE_PREFIX)
+  );
+}
+
 export function isLaunchNoticeItem(item: OrchestrationV2TurnItem) {
   return (
     item.type === "notification" &&

@@ -89,6 +89,7 @@ const layerFixedPeerLink = (
 const probeThrough = Effect.fn(function* (
   http: HttpClient.HttpClient,
   links: Partial<PeerLinks.PeerLinks["Service"]> = {},
+  questionCursor?: string,
 ) {
   const box = descriptorOf("environment-box", "Box");
   const context = yield* Layer.build(
@@ -107,6 +108,7 @@ const probeThrough = Effect.fn(function* (
     tool: "probe",
     arguments: {},
     limits: { runtimeMode: "approval-required", interactionMode: "plan" },
+    ...(questionCursor === undefined ? {} : { questionCursor }),
     success: Result,
   });
 });
@@ -289,6 +291,23 @@ it.effect("renews a missing peer session once and reuses its replacement", () =>
   }),
 );
 
+it.effect("keeps what a refusal says about a message that had arrived", () =>
+  Effect.gen(function* () {
+    const refusal = { code: "thread_not_found", message: "Gone.", alreadyArrived: true };
+    const result = { isError: true, content: [{ type: "text", text: JSON.stringify(refusal) }] };
+    const http = HttpClient.make((request) =>
+      Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(JSON.stringify({ result }), { headers: { "mcp-session-id": "session" } }),
+        ),
+      ),
+    );
+    const probe = yield* probeThrough(http);
+    expect(yield* probe.pipe(Effect.flip)).toMatchObject(refusal);
+  }),
+);
+
 it.effect("bounds the session handshake, not a tool call that waits longer", () =>
   Effect.gen(function* () {
     const arrived = yield* Queue.unbounded<number>();
@@ -328,6 +347,73 @@ it.effect("bounds the session handshake, not a tool call that waits longer", () 
     yield* TestClock.adjust(Duration.minutes(1));
     yield* Deferred.succeed(answer, undefined);
     expect(yield* Fiber.join(waiting)).toEqual({ modes: "approval-required/plan" });
+  }),
+);
+
+it.effect("a quiet wait's signs of life count as contact, saved once a minute per link", () =>
+  Effect.gen(function* () {
+    const encoder = new TextEncoder();
+    const waits: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+    // A wait asks for more only once it has dealt with what came before.
+    const askedForMore = yield* Queue.unbounded<void>();
+    const sessionOpen = { "mcp-session-id": "session" };
+    const http = HttpClient.make((request) =>
+      Effect.sync(() => {
+        const body = request.body._tag === "Uint8Array" ? request.body.body : new Uint8Array();
+        if (!new TextDecoder().decode(body).includes('"tools/call"')) {
+          return HttpClientResponse.fromWeb(request, new Response("", { headers: sessionOpen }));
+        }
+        const stream = new ReadableStream<Uint8Array>(
+          {
+            start: (controller) => void waits.push(controller),
+            pull: () => void Queue.offerUnsafe(askedForMore, undefined),
+          },
+          { highWaterMark: 0 },
+        );
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(stream, {
+            headers: { ...sessionOpen, "content-type": "text/event-stream" },
+          }),
+        );
+      }),
+    );
+    const contacts = yield* Queue.unbounded<number>();
+    const wait = yield* probeThrough(
+      http,
+      {
+        recordOutcome: (_, { error }) =>
+          DateTime.now.pipe(
+            Effect.flatMap((now) =>
+              error === null ? Queue.offer(contacts, now.epochMilliseconds) : Effect.void,
+            ),
+            Effect.asVoid,
+          ),
+      },
+      "",
+    );
+    const answered = yield* wait.pipe(Effect.forkScoped);
+    yield* Queue.take(askedForMore);
+    const cutOff = yield* wait.pipe(Effect.flip, Effect.forkScoped);
+    yield* Queue.take(askedForMore);
+
+    for (let second = 25; second <= 300; second += 25) {
+      yield* TestClock.adjust("25 seconds");
+      for (const controller of waits) {
+        controller.enqueue(
+          encoder.encode('data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'),
+        );
+      }
+      yield* Queue.takeN(askedForMore, waits.length);
+    }
+    // Two waits heard 24 signs of life, and each contact is at most a minute and a sign old.
+    expect(yield* Queue.takeAll(contacts)).toEqual([25_000, 100_000, 175_000, 250_000]);
+
+    waits[0]!.enqueue(encoder.encode(`data: ${probeResult}\n\n`));
+    for (const controller of waits) controller.close();
+    expect(yield* Fiber.join(answered)).toEqual({ modes: "approval-required/plan" });
+    // Its answer never came, so the follower asks again.
+    expect(yield* Fiber.join(cutOff)).toMatchObject({ message: expect.stringMatching(/reply/) });
   }),
 );
 

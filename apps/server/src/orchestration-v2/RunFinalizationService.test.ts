@@ -62,36 +62,33 @@ const rollbackEffect = (restoreFiles: boolean | undefined) => ({
 const layerOutbox = EffectOutbox.layer.pipe(Layer.provide(SqlitePersistence.layerMemory));
 
 it.effect(
-  "blocks next-turn starts and file-restoring rollbacks during capture, but not conversation-only rollbacks",
+  "blocks next-turn starts during capture, but no rollback, however an older server stored it",
   () =>
     Effect.gen(function* () {
       const queue = yield* EffectOutbox.EffectOutboxV2;
 
-      // Conversation-only rollback (restoreFiles: false) does not touch files, so it runs alongside capture.
-      yield* queue.enqueue([captureEffect, rollbackEffect(false)]);
+      yield* queue.enqueue([captureEffect]);
       assert.equal(
         Option.getOrThrow(yield* queue.claimNext({ workerId: "slot-1" })).id,
         captureEffect.id,
       );
-      assert.equal(
-        Option.getOrThrow(yield* queue.claimNext({ workerId: "slot-2" })).id,
-        rollbackEffect(false).id,
-      );
-      yield* queue.succeed({ effectId: rollbackEffect(false).id, workerId: "slot-2" });
+      for (const restoreFiles of [false, true, undefined]) {
+        const rollback = rollbackEffect(restoreFiles);
+        yield* queue.enqueue([rollback]);
+        assert.equal(
+          Option.getOrThrow(yield* queue.claimNext({ workerId: "slot-2" })).id,
+          rollback.id,
+        );
+        yield* queue.succeed({ effectId: rollback.id, workerId: "slot-2" });
+      }
 
-      // Next-turn start and file-restoring rollback stay blocked until capture succeeds.
-      yield* queue.enqueue([startEffect, rollbackEffect(undefined)]);
+      yield* queue.enqueue([startEffect]);
       assert.isTrue(Option.isNone(yield* queue.claimNext({ workerId: "slot-3" })));
 
       yield* queue.succeed({ effectId: captureEffect.id, workerId: "slot-1" });
       assert.equal(
         Option.getOrThrow(yield* queue.claimNext({ workerId: "slot-1" })).id,
         startEffect.id,
-      );
-      yield* queue.succeed({ effectId: startEffect.id, workerId: "slot-1" });
-      assert.equal(
-        Option.getOrThrow(yield* queue.claimNext({ workerId: "slot-1" })).id,
-        rollbackEffect(undefined).id,
       );
     }).pipe(Effect.provide(layerOutbox)),
 );

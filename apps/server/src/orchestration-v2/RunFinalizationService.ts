@@ -11,6 +11,7 @@ import * as Schema from "effect/Schema";
 import * as ProjectEnrichment from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
+import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
 import * as WorkspaceEntries from "../workspace/WorkspaceEntries.ts";
 import * as CheckpointCapture from "./CheckpointCaptureService.ts";
@@ -165,40 +166,69 @@ export const layerObserver = Layer.effect(
           ),
         ),
     );
+    const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
+    // A project can track dozens of repositories, so the next turn must not wait for them all.
+    // A newer turn's refresh replaces a running one, so an older read cannot publish last, and
+    // takes over the repositories it had not finished.
+    const refreshRepositories = Effect.fn("RunFinalizationService.refreshRepositories")(function* ({
+      threadId,
+      cwds,
+    }: {
+      readonly threadId: ThreadId;
+      readonly cwds: ReadonlyArray<string>;
+    }) {
+      const running = yield* FiberMap.get(repositoryRefreshes, threadId);
+      const replaced = Option.isSome(running) ? repositoryBatches.get(running.value) : undefined;
+      const unfinished =
+        replaced?.cwds.filter((cwd) => !replaced.finished.has(cwd) && !cwds.includes(cwd)) ?? [];
+      const batch = {
+        cwds: unfinished.length === 0 ? cwds : [...cwds, ...unfinished],
+        finished: new Set<string>(),
+      };
+      const fiber = yield* Effect.forEach(
+        batch.cwds,
+        (cwd) =>
+          vcsStatus.refreshLocalStatus(cwd).pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("failed to refresh repository status after run completion", {
+                threadId,
+                cwd,
+                detail: error.message,
+              }),
+            ),
+            Effect.andThen(Effect.sync(() => batch.finished.add(cwd))),
+          ),
+        { concurrency: REPOSITORY_REFRESH_CONCURRENCY, discard: true },
+      ).pipe(FiberMap.run(repositoryRefreshes, threadId));
+      repositoryBatches.set(fiber, batch);
+    });
+    // Any of the thread's own repositories may have changed; shared checkouts are not its own.
+    const refreshOwnRepositories = Effect.fn("RunFinalizationService.refreshOwnRepositories")(
+      function* (thread: {
+        readonly id: ThreadId;
+        readonly projectId: ProjectId;
+        readonly worktreePath: string | null;
+      }) {
+        if (thread.worktreePath === null) return;
+        const { folders } = yield* workspaceFolders.forThread(thread);
+        const cwds = folders.flatMap((folder) =>
+          folder.isGitRepository && folder.repositoryPath !== undefined ? [folder.path] : [],
+        );
+        if (cwds.length > 0) yield* refreshRepositories({ threadId: thread.id, cwds });
+      },
+      (effect, thread) =>
+        effect.pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("failed to list a thread's repositories after run completion", {
+              threadId: thread.id,
+              detail: error.message,
+            }),
+          ),
+        ),
+    );
     return {
       refreshAfterTurn: pullRequests.refreshAfterTurn,
-      // A project can track dozens of repositories, so the next turn must not wait for them all.
-      // A newer turn's refresh replaces a running one, so an older read cannot publish last, and
-      // takes over the repositories it had not finished.
-      refreshRepositories: Effect.fn("RunFinalizationService.refreshRepositories")(function* ({
-        threadId,
-        cwds,
-      }) {
-        const running = yield* FiberMap.get(repositoryRefreshes, threadId);
-        const replaced = Option.isSome(running) ? repositoryBatches.get(running.value) : undefined;
-        const unfinished =
-          replaced?.cwds.filter((cwd) => !replaced.finished.has(cwd) && !cwds.includes(cwd)) ?? [];
-        const batch = {
-          cwds: unfinished.length === 0 ? cwds : [...cwds, ...unfinished],
-          finished: new Set<string>(),
-        };
-        const fiber = yield* Effect.forEach(
-          batch.cwds,
-          (cwd) =>
-            vcsStatus.refreshLocalStatus(cwd).pipe(
-              Effect.catch((error) =>
-                Effect.logWarning("failed to refresh repository status after run completion", {
-                  threadId,
-                  cwd,
-                  detail: error.message,
-                }),
-              ),
-              Effect.andThen(Effect.sync(() => batch.finished.add(cwd))),
-            ),
-          { concurrency: REPOSITORY_REFRESH_CONCURRENCY, discard: true },
-        ).pipe(FiberMap.run(repositoryRefreshes, threadId));
-        repositoryBatches.set(fiber, batch);
-      }),
+      refreshRepositories,
       refresh: Effect.fn("RunFinalizationService.refresh")(
         function* ({ cwd, threadId, runId }) {
           const [, local] = yield* Effect.all(
@@ -207,6 +237,7 @@ export const layerObserver = Layer.effect(
           );
           const thread = yield* projections.getThreadShell(threadId);
           if (!thread) return;
+          yield* refreshOwnRepositories(thread);
           // Forge discovery probes can take seconds; like the PR lookup, the next turn must not wait.
           yield* refreshMissingRepositoryIdentity(thread.projectId).pipe(
             FiberMap.run(identityRefreshes, thread.projectId),

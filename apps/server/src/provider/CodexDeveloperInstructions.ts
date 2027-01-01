@@ -16,12 +16,18 @@ export interface T3CodeToolAvailability {
   readonly device: boolean;
   readonly nativeSubagents?: boolean;
   readonly homeWidgets?: boolean;
+  /** Its brief comes with its messages, so it gets none of the general sections. */
+  readonly captain?: boolean;
 }
 
 const normalizeAvailability = (
   availability: boolean | T3CodeToolAvailability,
 ): T3CodeToolAvailability =>
   typeof availability === "boolean" ? { browser: availability, device: false } : availability;
+
+const CODEX_BACKGROUND_WAIT_INSTRUCTIONS = `## Waiting for a command
+
+To wait for a command (tests, a build, a watch script), leave it running in its \`exec_command\` session, call \`t3_background_wait\` with \`taskIds: ["<session_id>"]\`, and end your turn. You are woken with the output when it exits. If only the user can end it (sign-in), add \`needsUserAction: true\`. Never use \`&\`, \`nohup\` or \`setsid\` for it: its end cannot wake you. For a command you leave running but do not wait for, such as a dev server, pass \`waiting: false\`: a delegated task's result is held until its other running commands end.`;
 
 /** Instructions for unavailable tools would steer the model away from its remaining automation. */
 const toolInstructions = (tools: T3CodeToolAvailability): string =>
@@ -34,6 +40,7 @@ const toolInstructions = (tools: T3CodeToolAvailability): string =>
 
 export interface CodexRuntimeInfo {
   readonly agentFeedback?: AgentFeedbackMode;
+  readonly groupChats?: boolean | undefined;
   readonly model: string;
   readonly modelName?: string | undefined;
   readonly reasoningEffort?: string | undefined;
@@ -45,22 +52,33 @@ export function buildCodexAdditionalContext(
   toolsAvailable: boolean | T3CodeToolAvailability = true,
 ): Record<string, V2AdditionalContextEntry> {
   const availability = normalizeAvailability(toolsAvailable);
-  const tools = toolInstructions(availability);
+  const captain = availability.captain === true;
+  const tools = captain ? "" : toolInstructions(availability);
   // Split values to fit per-entry caps; number keys because Codex emits them in key order.
   return {
     ...Object.fromEntries(
-      t3CodeOrchestrationSections(availability.nativeSubagents, {
-        themeRouting: true,
-        widgetRouting: availability.homeWidgets === true,
-      }).map((section, index) => [
+      (captain
+        ? []
+        : t3CodeOrchestrationSections(availability.nativeSubagents, {
+            themeRouting: true,
+            widgetRouting: availability.homeWidgets === true,
+          })
+      ).map((section, index) => [
         `t3_code_orchestration_${String(index + 1).padStart(2, "0")}`,
         { kind: "application" as const, value: section },
       ]),
     ),
     t3_code_runtime: {
       kind: "application",
-      value: buildRuntimeInstructions({ harness: "Codex", ...runtime }),
+      value: buildRuntimeInstructions({
+        harness: "Codex",
+        ...runtime,
+        pullRequestLinking: !captain,
+      }),
     },
     ...(tools ? { t3_code_tools: { kind: "application", value: tools } } : {}),
+    ...(captain
+      ? {}
+      : { t3_code_waiting: { kind: "application", value: CODEX_BACKGROUND_WAIT_INSTRUCTIONS } }),
   };
 }

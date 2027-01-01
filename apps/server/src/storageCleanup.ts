@@ -71,6 +71,7 @@ import { isFilesystemRoot, managedWorktreesDirectories } from "./worktreesDirect
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import { isNonRepositoryGitStderr } from "./vcs/GitVcsDriverCore.ts";
+import * as VcsProcess from "./vcs/VcsProcess.ts";
 import {
   isLinkedWorktree,
   linkedAdminDir,
@@ -81,6 +82,8 @@ import {
   undoStoppedRemoval,
   WORKTREE_REMOVE_TIMEOUT_MS,
 } from "./vcs/worktreeRemoval.ts";
+import { folderInUse } from "./workspace/processUse.ts";
+import { addSavedCheckout } from "./workspace/restoreMissingWorktree.ts";
 import * as TaskFolders from "./workspace/TaskFolders.ts";
 import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -391,6 +394,7 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const taskFolders = yield* TaskFolders.TaskFolders;
+  const processes = yield* VcsProcess.VcsProcess;
   const orphanSizes = new Map<string, number | null>();
 
   const platform = yield* HostProcess.Platform;
@@ -1793,6 +1797,96 @@ const make = Effect.gen(function* () {
           : trackedHeads?.get(checkout.worktreePath);
       if (checkedHead !== undefined)
         return checkoutHead === checkedHead ? null : "commit changed since check";
+      return yield* unpushedReason(checkout, checkoutHead);
+    });
+    /**
+     * Cautious rules do not believe remote-tracking refs: a branch deleted on the server leaves one
+     * behind. They ask each remote what it has now. Null when every remote answered and one holds the commit.
+     */
+    const missingOnRemotes = Effect.fn("StorageCleanup.missingOnRemotes")(function* (
+      cwd: string,
+      head: string,
+    ) {
+      const run = (args: ReadonlyArray<string>, options?: { stdin?: string; ok?: boolean }) =>
+        git.execute({
+          operation: "StorageCleanup.askRemotes",
+          cwd,
+          args,
+          allowNonZeroExit: options?.ok === true,
+          timeoutMs: 120_000,
+          maxOutputBytes: 64 * 1024 * 1024,
+          ...(options?.stdin === undefined ? {} : { stdin: options.stdin }),
+        });
+      const remotes = (yield* run(["remote"])).stdout.split("\n").filter(Boolean);
+      let found = false;
+      for (const remote of remotes) {
+        const listed = yield* run(
+          ["ls-remote", "--", remote, "refs/heads/*", "refs/tags/*", "refs/pull/*/head"],
+          { ok: true },
+        );
+        if (listed.exitCode !== 0 || listed.stdoutTruncated) {
+          return `could not ask ${remote} which commits it has`;
+        }
+        const refs = listed.stdout.split("\n").flatMap((line) => {
+          const [sha, name] = line.split("\t");
+          return sha && name ? [{ sha, name }] : [];
+        });
+        const tips = new Set(refs.map((ref) => ref.sha));
+        if (tips.has(head)) {
+          found = true;
+          continue;
+        }
+        if (tips.size === 0) continue;
+        const unreached = run(["rev-list", "--ignore-missing", "--max-count=1", "--stdin"], {
+          stdin: `${head}\n${[...tips].map((tip) => `^${tip}\n`).join("")}`,
+        }).pipe(Effect.map((result) => result.stdout.trim() !== ""));
+        if (!(yield* unreached)) {
+          found = true;
+          continue;
+        }
+        // The remote may have moved on since the last fetch. This changes no ref of the repository.
+        const fetched = yield* run(
+          [
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-maintenance",
+            "--refmap=",
+            "--stdin",
+            "--",
+            remote,
+          ],
+          {
+            stdin: refs
+              .filter((ref) => ref.name.startsWith("refs/heads/"))
+              .map((ref) => `${ref.name}\n`)
+              .join(""),
+            ok: true,
+          },
+        );
+        if (fetched.exitCode !== 0) return `could not ask ${remote} which commits it has`;
+        if (!(yield* unreached)) found = true;
+      }
+      return found ? null : "has commits that are not merged or pushed";
+    });
+    const unpushedReason = Effect.fn("StorageCleanup.unpushedReason")(function* (
+      checkout: { readonly worktreePath: string; readonly repositoryPath: string },
+      checkoutHead: string,
+      cautious = false,
+    ) {
+      if (cautious) {
+        // The live checkout's own branch holds it too.
+        const live = yield* git.execute({
+          operation: "StorageCleanup.checkoutMerged",
+          cwd: checkout.repositoryPath,
+          args: ["merge-base", "--is-ancestor", checkoutHead, "HEAD"],
+          allowNonZeroExit: true,
+        });
+        return live.exitCode === 0
+          ? null
+          : yield* missingOnRemotes(checkout.worktreePath, checkoutHead);
+      }
       const pushed = yield* git.execute({
         operation: "StorageCleanup.checkoutPushed",
         cwd: checkout.worktreePath,
@@ -1836,6 +1930,13 @@ const make = Effect.gen(function* () {
         // Its missing files would count as local changes and keep it forever.
         const adminDir = Option.getOrNull(yield* linkedAdminDir(checkoutPath));
         if (adminDir !== null) yield* undoStoppedRemoval(checkoutPath, adminDir);
+        // Found before anything goes, so that it does not stop a removal halfway.
+        if (
+          rules.worktreeCautious &&
+          adminDir !== null &&
+          (yield* fs.exists(path.join(adminDir, "locked")))
+        )
+          return { keep: "is locked in Git", force: false, bytes: null };
         const changes = yield* localChangesReason(checkoutPath, rules, nestedCheckouts, gitlinks);
         if (changes !== null) {
           // Read before the commits are checked, so a later one cannot pass as checked.
@@ -2107,6 +2208,16 @@ const make = Effect.gen(function* () {
         });
         if (!exists) return;
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
+        if (settings.worktreeCreatedAfter !== null) {
+          // Both, since a new thread can take over an old worktree. No birth time counts as old.
+          const made = Option.getOrNull((yield* fs.stat(guardedPath)).birthtime);
+          const cutoff = Date.parse(settings.worktreeCreatedAfter);
+          if (
+            made === null ||
+            !(Math.min(made.getTime(), DateTime.toEpochMillis(thread.createdAt)) >= cutoff)
+          )
+            return keep("made before cleanup covers it");
+        }
         const elsewhere = yield* threadsElsewhereInFolder(liveKeys);
         if (elsewhere > 0 || (members.length > 1 && worktreeOwner(members) === undefined))
           return keep(`shared by ${members.length + elsewhere} threads`);
@@ -2282,6 +2393,10 @@ const make = Effect.gen(function* () {
             )
               return waitForStop("provider session is still open");
           }
+          if (fresh && settings.worktreeCautious) {
+            const use = yield* folderInUse(processes, yield* fs.realPath(guardedPath));
+            if (use !== null) return use;
+          }
           return null;
         });
         const settingsChangedSinceCheck = Effect.gen(function* () {
@@ -2424,6 +2539,44 @@ const make = Effect.gen(function* () {
         // when age, settling or deletion removes the folder whatever its commits. `mergedHead` is
         // set when that commit is on no branch and a merged pull request holds it. `trackedHeads`
         // are the tracked checkouts' commits whose merged pull requests passed the merge rule.
+        /**
+         * A removal that failed or was killed halfway leaves checkouts missing. Each was clean and
+         * its commits are safe, so checking them out again brings the folder back.
+         */
+        const restoreWhole = Effect.fnUntraced(function* (taskFolder: TaskFolder) {
+          if (thread.branch === null) return;
+          const { branch } = thread;
+          const present = yield* Effect.forEach(
+            [
+              ...taskFolder.repositories.map((repository) => repository.worktreePath),
+              ...(taskFolder.projectIsWorktree ? [taskFolder.projectPath] : []),
+            ],
+            (checkout) => fs.exists(checkout),
+          );
+          if (!present.includes(false)) return;
+          yield* taskFolders.restore({
+            taskFolder,
+            branch,
+            projectCommands: TaskFolders.projectCommandsForLink(thread.linkOrigin),
+            recreate: Effect.fnUntraced(function* (checkout) {
+              const input = { cwd: checkout.repositoryPath, worktreePath: checkout.worktreePath };
+              yield* gitWorkflow.pruneWorktrees({
+                cwd: input.cwd,
+                path: input.worktreePath,
+                branch,
+              });
+              const saved = yield* addSavedCheckout(gitWorkflow, { ...input, branch }, {});
+              if (saved !== null)
+                return yield* gitWorkflow
+                  .forgetWorktreeHead({ cwd: input.cwd, saved })
+                  .pipe(Effect.ignore({ log: true }));
+              yield* gitWorkflow.createWorktree(
+                { cwd: input.cwd, refName: branch, path: input.worktreePath },
+                {},
+              );
+            }),
+          });
+        });
         const removeTaskFolder = Effect.fnUntraced(function* (
           taskFolder: TaskFolder,
           projectHead: string | null,
@@ -2447,6 +2600,14 @@ const make = Effect.gen(function* () {
                 root: taskFolder.root,
                 force: false,
                 forget: deleted,
+                // Asked again after the checks of every checkout, which can take minutes.
+                ...(settings.worktreeCautious
+                  ? {
+                      whole: blockedSinceCheck(true).pipe(
+                        Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))),
+                      ),
+                    }
+                  : {}),
                 resumeBranch: deleted ? undefined : thread.branch,
                 projectCommands: TaskFolders.projectCommandsForLink(thread.linkOrigin),
                 inspect: (checkout, phase) =>
@@ -2460,7 +2621,15 @@ const make = Effect.gen(function* () {
                         settings,
                         settingsChangedSinceCheck,
                         projectHead === null
-                          ? Effect.succeed(null)
+                          ? settings.worktreeCautious
+                            ? git
+                                .resolveCommit({ cwd: checkout.worktreePath, revision: "HEAD" })
+                                .pipe(
+                                  Effect.flatMap(({ commitSha }) =>
+                                    unpushedReason(checkout, commitSha, true),
+                                  ),
+                                )
+                            : Effect.succeed(null)
                           : unshippedReason(taskFolder, checkout, projectHead, trackedHeads),
                         // Removed before the checkout holding them, which then sees their gitlinks gone.
                         new Set(
@@ -2488,6 +2657,11 @@ const make = Effect.gen(function* () {
                     Effect.provideService(Path.Path, path),
                   ),
               });
+              if (settings.worktreeCautious && result.kept.length > 0) {
+                yield* restoreWhole(taskFolder);
+                // One folder, one line: nothing of it went.
+                return keep(result.kept[0]!.reason);
+              }
               for (const removedPath of result.removed)
                 entries.push({
                   ...entry,
@@ -2829,9 +3003,18 @@ const make = Effect.gen(function* () {
         const changes = yield* localChangesReason(worktreePath, settings);
         if (changes !== null) {
           dirtyWorktrees.set(checkoutKey, changes);
+          if (settings.worktreeCautious) return keep(changes);
           if (deleted && settings.worktreeOnDelete) kept.push(worktreePath);
           yield* keepAndFree(worktreePath, changes, head.commitSha, thread.branch, mergedHead);
           return yield* noteFreedInThread;
+        }
+        if (settings.worktreeCautious) {
+          const unpushed = yield* unpushedReason(
+            { worktreePath, repositoryPath: path.resolve(project.workspaceRoot) },
+            head.commitSha,
+            true,
+          );
+          if (unpushed !== null) return keep(unpushed);
         }
         const blocked = yield* blockedSinceCheck(false);
         if (blocked !== null) return keep(blocked);

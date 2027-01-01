@@ -254,7 +254,7 @@ describe("Regressions: Provider Event Ingestion", () => {
       Story.projection(t1, (p) => {
         const checkpointOf = (ordinal: number) =>
           p.checkpoints.find((checkpoint) => checkpoint.runId === p.runs[ordinal - 1]?.id)?.status;
-        assert.deepEqual([1, 2, 3].map(checkpointOf), ["ready", "stale", "stale"]);
+        assert.deepEqual([1, 2, 3].map(checkpointOf), ["missing", "stale", "stale"]);
       }),
       Story.emit(Provider.turnCompleted(t1)),
       Story.runs(t1, ["completed", "rolled_back", "rolled_back", "completed"]),

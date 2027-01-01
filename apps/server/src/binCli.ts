@@ -17,6 +17,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import packageJson from "../package.json" with { type: "json" };
 import type { acpMcpBridgeCommand, acpMcpCallCommand } from "./cli/acpMcpBridge.ts";
 import type { appCommand } from "./cli/app.ts";
+import type { askCommand } from "./cli/ask.ts";
 import type { authCommand } from "./cli/auth.ts";
 import type { browserCommand } from "./cli/browser.ts";
 import type { claudeHistoryCommand } from "./cli/claudeHistory.ts";
@@ -122,6 +123,7 @@ type LoadedCliSubcommand =
   | typeof helpCommand
   | typeof acpMcpBridgeCommand
   | typeof acpMcpCallCommand
+  | typeof askCommand
   | typeof startCommand
   | typeof serveCommand
   | typeof appCommand
@@ -234,6 +236,12 @@ function makeSubcommandEntries(
       name: "thread",
       description: "Start, message, and read threads on the running server.",
       load: () => import("./cli/thread.ts").then((m) => m.threadCommand),
+    },
+    {
+      name: "ask",
+      description:
+        "Ask a small model one question about the text on stdin, for scripts. It has no tools and treats the text as untrusted. Exits 1 without an answer, and says why.",
+      load: () => import("./cli/ask.ts").then((m) => m.askCommand),
     },
     {
       name: "usage",

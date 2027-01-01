@@ -125,7 +125,11 @@ export const make = Effect.gen(function* () {
 
   // Advertised on every client connect; probing sshd and tailscaled is slow
   // on a loaded host, so serve the last result while it refreshes.
-  const cachedTargets = yield* makeStaleWhileRevalidate(discoverTargets, TARGETS_CACHE_TTL);
+  const networkInterfaces = yield* HostProcess.NetworkInterfaces;
+  const cachedTargets = yield* makeStaleWhileRevalidate(
+    discoverTargets.pipe(Effect.provideService(HostProcess.NetworkInterfaces, networkInterfaces)),
+    TARGETS_CACHE_TTL,
+  );
 
   return RemoteOpenTargets.of({
     resolveTargets: Effect.fn("RemoteOpenTargets.resolveTargets")(function () {

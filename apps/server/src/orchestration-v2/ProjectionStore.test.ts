@@ -56,6 +56,7 @@ import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { REMOTE_TASK_NO_REPLY } from "./remoteDelegatedTask.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import {
   buildBoundedThreadProjection,
@@ -542,9 +543,8 @@ it.effect("routes full projection reads to readers and retains uncommitted write
           store.getThreadRecords(parentId, ["runs", "attempts", "nodes", "messages", "plans"]),
         ),
         countQueryWaits(store.getTurnStartContext(parentId, parent.runs[0]!.id)),
-        countQueryWaits(store.getCheckpointContext(parentId)),
       ]),
-      [2, 4, 1],
+      [2, 4],
     );
     const commitRequested = yield* Deferred.make<void>();
     const writer = yield* Deferred.await(commitRequested).pipe(
@@ -2973,6 +2973,20 @@ const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
     forTask.turnItems.map((item) => item.title),
     ["delivered"],
   );
+  for (const childThreadId of [childThreadIds.delivered!, childThreadIds["no-delivery"]!]) {
+    yield* store.apply(
+      threadCreatedEvent(
+        `event:${childThreadId}:created`,
+        makeThread(childThreadId, now, {
+          lineage: {
+            parentThreadId: threadId,
+            relationshipToParent: "subagent",
+            rootThreadId: threadId,
+          },
+        }),
+      ),
+    );
+  }
   assert.deepEqual(
     [...(yield* store.listAppOwnedChildThreadIds(threadId))],
     [childThreadIds.delivered, childThreadIds["no-delivery"]],
@@ -9869,6 +9883,27 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       yield* sql`UPDATE orchestration_v2_projection_turn_items
         SET payload_json = json_set(payload_json, '$.failure.resetAt', ${limitResetAt})
         WHERE turn_item_id = ${limitItem.id}`;
+      const settingOff = { now, autoResume: false, snooze: false };
+      for (const captain of [{ promotedAt: DateTime.formatIso(now) }, undefined]) {
+        yield* store.apply({
+          id: EventId.make(`event:limit-shell:captain:${captain !== undefined}`),
+          type: "thread.metadata-updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...limitThread, captain },
+        });
+        const always = (options: typeof settingOff & { mainChats?: ReadonlyArray<ThreadId> }) =>
+          Effect.map(
+            store.getLimitRecoveryCandidates(options),
+            (rows) => rows.find((row) => row.id === threadId)?.alwaysResumes,
+          );
+        assert.strictEqual(yield* always(settingOff), captain && true);
+        assert.isTrue(yield* always({ ...settingOff, mainChats: [threadId] }));
+        assert.strictEqual(
+          yield* always({ ...settingOff, mainChats: [otherThreadId] }),
+          captain && true,
+        );
+      }
       for (const archivedAt of [now, null]) {
         yield* store.apply({
           id: EventId.make(`event:limit-shell:archived:${archivedAt !== null}`),
@@ -15974,3 +16009,149 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }),
   );
 });
+
+/** A parent here whose tasks all ran as one thread on a linked environment. */
+const remoteReports = Effect.gen(function* () {
+  const store = yield* ProjectionStore.ProjectionStoreV2;
+  const at = (minute: number) => DateTime.makeUnsafe(Date.UTC(2026, 11, 1, 0, minute));
+  const child = {
+    environmentId: EnvironmentId.make("environment:box"),
+    threadId: ThreadId.make("thread:box"),
+  };
+  const parent = makeThread(ThreadId.make("thread:report-parent"), at(0));
+  yield* store.apply(threadCreatedEvent("event:report-parent", parent));
+  let events = 0;
+  const record = (task: {
+    readonly name: string;
+    readonly result: string;
+    readonly completed: number;
+    readonly updated?: number;
+    readonly status?: "completed" | "failed" | "cancelled";
+    readonly answeredThere?: boolean;
+    readonly executedModel?: string;
+  }) => {
+    const id = NodeId.make(`node:report:${task.name}`);
+    const updatedAt = at(task.updated ?? task.completed);
+    return store.apply({
+      id: EventId.make(`event:report:${++events}`),
+      type: "subagent.updated",
+      threadId: parent.id,
+      nodeId: id,
+      driver,
+      providerInstanceId,
+      occurredAt: updatedAt,
+      payload: {
+        id,
+        threadId: parent.id,
+        runId: null,
+        parentNodeId: NodeId.make("node:report-root"),
+        origin: "app_owned",
+        createdBy: "agent",
+        driver,
+        providerInstanceId,
+        providerThreadId: null,
+        childThreadId: null,
+        remoteChild: { ...child, label: "Box" },
+        ...(task.answeredThere === false
+          ? {}
+          : { remoteResultRunId: RunId.make(`run:report:${task.name}`) }),
+        ...(task.executedModel === undefined ? {} : { executedModel: task.executedModel }),
+        nativeTaskRef: null,
+        prompt: "Check the box",
+        title: task.name,
+        model: null,
+        status: task.status ?? "completed",
+        result: task.result,
+        startedAt: at(0),
+        completedAt: at(task.completed),
+        updatedAt,
+      },
+    });
+  };
+  return { store, at, parent, record, report: store.getRemoteDelegatedTaskReport(child) };
+});
+
+it.effect("keeps a linked task's report for an archived parent, not for a deleted one", () =>
+  Effect.gen(function* () {
+    const { store, at, parent, record, report } = yield* remoteReports;
+    yield* record({ name: "first", result: "All green.", completed: 1 });
+    assert.strictEqual(yield* report, "All green.");
+    const set = (type: "thread.archived" | "thread.deleted", changes: Partial<typeof parent>) =>
+      store.apply({
+        id: EventId.make(`event:report-parent:${type}`),
+        type,
+        threadId: parent.id,
+        occurredAt: at(2),
+        payload: { ...parent, ...changes },
+      });
+    yield* set("thread.archived", { archivedAt: at(2) });
+    assert.strictEqual(yield* report, "All green.");
+    yield* set("thread.deleted", { archivedAt: at(2), deletedAt: at(2) });
+    assert.isNull(yield* report);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a later stop of an older linked task leaves the follow-up's report the newest", () =>
+  Effect.gen(function* () {
+    const { record, report } = yield* remoteReports;
+    const first = { name: "first", result: "First answer.", completed: 1 };
+    yield* record(first);
+    yield* record({ name: "follow-up", result: "Second answer.", completed: 2 });
+    yield* record({ ...first, updated: 3 });
+    assert.strictEqual(yield* report, "Second answer.");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a linked task's report outlives notices written here, but not a failure there", () =>
+  Effect.gen(function* () {
+    const { record, report } = yield* remoteReports;
+    // An older server recorded no run with the report.
+    yield* record({ name: "a", result: "All green.", completed: 1, answeredThere: false });
+    yield* record({
+      name: "b",
+      result: "Cancelled.",
+      completed: 2,
+      status: "cancelled",
+      answeredThere: false,
+    });
+    yield* record({
+      name: "c",
+      result: "Box stopped answering.",
+      completed: 3,
+      status: "failed",
+      answeredThere: false,
+    });
+    assert.strictEqual(yield* report, "All green.");
+    yield* record({ name: "d", result: "The suite is red.", completed: 4, status: "failed" });
+    assert.strictEqual(yield* report, "The suite is red.");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a linked task that ended without a reply leaves the last real report", () =>
+  Effect.gen(function* () {
+    const { record, report } = yield* remoteReports;
+    const silent = { name: "silent", result: REMOTE_TASK_NO_REPLY, completed: 2 };
+    yield* record(silent);
+    assert.isNull(yield* report);
+    yield* record({ name: "first", result: "All green.", completed: 1 });
+    assert.strictEqual(yield* report, "All green.");
+    yield* record({ ...silent, name: "failed", completed: 3, status: "failed" });
+    assert.strictEqual(yield* report, "All green.");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a linked task's failure recorded with only the model that answered is a report", () =>
+  Effect.gen(function* () {
+    const { record, report } = yield* remoteReports;
+    yield* record({ name: "first", result: "All green.", completed: 1, answeredThere: false });
+    yield* record({
+      name: "second",
+      result: "The suite is red.",
+      completed: 2,
+      status: "failed",
+      answeredThere: false,
+      executedModel: "gpt-5.4",
+    });
+    assert.strictEqual(yield* report, "The suite is red.");
+  }).pipe(Effect.provide(layerTest)),
+);

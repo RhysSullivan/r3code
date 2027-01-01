@@ -202,11 +202,14 @@ const make = Effect.gen(function* () {
     );
 
     // A project that tracks repositories moves into a task folder: its own folder, which need
-    // not be a repository, and a worktree of each tracked one. The agent cannot pick repositories.
+    // not be a repository, and a worktree of each tracked one, or of the ones it names.
     const taskPlan = yield* taskFolders
-      .plan({ projectId: project.id, uncapped: true })
+      .plan({
+        projectId: project.id,
+        repositories: input.repositories?.map((repository) => ({ path: repository })),
+      })
       .pipe(asOperationFailed("Unable to read the project's repositories"));
-    yield* TaskFolders.requireSomeRepository(taskPlan).pipe(
+    yield* TaskFolders.requireSomeRepository(taskPlan, input.repositories === undefined).pipe(
       Effect.mapError((error) => failure("invalid_request", error.detail)),
     );
     const projectIsRepository = taskPlan === null || taskPlan.projectIsRepository;

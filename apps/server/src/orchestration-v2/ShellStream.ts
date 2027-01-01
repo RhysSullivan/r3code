@@ -12,6 +12,7 @@ import {
   type OrchestrationV2ThreadShellPatch,
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2ShellStreamItem,
+  type OrchestrationV2SubscribeShellInput,
   type OrchestrationV2StoredEvent,
   isListedThreadLineage,
   isLiveSubagentShell,
@@ -27,6 +28,7 @@ import type * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Queue from "effect/Queue";
@@ -35,6 +37,7 @@ import type * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
 import type * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
+import { groupUntilPrompt } from "./groupUntilPrompt.ts";
 import { bufferLatestLiveStream } from "./LiveStreamBudget.ts";
 import type { ActiveShellIndexEntry } from "./ProjectionStore.ts";
 import type { ShellChanges } from "./ShellChangeLog.ts";
@@ -627,6 +630,8 @@ export type ShellApplicationEvent =
       readonly sequence: number;
       readonly event: Pick<OrchestrationV2StoredEvent["event"], "threadId">;
       readonly acknowledgesCommand?: true;
+      /** The user may be waiting to see it. */
+      readonly isPrompt?: true;
     };
 
 /** Optimistic client updates wait for these receipts, even when the command changed nothing. */
@@ -644,6 +649,18 @@ const ACKNOWLEDGED_THREAD_EVENTS: ReadonlySet<string> = new Set<
   "thread.active-reordered",
   "thread.model-selection-updated",
   "thread.provider-switched",
+]);
+
+const PROMPT_THREAD_EVENTS: ReadonlySet<string> = new Set<
+  OrchestrationV2StoredEvent["event"]["type"]
+>([
+  "thread.created",
+  "thread.archived",
+  "thread.unarchived",
+  "thread.deleted",
+  "thread.metadata-updated",
+  "thread.marked-unread",
+  "thread.tags-updated",
 ]);
 
 /**
@@ -689,9 +706,12 @@ export function shouldPublishShellApplicationEvent(
 ): boolean {
   if ("aggregateKind" in stored) return true;
   const { event } = stored;
-  if (event.type === "thread.created") {
+  if (event.type === "thread.created" || event.type === "thread.metadata-updated") {
+    // A captain can take over a thread, or give one back.
     if (event.payload.lineage.relationshipToParent === "subagent") {
       subagentThreadIds.add(event.threadId);
+    } else {
+      subagentThreadIds.delete(event.threadId);
     }
     return true;
   }
@@ -716,6 +736,7 @@ export function toShellApplicationEvent(stored: ApplicationStoredEvent): ShellAp
         sequence: stored.sequence,
         event: { threadId: stored.event.threadId },
         ...(ACKNOWLEDGED_THREAD_EVENTS.has(stored.event.type) && { acknowledgesCommand: true }),
+        ...(PROMPT_THREAD_EVENTS.has(stored.event.type) && { isPrompt: true }),
       };
 }
 
@@ -740,6 +761,19 @@ export function coalesceShellApplicationEvents<A extends ShellApplicationEvent>(
     (left, right) => left.sequence - right.sequence,
   );
 }
+
+/**
+ * How long an app's list waits to take changes together. Each message draws its lists again and
+ * wakes a phone's radio, and with many agents at work there are several a second.
+ */
+export const APP_SHELL_WINDOW = Duration.seconds(2);
+
+const isPromptShellEvent = (event: ShellApplicationEvent) =>
+  "aggregateKind" in event || "acknowledgesCommand" in event || "isPrompt" in event;
+
+/** Groups changes for as long as `window`, but lets what a user can have done through at once. */
+export const groupShellEvents = (window: Duration.Duration) =>
+  groupUntilPrompt({ window, maxItems: SHELL_EVENT_BATCH_SIZE, isPrompt: isPromptShellEvent });
 
 /** Emit the authoritative initial snapshot before marked enrichment. */
 export function composeShellStreamWithEnrichment<A, E, R, A2, E2, R2, A3, E3, R3>(input: {
@@ -921,6 +955,25 @@ export function shellStreamItemsFromResumeSnapshot(input: {
 }
 
 const UNCHANGED_THREAD_SHELL_RESEND_MS = 5_000;
+const PROGRESS_KEYS: ReadonlySet<string> = new Set(["updatedAt", "itemCount", "visibleItemCount"]);
+
+type ThreadUpdate = Extract<OrchestrationV2ShellStreamItem, { readonly kind: "thread.updated" }>;
+
+/** A run at work moves these with every step, and no list shows them (`sameQuietThread`). */
+const onlyCountsProgress = (
+  before: OrchestrationV2ThreadShell,
+  after: OrchestrationV2ThreadShell,
+) => {
+  if (
+    after.activeRunId === null ||
+    before.itemCount > 0 !== after.itemCount > 0 ||
+    before.visibleItemCount > 0 !== after.visibleItemCount > 0
+  ) {
+    return false;
+  }
+  const patch = diffThreadShell(before, after);
+  return patch !== null && Object.keys(patch).every((key) => PROGRESS_KEYS.has(key));
+};
 const MAX_SHELL_PATCH_FIELDS = 12;
 const MAX_TRACKED_SHELL_THREADS = 2_048;
 
@@ -1008,6 +1061,51 @@ interface ShellStreamWireOptions {
   readonly compactIds?: boolean;
   readonly acceptShellDeltas?: boolean;
 }
+
+/**
+ * Keeps the steps of runs at work from an app until something else is on its way there. They go
+ * out right before that, so the cursor a client commits never passes one it did not get.
+ */
+export const holdProgress = <E, R>(stream: Stream.Stream<OrchestrationV2ShellStreamItem, E, R>) =>
+  stream.pipe(
+    Stream.mapAccumArray(
+      () => ({
+        sent: new Map<OrchestrationV2ThreadShell["id"], OrchestrationV2ThreadShell>(),
+        held: new Map<OrchestrationV2ThreadShell["id"], ThreadUpdate>(),
+      }),
+      (state, items) => {
+        const out: Array<OrchestrationV2ShellStreamItem> = [];
+        for (const item of items) {
+          if (item.kind === "thread.updated" && item.location === "active") {
+            const before = state.sent.get(item.thread.id);
+            state.held.delete(item.thread.id);
+            if (
+              before !== undefined &&
+              !("acknowledgesCommand" in item) &&
+              onlyCountsProgress(before, item.thread)
+            ) {
+              state.held.set(item.thread.id, item);
+              continue;
+            }
+          }
+          if (item.kind === "snapshot" && item.resolvedRepositoryIdentityRoots === undefined) {
+            state.held.clear();
+            state.sent = new Map(item.snapshot.threads.map((thread) => [thread.id, thread]));
+          }
+          if (item.kind === "thread.removed") state.held.delete(item.threadId);
+          for (const waiting of state.held.values()) {
+            state.sent.set(waiting.thread.id, waiting.thread);
+            out.push(waiting);
+          }
+          state.held.clear();
+          if (item.kind === "thread.updated") state.sent.set(item.thread.id, item.thread);
+          if (item.kind === "thread.removed") state.sent.delete(item.threadId);
+          out.push(item);
+        }
+        return [state, out] as const;
+      },
+    ),
+  );
 
 /**
  * Applies opt-in wire compaction (`compactShell`, `compactIds`) and sparse delta delivery
@@ -1263,15 +1361,19 @@ function holdSnapshot(state: ShellChainState, snapshot: OrchestrationV2ShellSnap
 /**
  * Clients commit a cursor per delta, so a live child goes out only after its walk's rows, else a
  * snapshot (which holds every live chain) replaces it. Runs after the live buffer, which can move a
- * parent after its child. A resumed stream knows only rows it sent, and trusts the root.
+ * parent after its child. A resumed stream knows the rows it sent and those the client says it holds,
+ * and trusts the root.
  */
 export const guardShellChains =
-  <E2, R2>(loadSnapshot: Effect.Effect<OrchestrationV2ShellSnapshot, E2, R2>) =>
+  <E2, R2>(
+    loadSnapshot: Effect.Effect<OrchestrationV2ShellSnapshot, E2, R2>,
+    heldAncestors: OrchestrationV2SubscribeShellInput["heldAncestors"] = [],
+  ) =>
   <E, R>(stream: Stream.Stream<OrchestrationV2ShellStreamItem, E, R>) =>
     stream.pipe(
       Stream.mapAccumArrayEffect(
         (): ShellChainState => ({
-          held: new Map(),
+          held: new Map(heldAncestors),
           complete: false,
           coveredThrough: -1,
           absent: new Set(),

@@ -1,6 +1,7 @@
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
   HttpQuotaResponse,
+  UsagePlanReport,
   UsageLimitSourceError,
   type UsageLimitSourceConsumeResetCreditInput,
   type ProviderConsumeResetCreditResult,
@@ -12,13 +13,16 @@ import {
   type ServerSettings,
 } from "@t3tools/contracts/settings";
 import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
-import type { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
+import { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import { hubRoutes, planUsageWindows, windowLimitsModel } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import { ServerConfig } from "../config.ts";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
@@ -175,8 +179,47 @@ function missingManagementKey(config: UsageLimitSourceConfig): string {
 // Each hub read makes management calls for every account, so minute-long health checks read it less often.
 const HUB_AUTOMATIC_READ_INTERVAL_MS = 5 * 60_000;
 
+const decodePlanReport = Schema.decodeUnknownEffect(Schema.fromJsonString(UsagePlanReport));
+const planSource = {
+  id: UsageLimitSourceId.make("local-plans"),
+  label: "Shared plans",
+  kind: "plans",
+  accounts: [],
+} as const;
+
+// This file is opt-in per server. Read it on the regular limits refresh, outside startup.
+export const readPlanReport = Effect.fn("UsageLimitSources.readPlanReport")(function* (
+  file: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const result = yield* fs.stat(file).pipe(Effect.result);
+  if (result._tag === "Failure" && result.failure.reason._tag === "NotFound") return undefined;
+  if (
+    result._tag === "Success" &&
+    result.success.type === "File" &&
+    result.success.size <= 128 * 1024
+  ) {
+    const parsed = yield* fs
+      .readFileString(file)
+      .pipe(Effect.flatMap(decodePlanReport), Effect.result);
+    if (parsed._tag === "Success")
+      return { ...planSource, checkedAt: parsed.success.generatedAt, report: parsed.success };
+  }
+  return {
+    ...planSource,
+    checkedAt: DateTime.formatIso(yield* DateTime.now),
+    error: "Plan readings unavailable.",
+  };
+});
+
+class LocalPlans extends Context.Reference<Effect.Effect<UsageLimitSourceSnapshot | undefined>>(
+  "t3/usage/LocalPlans",
+  { defaultValue: () => Effect.undefined },
+) {}
+
 /** @public */
 export const make = Effect.gen(function* () {
+  const read = yield* LocalPlans;
   const api = yield* makeCliproxyApi;
   const http = yield* HttpClient.HttpClient;
   const settingsService = yield* Settings.ServerSettingsService;
@@ -301,7 +344,10 @@ export const make = Effect.gen(function* () {
         },
         { concurrency: "unbounded" },
       );
-      yield* publish(keepLastGoodReadings(yield* Ref.get(stateRef), snapshots));
+      const plans = yield* read;
+      yield* publish(
+        keepLastGoodReadings(yield* Ref.get(stateRef), plans ? [...snapshots, plans] : snapshots),
+      );
     },
     refreshLock.withPermits(1),
     Effect.ignoreCause({ log: true }),
@@ -422,6 +468,20 @@ export const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(UsageLimitSources, make).pipe(
+  Layer.provide(
+    Layer.effect(
+      LocalPlans,
+      Effect.gen(function* () {
+        const config = yield* ServerConfig;
+        const path = yield* Path.Path;
+        const fs = yield* FileSystem.FileSystem;
+        const read = readPlanReport(path.join(config.baseDir, "usage-plans.json")).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+        );
+        return read;
+      }),
+    ),
+  ),
   Layer.provide(SecretResolverLayer.layer),
 );
 

@@ -12,9 +12,10 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import { IssueTrackerKind } from "@t3tools/contracts/issue";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type {
-  OrchestrationV2Run,
-  OrchestrationV2AppThread,
+import {
+  type OrchestrationV2Run,
+  type OrchestrationV2AppThread,
+  idleCompactionMessageId,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
@@ -301,6 +302,49 @@ it("waits for nested work and retains the report across monitor acknowledgements
     ],
   });
   assert.equal(afterMonitorEnded.resultRun?.id, ended.id);
+});
+
+it("never takes the summary of an idle worker for its report", () => {
+  const { projection, run } = taskFixture();
+  const compaction = {
+    ...run,
+    id: RunId.make("compaction"),
+    ordinal: 2,
+    userMessageId: idleCompactionMessageId(parentThreadId, run.id),
+  };
+  const runs = [run, compaction];
+  // Its own subagent ended without waking it, so the task settles after the summary.
+  for (const options of [undefined, { unsettled: true }]) {
+    for (const status of ["completed", "failed", "interrupted"] as const) {
+      const progress = delegatedTaskProgress(
+        { ...projection, runs: [run, { ...compaction, status }] },
+        options,
+      );
+      assert.equal(progress.state, "result_available");
+      assert.equal(progress.resultRun?.id, run.id);
+    }
+    assert.equal(
+      delegatedTaskProgress({ ...projection, runs, subagents: [{ status: "running" }] }, options)
+        .state,
+      "waiting_for_children",
+    );
+    // Nor does it end the wait for a command of its own.
+    const pendingBackgroundTasks = [{ taskId: "ci-wait", kind: "command", awaited: true }] as const;
+    assert.equal(
+      delegatedTaskProgress(
+        { ...projection, runs, providerThreads: [{ pendingBackgroundTasks }] },
+        options,
+      ).state,
+      "waiting_for_children",
+    );
+    assert.equal(
+      delegatedTaskProgress(
+        { ...projection, runs: [run, { ...compaction, status: "running", completedAt: null }] },
+        options,
+      ).state,
+      "working",
+    );
+  }
 });
 
 it("keeps the report when a run queued behind it ends without assistant text", () => {

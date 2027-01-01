@@ -1,10 +1,6 @@
-import {
-  CommandId,
-  MessageId,
-  type RuntimeRequestId,
-  type ThreadId,
-} from "@t3tools/contracts/baseSchemas";
+import { CommandId, type RuntimeRequestId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
+  OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
   OrchestrationV2RuntimeRequest,
   OrchestrationV2Subagent,
@@ -12,6 +8,7 @@ import type {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
@@ -19,6 +16,8 @@ import { reportLabel } from "@t3tools/provider-core/server/notification";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 
 import { forkParked } from "../serverActivation.ts";
+import * as TopicProjectStore from "../topicProjects/TopicProjectStore.ts";
+import { originalTaskId } from "./captain.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import {
@@ -26,6 +25,7 @@ import {
   isQuietFollowup,
   parentJoinedFollowup,
 } from "./RestartBackgroundNote.ts";
+import { asksCaller, callersOf, questionWakeId } from "./workerQuestion.ts";
 
 export class DelegatedTaskQuestionReactor extends Context.Service<
   DelegatedTaskQuestionReactor,
@@ -38,24 +38,28 @@ export class DelegatedTaskQuestionReactor extends Context.Service<
 const make = Effect.gen(function* () {
   const engine = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const projects = yield* TopicProjectStore.TopicProjectStore;
 
-  const wakeParent = Effect.fnUntraced(function* (
-    task: OrchestrationV2Subagent,
+  const wakeCaller = Effect.fnUntraced(function* (
+    task: Pick<OrchestrationV2Subagent, "id" | "title" | "prompt" | "childThreadId">,
     request: OrchestrationV2RuntimeRequest,
+    caller: Pick<OrchestrationV2AppThread, "id" | "captain">,
+    /** The agent that gave the task is gone, and this one hears of it in its place. */
+    standsIn = false,
   ) {
     if (task.childThreadId === null) return;
-    const key = `${task.threadId}:${request.id}`;
     const label = reportLabel(task.title?.trim() || task.prompt);
+    const name = `Delegated task ${task.id}${standsIn ? ", whose own caller is gone," : ""}`;
     const situation =
       request.responseCapability.type === "message"
-        ? `Delegated task ${task.id} asked a question and is still working.`
-        : `Delegated task ${task.id} is blocked on a question and cannot continue until it is answered.`;
+        ? `${name} asked a question and is still working.`
+        : `${name} is blocked on a question and cannot continue until it is answered.`;
     yield* engine.dispatch({
       type: "message.dispatch",
-      commandId: CommandId.make(`server:delegated-task-question:${key}`),
-      threadId: task.threadId,
-      messageId: MessageId.make(`message:delegated-task-question:${key}`),
-      text: `${situation} Read it with t3_pending_request action read, threadId ${task.childThreadId}, and requestId ${request.id}. Answer it with action respond when the answer follows from the task or the user's instructions; otherwise ask the user, then answer it. If it is no longer pending, it was answered or dismissed.`,
+      commandId: CommandId.make(`server:delegated-task-question:${caller.id}:${request.id}`),
+      threadId: caller.id,
+      messageId: questionWakeId(caller.id, request.id),
+      text: `${situation} It asks you, not the user. Read it with t3_pending_request action read, threadId ${task.childThreadId}, and requestId ${request.id}. Answer it with action respond, from the task, the user's instructions, what you know, or what ${caller.captain == null ? "you" : "a thread"} can find out. Decide what has a sensible default. Leave it open only if just the user can answer: a decision that is theirs, an approval, a sign-in, or a secret, or when you are not sure that you may. When you end your turn with it open, T3 Code asks them in their Notifications and they answer in that thread, so do not repeat it to them. If it is no longer pending, it was answered or dismissed.`,
       notification: {
         source: { kind: "delegated_task", taskIds: [task.id], childThreadId: task.childThreadId },
         outcome: "updated",
@@ -77,7 +81,7 @@ const make = Effect.gen(function* () {
     });
     for (const requestId of requestIds) {
       const key = `${parentThreadId}:${requestId}`;
-      const messageId = MessageId.make(`message:delegated-task-question:${key}`);
+      const messageId = questionWakeId(parentThreadId, requestId);
       const queued = parent.runs.find(
         (run) => run.status === "queued" && run.userMessageId === messageId,
       );
@@ -99,6 +103,40 @@ const make = Effect.gen(function* () {
           ),
         );
     }
+  });
+
+  const isForCaller = (childThreadId: ThreadId) =>
+    projections
+      .getThreadShell(childThreadId)
+      .pipe(Effect.map((shell) => shell === null || asksCaller(shell)));
+  const callersOfChild = (child: OrchestrationV2AppThread) =>
+    projects.records.pipe(
+      Effect.orElseSucceed(() => []),
+      Effect.map((records) => callersOf(child, records)),
+    );
+  /** One that stands in for the agent that gave the work hears of a question's end as well. */
+  const cancelWakesOf = Effect.fnUntraced(function* (
+    child: OrchestrationV2AppThread,
+    requestIds: ReadonlyArray<RuntimeRequestId>,
+  ) {
+    for (const threadId of yield* callersOfChild(child)) {
+      yield* cancelQueuedWakes(threadId, requestIds);
+    }
+  });
+
+  /** Who hears of a worker's question once the agent that gave it the work is gone. */
+  const nextCaller = Effect.fnUntraced(function* (child: OrchestrationV2AppThread) {
+    for (const threadId of yield* callersOfChild(child)) {
+      if (threadId === child.lineage.parentThreadId) continue;
+      const thread = yield* projections.getThread(threadId).pipe(Effect.option);
+      if (
+        Option.isSome(thread) &&
+        thread.value.archivedAt === null &&
+        thread.value.deletedAt === null
+      )
+        return thread.value;
+    }
+    return undefined;
   });
 
   // Runs for every domain event; most events return before any work is needed.
@@ -128,11 +166,13 @@ const make = Effect.gen(function* () {
               runtimeRequestStatuses: ["pending"],
             },
           );
-          for (const request of child.runtimeRequests) {
-            if (request.kind !== "user_input" || request.responseCapability.type !== "live") {
-              continue;
-            }
-            yield* wakeParent(task, request).pipe(
+          const questions = child.runtimeRequests.filter(
+            ({ kind, responseCapability }) =>
+              kind === "user_input" && responseCapability.type === "live",
+          );
+          if (questions.length === 0 || !(yield* isForCaller(task.childThreadId))) continue;
+          for (const request of questions) {
+            yield* wakeCaller(task, request, parent.thread).pipe(
               Effect.catchCause((cause) =>
                 Effect.logWarning("catching up a delegated task question failed", {
                   taskId: task.id,
@@ -171,12 +211,12 @@ const make = Effect.gen(function* () {
             .filter(
               (run) =>
                 run.delegatedTaskId === task.id ||
-                (run.delegatedTaskId === undefined &&
-                  child.thread.forkedFrom?.type === "node" &&
-                  child.thread.forkedFrom.nodeId === task.id),
+                (run.delegatedTaskId === undefined && originalTaskId(child.thread) === task.id),
             )
             .map((run) => run.id),
         );
+        // A thread that moved to another captain takes its questions along: its runs name new tasks.
+        const moved = child.thread.lineage.parentThreadId !== task.threadId;
         const taskNodeIds = new Set(
           nodes
             .filter((node) => node.runId !== null && taskRunIds.has(node.runId))
@@ -185,7 +225,7 @@ const make = Effect.gen(function* () {
         yield* cancelQueuedWakes(
           task.threadId,
           questions
-            .filter((request) => taskNodeIds.has(request.nodeId))
+            .filter((request) => moved || taskNodeIds.has(request.nodeId))
             .map((request) => request.id),
         );
         return;
@@ -198,9 +238,10 @@ const make = Effect.gen(function* () {
       if (parentThreadId === null) return;
       const request = yield* projections.getRuntimeRequest(event.threadId, event.payload.id);
       if (event.payload.status !== "pending" || request?.status !== "pending") {
-        yield* cancelQueuedWakes(parentThreadId, [event.payload.id]);
+        yield* cancelWakesOf(child, [event.payload.id]);
         return;
       }
+      if (!(yield* isForCaller(event.threadId))) return;
       const {
         runs: [askingRun],
       } = yield* projections.getThreadRecords(child.id, ["runs"], {
@@ -209,20 +250,17 @@ const make = Effect.gen(function* () {
       const run =
         askingRun ??
         (yield* projections.getThreadRecords(child.id, ["runs"], { latestRunLimit: 1 })).runs[0];
-      const taskId =
-        run?.delegatedTaskId ??
-        (child.forkedFrom?.type === "node" ? child.forkedFrom.nodeId : undefined);
+      const taskId = run?.delegatedTaskId ?? originalTaskId(child);
       if (taskId === undefined) return;
       const parent = yield* projections.getThreadRecords(parentThreadId, ["subagents", "runs"], {
         subagentIds: [taskId],
         runStatuses: ["preparing", "starting", "running"],
       });
       const task = parent.subagents.find((candidate) => candidate.origin === "app_owned");
-      if (
-        task === undefined ||
-        parent.thread.archivedAt !== null ||
-        parent.thread.deletedAt !== null
-      ) {
+      if (task === undefined) return;
+      if (parent.thread.archivedAt !== null || parent.thread.deletedAt !== null) {
+        const next = yield* nextCaller(child);
+        if (next !== undefined) yield* wakeCaller(task, request, next, true);
         return;
       }
       if (isQuietFollowup(task, child)) {
@@ -244,7 +282,7 @@ const make = Effect.gen(function* () {
       ) {
         return;
       }
-      yield* wakeParent(task, request);
+      yield* wakeCaller(task, request, parent.thread);
     },
     (effect, event) =>
       effect.pipe(

@@ -3,6 +3,7 @@ import {
   OrchestrationV2TurnItemJson,
   OrchestrationV2SearchThreadInput,
   type OrchestrationV2ProjectedTurnItem,
+  type OrchestrationV2Run,
   type OrchestrationV2SearchThreadResult,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
@@ -11,8 +12,15 @@ import {
   findThreadSearchOccurrences,
 } from "@t3tools/shared/threadSearch";
 import { claudeResumeCompactionAge } from "@t3tools/shared/claudeCompaction";
+import { captainClosingNotes } from "@t3tools/shared/captainReply";
 import { questionAnswerEntries } from "@t3tools/shared/questionAnswers";
-import { htmlRenderFromToolItem, mcpAppFromToolItem } from "@t3tools/shared/toolOutput";
+import {
+  htmlRenderFromToolItem,
+  mcpAppFromToolItem,
+  MESSAGE_USER_TOOL_NAME,
+  SEND_TO_USER_TOOL_NAME,
+  sentMessageFromToolItem,
+} from "@t3tools/shared/toolOutput";
 import * as Cache from "effect/Cache";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
@@ -49,6 +57,9 @@ interface FindPayload extends FindRow {
   readonly runId: OrchestrationV2TurnItem["runId"];
   readonly type: OrchestrationV2TurnItem["type"];
   readonly emptyText: boolean;
+  /** Set for what a captain's chat hides: T3 Code's prompts, and its own text but for a reply. */
+  readonly hidden: boolean;
+  readonly runFinished: boolean;
 }
 interface FindDocument extends FindRow {
   readonly entryId: string;
@@ -100,7 +111,9 @@ function textKey(
         ? item.markdown
         : item.type === "user_message" || item.type === "assistant_message"
           ? item.text
-          : "",
+          : item.type === "dynamic_tool"
+            ? (sentMessageFromToolItem(item) ?? "")
+            : "",
     role:
       item.type === "proposed_plan" ? "plan" : item.type === "user_message" ? "user" : "assistant",
     streaming: item.type === "assistant_message" && item.streaming,
@@ -368,6 +381,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
   const load = Effect.fn("ThreadFind.load")(function* (
     threadId: ThreadId,
     rows: readonly FindRow[],
+    captainSince: string | null,
   ) {
     if (rows.length === 0) return [];
     const sources = yield* encodeSources(
@@ -381,12 +395,20 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       run_id: OrchestrationV2TurnItem["runId"];
       item_type: OrchestrationV2TurnItem["type"];
       empty_text: number | null;
+      started_at: string | null;
+      from_t3: number | null;
+      run_status: OrchestrationV2Run["status"] | null;
     }>`
       SELECT item.thread_id, item.turn_item_id, item.payload_json,
         COALESCE(json_extract(item.payload_json, '$.messageId'), item.turn_item_id) AS entry_id,
         json_extract(item.payload_json, '$.runId') AS run_id,
         json_extract(item.payload_json, '$.type') AS item_type,
-        trim(json_extract(item.payload_json, '$.text'), ${JAVASCRIPT_TRIM_WHITESPACE}) = '' AS empty_text
+        trim(json_extract(item.payload_json, '$.text'), ${JAVASCRIPT_TRIM_WHITESPACE}) = '' AS empty_text,
+        COALESCE(json_extract(item.payload_json, '$.startedAt'), item.updated_at) AS started_at,
+        json_extract(item.payload_json, '$.createdBy') = 'agent'
+          AND json_extract(item.payload_json, '$.creationSource') = 'server' AS from_t3,
+        (SELECT run.status FROM orchestration_v2_projection_runs AS run
+          WHERE run.run_id = item.run_id) AS run_status
       FROM orchestration_v2_projection_turn_items AS item
       JOIN json_each(${sources}) AS wanted
         ON item.thread_id = json_extract(wanted.value, '$.threadId')
@@ -409,13 +431,25 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
             runId: payload.run_id,
             type: payload.item_type,
             emptyText: payload.empty_text === 1,
+            hidden:
+              captainSince !== null &&
+              payload.started_at !== null &&
+              payload.started_at >= captainSince &&
+              (payload.item_type === "assistant_message" ||
+                payload.item_type === "proposed_plan" ||
+                (payload.item_type === "user_message" && payload.from_t3 === 1)),
+            runFinished: payload.run_status === null || payload.run_status === "completed",
           });
     });
   });
-  const loadAll = Effect.fnUntraced(function* (threadId: ThreadId, rows: readonly FindRow[]) {
+  const loadAll = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    rows: readonly FindRow[],
+    captainSince: string | null,
+  ) {
     const loaded: FindPayload[] = [];
     for (let start = 0; start < rows.length; start += 128) {
-      loaded.push(...(yield* load(threadId, rows.slice(start, start + 128))));
+      loaded.push(...(yield* load(threadId, rows.slice(start, start + 128), captainSince)));
     }
     return loaded;
   });
@@ -447,8 +481,12 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       const { threadId, theme, noneSelectedLabel } = input;
       // The newest event of the thread and its fork sources identifies the snapshot. Reading it with
       // the thread answers a cached search in one round trip.
-      const active = yield* sql<{ cwd: string | null; sequence: number }>`
-      SELECT COALESCE(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root) AS cwd, (
+      const active = yield* sql<{
+        cwd: string | null;
+        captain_since: string | null;
+        sequence: number;
+      }>`
+      SELECT json_extract(t.payload_json, '$.captain.promotedAt') AS captain_since, COALESCE(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root) AS cwd, (
         WITH RECURSIVE source_threads(thread_id) AS (
           SELECT ${threadId}
           UNION
@@ -468,7 +506,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       WHERE t.thread_id = ${threadId} AND t.deleted_at IS NULL AND p.deleted_at IS NULL
     `;
       if (!active[0]) return yield* new ProjectionStoreThreadNotFoundError({ threadId });
-      const { sequence } = active[0];
+      const { sequence, captain_since: captainSince } = active[0];
       const cwd = active[0].cwd ?? undefined;
       const cacheKey = yield* encodeCacheKey({
         threadId,
@@ -496,7 +534,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       const rendered = renderedSnapshot.current;
       if (rendered?.key === documentKey && rendered.sequence === sequence) {
         const missing = rendered.rows.filter((row) => !("segments" in row));
-        const loaded = yield* loadAll(threadId, missing);
+        const loaded = yield* loadAll(threadId, missing, captainSince);
         let index = 0;
         return {
           cachedRows: rendered.rows.map((row) => ("segments" in row ? row : loaded[index++]!)),
@@ -523,7 +561,8 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         WHERE thread_id IN (SELECT value FROM json_each(${yield* encodeThreadIds(sourceThreadIds)}))
           AND type = 'dynamic_tool' AND status = 'completed'
           AND inline_work_output = 1
-          AND (instr(toolName, 'html_render') > 0 OR toolName = 'execute')
+          AND (instr(toolName, 'html_render') > 0
+            OR instr(toolName, 'show_thread_visual') > 0 OR toolName = 'execute')
       `;
       const byId = new Map(renders.map((render) => [render.turn_item_id, render]));
       const visuals = renders.length
@@ -534,14 +573,26 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
               : [];
           })
         : [];
+      const sent = yield* sql<{ thread_id: ThreadId; turn_item_id: TurnItemId }>`
+        SELECT thread_id, turn_item_id
+        FROM orchestration_v2_projection_turn_items
+        WHERE thread_id IN (SELECT value FROM json_each(${yield* encodeThreadIds(sourceThreadIds)}))
+          AND type = 'dynamic_tool' AND status = 'completed'
+          AND inline_work_output = 1
+          AND (instr(json_extract(payload_json, '$.toolName'), ${MESSAGE_USER_TOOL_NAME}) > 0
+            OR instr(json_extract(payload_json, '$.toolName'), ${SEND_TO_USER_TOOL_NAME}) > 0)
+      `;
+      const sentIds = new Set(sent.map((row) => `${row.thread_id}\0${row.turn_item_id}`));
       const candidates = index
         .map((row, position) => ({ ...row, position }))
-        .filter((row) =>
-          ["user_message", "assistant_message", "proposed_plan", "user_input_request"].includes(
-            row.item.type,
-          ),
+        .filter(
+          (row) =>
+            ["user_message", "assistant_message", "proposed_plan", "user_input_request"].includes(
+              row.item.type,
+            ) || sentIds.has(`${row.sourceThreadId}\0${row.sourceItemId}`),
         );
-      const payloads = yield* loadAll(threadId, candidates);
+      const loaded = yield* loadAll(threadId, candidates, captainSince);
+      const payloads = loaded.filter((row) => !row.hidden);
       // Only runs with an empty reply can hide its fallback, so other tool payloads stay unread.
       const emptyReplyRunIds = new Set(
         payloads.flatMap((row) =>
@@ -560,6 +611,7 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
               row.item.runId !== null &&
               emptyReplyRunIds.has(row.item.runId),
           ),
+        captainSince,
       );
       const compactedRunIds = new Set(
         index.flatMap((row) =>
@@ -568,6 +620,9 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
       );
       return {
         payloads,
+        captainNotes: loaded.filter(
+          (row) => row.hidden && row.runFinished && row.type === "assistant_message",
+        ),
         toolPayloads,
         visuals,
         compactedRunIds,
@@ -595,7 +650,6 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
         const data = yield* snapshot(input, scans, renderedSnapshot);
         if (data.result) return Stream.succeed(data.result);
         const { cwd, sequence, cacheKey, documentKey } = data;
-        const payloads = data.payloads ?? [];
         const toolPayloads = data.toolPayloads ?? [];
         const decode = (row: FindPayload) =>
           decodeItem(row.payload).pipe(
@@ -604,6 +658,22 @@ export const makeThreadFind = Effect.fn("makeThreadFind")(function* (
               (cause) => new ProjectionStoreReadError({ threadId: input.threadId, cause }),
             ),
           );
+        const closingNotes = Effect.fnUntraced(function* (notes: ReadonlyArray<FindPayload>) {
+          const runIds = new Set(notes.map((row) => row.runId));
+          for (const visual of data.visuals ?? []) runIds.delete(visual.run_id);
+          const turns = yield* Effect.forEach(
+            [...(data.payloads ?? []), ...notes].filter((row) => runIds.has(row.runId)),
+            decode,
+          );
+          const replies = captainClosingNotes(turns.map(({ item }) => item));
+          const positions = new Set(
+            turns.flatMap(({ item, position }) => (replies.has(item) ? [position] : [])),
+          );
+          return notes.filter((row) => positions.has(row.position));
+        });
+        const replies = data.captainNotes?.length ? yield* closingNotes(data.captainNotes) : [];
+        const payloads = [...(data.payloads ?? []), ...replies];
+        if (replies.length > 0) payloads.sort((a, b) => a.position - b.position);
         // An answered question card shows its questions and answers, including an answer sent
         // during the same run, which must not match again as its own message.
         const foldedAnswerRunIds = new Map<string, OrchestrationV2TurnItem["runId"]>();

@@ -67,6 +67,8 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("provider-turn.start"),
     runId: RunId,
+    /** The user waits for it. The outbox sets this, see `markUserWaits`. */
+    userWaits: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
     type: Schema.Literal("provider-turn.interrupt"),
@@ -83,6 +85,7 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     providerTurnId: ProviderTurnId,
     messageId: MessageId,
     modelSelection: Schema.optional(ModelSelection),
+    mayHaveBeenRead: Schema.optional(Schema.Literal(true)),
     steerFollowUpAfterRunOrdinal: Schema.optional(NonNegativeInt),
   }),
   Schema.Struct({
@@ -92,6 +95,7 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     providerTurnId: ProviderTurnId,
     interruptedAttemptId: RunAttemptId,
     runId: RunId,
+    userWaits: Schema.optional(Schema.Boolean),
     sessionTransition: Schema.optional(
       Schema.Union([
         Schema.Struct({
@@ -113,6 +117,7 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("provider-thread.rollback"),
+    /** Always false now. Older servers restore files unless it says so. */
     restoreFiles: Schema.optional(Schema.Boolean),
     providerThreadId: ProviderThreadId,
     checkpointId: CheckpointId,
@@ -178,7 +183,11 @@ export const PROCESS_BOUND_EFFECT_TYPES = [
   "runtime-request.respond",
 ] as const satisfies ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
 
-export const EFFECT_LANES = ["control", "turns", "titles", "housekeeping"] as const;
+/**
+ * `first` has starts that the user waits for. `turns` has those too, so whichever is free takes
+ * them: after a restart, hundreds of chats that go on by themselves can fill `turns` for minutes.
+ */
+export const EFFECT_LANES = ["control", "first", "turns", "titles", "housekeeping"] as const;
 export type EffectLane = (typeof EFFECT_LANES)[number];
 
 // Each lane has its own worker pool, so a wedged provider turn cannot starve a Stop or a cleanup.
@@ -190,12 +199,12 @@ const EFFECT_LANE_BY_TYPE: Record<OrchestrationEffectRequestV2["type"], EffectLa
   "provider-session.apply-thread-title": "control",
   "delegated-tasks.stop": "control",
   "provider-thread.rollback": "control",
+  "checkpoint.capture": "control",
   "provider-turn.start": "turns",
   "provider-turn.restart": "turns",
   "provider-turn.steer": "turns",
   "provider-runtime.continue": "turns",
   "thread-title.generate": "titles",
-  "checkpoint.capture": "housekeeping",
   "scheduled-tasks.cleanup": "housekeeping",
   "terminal.cleanup": "housekeeping",
   "preview.cleanup": "housekeeping",
@@ -209,6 +218,7 @@ const EFFECT_TYPES_BY_LANE: Record<
 > = (() => {
   const grouped: Record<EffectLane, Array<OrchestrationEffectRequestV2["type"]>> = {
     control: [],
+    first: [],
     turns: [],
     titles: [],
     housekeeping: [],
@@ -221,6 +231,15 @@ const EFFECT_TYPES_BY_LANE: Record<
   return grouped;
 })();
 
+const lanesForType = (type: string): ReadonlyArray<EffectLane> =>
+  type === "provider-turn.start" || type === "provider-turn.restart"
+    ? ["first", "turns"]
+    : [
+        Object.hasOwn(EFFECT_LANE_BY_TYPE, type)
+          ? EFFECT_LANE_BY_TYPE[type as OrchestrationEffectRequestV2["type"]]
+          : "housekeeping",
+      ];
+
 export const lanesForEffects = (
   effects: ReadonlyArray<{
     readonly request: { readonly type: OrchestrationEffectRequestV2["type"] };
@@ -228,10 +247,18 @@ export const lanesForEffects = (
 ): ReadonlyArray<EffectLane> => {
   const seen = new Set<EffectLane>();
   for (const effect of effects) {
-    seen.add(EFFECT_LANE_BY_TYPE[effect.request.type]);
+    for (const lane of lanesForType(effect.request.type)) seen.add(lane);
   }
+  // Only for starts that the user waits for, which `marksUserWait` tells.
+  seen.delete("first");
   return Array.from(seen);
 };
+
+/** Whether a batch marked a start that the user waits for; see `prepareUserWaits`. */
+export const marksUserWait = (results: ReadonlyArray<ReadonlyArray<unknown>>) =>
+  results.some((rows) =>
+    rows.some((row) => typeof row === "object" && row !== null && "user_waits_effect_id" in row),
+  );
 
 export const OrchestrationEffectStatusV2 = Schema.Literals([
   "pending",
@@ -296,6 +323,12 @@ export interface EffectOutboxV2Shape {
     lanes?: ReadonlyArray<EffectLane>,
     count?: number,
   ) => Effect.Effect<void>;
+  /**
+   * Marks the thread's pending start if the user waits for it: their message is the run's own, or is
+   * queued behind it. Reads runs and messages once here, so that claims need not. Send it behind the
+   * statements that write them; `marksUserWait` then tells whether to wake `first` after the commit.
+   */
+  readonly prepareUserWaits: (threadId: ThreadId) => Statement.Statement<unknown>;
   /** Persist rows only. Notify workers after the surrounding transaction commits. */
   readonly enqueue: (
     effects: ReadonlyArray<PendingOrchestrationEffectV2>,
@@ -326,6 +359,14 @@ export interface EffectOutboxV2Shape {
     threadId: ThreadId,
     messageIds: ReadonlyArray<MessageId>,
   ) => Effect.Effect<ReadonlyMap<MessageId, OrchestrationEffectV2>, EffectOutboxError>;
+  /**
+   * Which of these runs had their prompt handed over: their latest start came back. An open run's
+   * start succeeds only once the provider took the prompt, before the provider reports the turn.
+   */
+  readonly handedOverRuns: (
+    threadId: ThreadId,
+    runIds: ReadonlyArray<RunId>,
+  ) => Effect.Effect<ReadonlySet<RunId>, EffectOutboxError>;
   readonly cancelUnsettled: (input: {
     readonly threadId: ThreadId;
     readonly threadIds?: ReadonlyArray<ThreadId>;
@@ -426,6 +467,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     const sql = yield* SqlClient.SqlClient;
     const available = {
       control: yield* Queue.dropping<void>(64),
+      first: yield* Queue.dropping<void>(64),
       turns: yield* Queue.dropping<void>(64),
       titles: yield* Queue.dropping<void>(64),
       housekeeping: yield* Queue.dropping<void>(64),
@@ -466,17 +508,41 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       `.pipe(
         NodeSqliteClient.readOnly,
         Effect.map((pending) => [
-          ...new Set(
-            [settled, ...pending].map(({ effect_type }): EffectLane =>
-              Object.hasOwn(EFFECT_LANE_BY_TYPE, effect_type)
-                ? EFFECT_LANE_BY_TYPE[effect_type as OrchestrationEffectRequestV2["type"]]
-                : "housekeeping",
-            ),
-          ),
+          ...new Set([settled, ...pending].flatMap(({ effect_type }) => lanesForType(effect_type))),
         ]),
         Effect.orElseSucceed(() => EFFECT_LANES),
         Effect.flatMap((lanes) => notifyAvailable(lanes)),
       );
+    const prepareUserWaits = (threadId: ThreadId): Statement.Statement<unknown> =>
+      sql`
+        UPDATE orchestration_v2_effect_outbox
+        SET payload_json = json_set(payload_json, '$.userWaits', json('true'))
+        WHERE thread_id = ${threadId}
+          AND status = 'pending'
+          AND effect_type IN ('provider-turn.start', 'provider-turn.restart')
+          AND json_extract(payload_json, '$.userWaits') IS NULL
+          AND (
+            EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_runs AS own
+              JOIN orchestration_v2_projection_messages AS message
+                ON message.message_id = json_extract(own.payload_json, '$.userMessageId')
+              WHERE own.run_id = json_extract(orchestration_v2_effect_outbox.payload_json, '$.runId')
+                AND json_extract(message.payload_json, '$.createdBy') = 'user'
+            )
+            OR EXISTS (
+              SELECT 1
+              FROM orchestration_v2_projection_runs AS waiting
+              JOIN orchestration_v2_projection_messages AS message
+                ON message.message_id = json_extract(waiting.payload_json, '$.userMessageId')
+              WHERE waiting.thread_id = ${threadId}
+                AND waiting.status = 'queued'
+                AND json_extract(message.payload_json, '$.createdBy') = 'user'
+            )
+          )
+        RETURNING effect_id AS user_waits_effect_id
+      `;
+
     // Retry backoff must block later effects so turns cannot race a pending rollback.
     const claimableCandidatePredicate = (
       availableBefore?: string,
@@ -518,7 +584,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                   }
                   AND json_extract(m.payload_json, '$.createdBy') = 'agent'
                   AND (json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                    OR json_extract(t.payload_json, '$.delegatedFrom') IS NOT NULL)
+                    OR (json_extract(t.payload_json, '$.delegatedFrom') IS NOT NULL
+                      AND json_extract(t.payload_json, '$.delegatedFrom.takenOver') IS NOT 1))
               )`
             : sql`1 = 1`
         }
@@ -532,7 +599,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                     (other) => EFFECT_TYPES_BY_LANE[other],
                   ),
                 )}`
-              : sql`candidate.effect_type IN ${sql.in(EFFECT_TYPES_BY_LANE[lane])}`
+              : lane === "first"
+                ? sql`(
+                    candidate.effect_type IN ('provider-turn.start', 'provider-turn.restart')
+                    AND json_extract(candidate.payload_json, '$.userWaits') = 1
+                  )`
+                : sql`candidate.effect_type IN ${sql.in(EFFECT_TYPES_BY_LANE[lane])}`
         }
         AND NOT EXISTS (
           SELECT 1
@@ -562,11 +634,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 AND active.effect_type != 'thread-title.generate'
               )
             )
-            -- A conversation-only rewind touches no files, and a capture that commits after it
-            -- finds its run rolled back and discards itself.
+            -- A capture that commits after a rewind finds its run rolled back and discards itself.
             AND NOT (
               candidate.effect_type = 'provider-thread.rollback'
-              AND COALESCE(json_extract(candidate.payload_json, '$.restoreFiles'), 1) = 0
               AND active.effect_type = 'checkpoint.capture'
             )
             -- A provider can hold a steer for minutes (Cursor while subagents run, or until the
@@ -650,6 +720,28 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             ON CONFLICT(effect_id) DO NOTHING
           `,
         );
+        // A turn that starts takes the place of a continuation that waits for its next try, so it
+        // must not wait out that delay too.
+        for (const start of effects) {
+          if (start.request.type !== "provider-turn.start") continue;
+          statements.push(sql`
+            UPDATE orchestration_v2_effect_outbox
+            SET available_at = ${nowIso}, updated_at = ${nowIso}
+            WHERE thread_id = ${start.threadId}
+              AND status = 'pending'
+              AND effect_type = 'provider-runtime.continue'
+              AND available_at > ${nowIso}
+          `);
+        }
+        const starting = new Set(
+          effects.flatMap((effect) =>
+            effect.request.type === "provider-turn.start" ||
+            effect.request.type === "provider-turn.restart"
+              ? [effect.threadId]
+              : [],
+          ),
+        );
+        for (const threadId of starting) statements.push(prepareUserWaits(threadId));
         // A purge runs only after the thread's earlier jobs, so the mark holds until they are done.
         for (const purge of effects) {
           if (purge.request.type !== "thread-content.purge") continue;
@@ -675,8 +767,30 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           yield* sql.batch(yield* prepareEnqueue(effects));
           // EventSink owns the corresponding post-commit notification.
         },
-        Effect.mapError((cause) => new EffectOutboxError({ operation: "enqueue", cause })),
+        Effect.mapError((cause) =>
+          isEffectOutboxError(cause)
+            ? cause
+            : new EffectOutboxError({ operation: "enqueue", cause }),
+        ),
       ),
+      handedOverRuns: (threadId, runIds) =>
+        sql<{ readonly run_id: RunId; readonly status: string }>`
+          SELECT json_extract(payload_json, '$.runId') AS run_id, status
+          FROM orchestration_v2_effect_outbox
+          WHERE thread_id = ${threadId}
+            AND effect_type IN ('provider-turn.start', 'provider-turn.restart')
+            AND json_extract(payload_json, '$.runId') IN ${sql.in(runIds)}
+          ORDER BY rowid
+        `.pipe(
+          NodeSqliteClient.readOnly,
+          Effect.map((rows) => {
+            const latest = new Map(rows.map((row) => [row.run_id, row.status]));
+            return new Set(runIds.filter((runId) => latest.get(runId) === "succeeded"));
+          }),
+          Effect.mapError(
+            (cause) => new EffectOutboxError({ operation: "handed-over-runs", cause }),
+          ),
+        ),
       prepareEnqueue,
       get: (effectId) =>
         sql<EffectRow>`
@@ -753,6 +867,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           ),
       ),
       notifyAvailable,
+      prepareUserWaits,
       awaitAvailable: (lane) => Queue.take(available[lane]),
       listByCommandId: (commandId) =>
         sql<EffectRow>`

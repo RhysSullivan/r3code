@@ -7,6 +7,8 @@ import { defineConfig, mergeConfig } from "vite-plus";
 
 import baseConfig from "../../vite.config.ts";
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
+import { withProductName } from "../../scripts/lib/product-name.ts";
+import { codeWithProductName, productNamePlugin } from "../../scripts/lib/product-name-build.ts";
 import { resolveTaggedSourceVersion } from "../../scripts/lib/tagged-source-version.ts";
 import rootPackageJson from "../../package.json" with { type: "json" };
 import packageJson from "./package.json" with { type: "json" };
@@ -30,7 +32,7 @@ const readServerAssets = () =>
       .sort()
       .map((file) => [
         file.replaceAll("\\", "/"),
-        NodeFS.readFileSync(NodePath.join(sourceDir, file), "utf8"),
+        withProductName(NodeFS.readFileSync(NodePath.join(sourceDir, file), "utf8")),
       ]),
   );
 
@@ -106,6 +108,7 @@ export default mergeConfig(
     },
     pack: {
       plugins: [
+        productNamePlugin(),
         {
           // Every server module reads its version from this manifest import.
           name: "t3code:build-version",
@@ -202,9 +205,12 @@ export default mergeConfig(
         },
         get __T3CODE_PI_MCP_EXTENSION__() {
           return JSON.stringify(
-            NodeFS.readFileSync(
-              new URL("../../packages/provider-pi/src/server/mcpExtension.ts", import.meta.url),
-              "utf8",
+            codeWithProductName(
+              "mcpExtension.ts",
+              NodeFS.readFileSync(
+                new URL("../../packages/provider-pi/src/server/mcpExtension.ts", import.meta.url),
+                "utf8",
+              ),
             ),
           );
         },

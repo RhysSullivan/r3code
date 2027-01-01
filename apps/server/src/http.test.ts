@@ -193,6 +193,14 @@ describe("browser API CORS", () => {
 
       expect(response.status).toBe(204);
       expect(response.headers.get("access-control-allow-origin")).toBe("*");
+      const allowedMethods = new Set(
+        (response.headers.get("access-control-allow-methods") ?? "")
+          .split(",")
+          .map((method) => method.trim().toUpperCase()),
+      );
+      expect(allowedMethods.has("PUT")).toBe(true);
+      expect(allowedMethods.has("PATCH")).toBe(true);
+      expect(allowedMethods.has("DELETE")).toBe(true);
       const allowedHeaders = new Set(
         (response.headers.get("access-control-allow-headers") ?? "")
           .split(",")
@@ -738,6 +746,41 @@ it.layer(
       expect(head.status).toBe(200);
       expect(head.headers["content-length"]).toBe(String(Buffer.byteLength(nextHtml)));
       expect(yield* head.text).toBe("");
+    }),
+  );
+
+  it.effect("serves a newer published interface, and old pages their own chunks", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { baseDir } = yield* ServerConfig.ServerConfig;
+      const bundled = yield* fs.makeTempDirectoryScoped({ prefix: "t3-static-published-" });
+      const root = path.join(baseDir, "interface");
+      const newer = "999.0.0-nightly.20261229.1";
+      const write = (directory: string, page: string, chunk: string) =>
+        fs
+          .makeDirectory(path.join(directory, "assets"), { recursive: true })
+          .pipe(
+            Effect.andThen(fs.writeFileString(path.join(directory, "index.html"), page)),
+            Effect.andThen(fs.writeFileString(path.join(directory, "assets", chunk), page)),
+          );
+      yield* write(bundled, "bundled", "old.js");
+      yield* write(path.join(root, newer), "published", "new.js");
+      yield* write(path.join(root, "0.0.0"), "outdated", "outdated.js");
+      yield* Effect.addFinalizer(() => fs.remove(root, { recursive: true }).pipe(Effect.ignore));
+      const request = yield* makeStaticRequest(bundled);
+      const text = (resource: string) =>
+        request(resource).pipe(Effect.flatMap((response) => response.text));
+
+      expect(yield* text("/")).toBe("bundled");
+      yield* fs.writeFileString(path.join(root, "current"), `${newer}\n`);
+      expect(yield* text("/some/thread")).toBe("published");
+      expect(yield* text("/assets/new.js")).toBe("published");
+      expect(yield* text("/assets/old.js")).toBe("bundled");
+      for (const version of ["0.0.0", "999.0.1", "../999.0.0", ""]) {
+        yield* fs.writeFileString(path.join(root, "current"), version);
+        expect(yield* text("/"), version).toBe("bundled");
+      }
     }),
   );
 

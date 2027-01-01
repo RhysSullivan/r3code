@@ -2189,8 +2189,11 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           const fileSystem = yield* FileSystem.FileSystem;
           const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
           const codexHomePath = yield* makeTempDir("t3code-codex-home-");
-          const repo = yield* makeTempDir("t3code-workspace-fifo-config-");
-          yield* fileSystem.makeDirectory(path.join(repo, ".git"));
+          // One level down: other programs look for checkouts directly in the temp folder. A killed
+          // run leaves the FIFO behind, and whoever reads that .git/config waits forever.
+          const parent = yield* makeTempDir("t3code-fifo-config-");
+          const repo = path.join(parent, "workspace");
+          yield* fileSystem.makeDirectory(path.join(repo, ".git"), { recursive: true });
           yield* makeOpenGate(path.join(repo, ".git", "config"));
           const transcriptPath = path.join(claudeHomePath, "projects", "-fifo", "a.jsonl");
           yield* writeTranscript({

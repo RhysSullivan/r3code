@@ -315,7 +315,12 @@ export const isLiveCallerShell = (
 /** Thread callers need a live run or its background subagent in an unarchived thread. OAuth clients rely on their session and ceiling. */
 export function assertLiveCaller({ caller, scope }: Caller) {
   if (caller === undefined) return Effect.void;
-  return isLiveCallerShell(caller, scope.thread?.providerInstanceId)
+  // A script acts while its thread is idle. Its credential ends with the script.
+  return (
+    scope.script === undefined
+      ? isLiveCallerShell(caller, scope.thread?.providerInstanceId)
+      : caller.archivedAt === null
+  )
     ? Effect.void
     : Effect.fail(
         new OrchestratorMcpFailure({
@@ -388,6 +393,13 @@ export const readThread = Effect.fn("mcp.readThread")(function* <
       "The thread was not found.",
     );
   }
+  if (shell.agentGroup === true) {
+    return yield* new OrchestratorMcpFailure({
+      code: "capability_denied",
+      message:
+        "This is a group chat between agents. Use the `t3_group_*` tools, which work for its members.",
+    });
+  }
   const projection = yield* context.threads
     .getProjectThreadRecords({ projectId: shell.projectId, threadId: targetId }, fields, {
       turnItemTypes: ["user_input_request"],
@@ -409,6 +421,14 @@ export const readThread = Effect.fn("mcp.readThread")(function* <
 // Return recoverable handles before common MCP client timeouts and T3 Connect's ~100 s idle drop.
 export const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 export const MAX_WAIT_TIMEOUT_MS = 45_000;
+
+// Only the internal follower carries a question cursor and can consume progress while it waits.
+export const FOLLOW_WAIT_MS = 10 * 60 * 1_000;
+export const linkedWaitTimeoutMs = (timeoutMs: number | undefined, questionCursor?: string) =>
+  Math.min(
+    questionCursor === undefined ? MAX_WAIT_TIMEOUT_MS : FOLLOW_WAIT_MS,
+    Math.max(1, timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
+  );
 
 export const validateThreadWaitTimeoutMs = (
   timeoutMs: number | undefined,

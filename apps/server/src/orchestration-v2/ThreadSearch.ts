@@ -41,6 +41,11 @@ import {
   type ThreadSearchSubject,
 } from "@t3tools/shared/paletteSearch";
 import { scriptNumber } from "@t3tools/shared/scriptNumber";
+import {
+  MESSAGE_USER_TOOL_NAME,
+  SEND_TO_USER_TOOL_NAME,
+  sentMessageFromToolItem,
+} from "@t3tools/shared/toolOutput";
 import { threadSearchPullRequests } from "@t3tools/shared/threadPullRequests";
 import {
   unaccentedMessageSearchText,
@@ -119,6 +124,18 @@ const SearchRow = Schema.Struct({
   text: Schema.String,
   hasSearchText: Schema.Number,
   messageCreatedAt: Schema.NullOr(IsoDateTime),
+});
+
+const CaptainMessagesRequest = Schema.Struct({
+  projectIds: Schema.NullOr(TokenList),
+  excludedThreadIds: TokenList,
+});
+const CaptainMessageRow = Schema.Struct({
+  itemId: Schema.String,
+  threadId: ThreadId,
+  projectId: ProjectId,
+  call: Schema.fromJsonString(Schema.Tuple([Schema.NullOr(Schema.String), Schema.Unknown])),
+  sentAt: IsoDateTime,
 });
 
 const ThreadOpensRow = Schema.Struct({
@@ -470,6 +487,49 @@ export const olderSettledTitleCandidatesQuery = (
     ${projectIds === null ? sql`` : sql`AND threads.project_id IN (SELECT value FROM json_each(${projectIds}))`}
 `;
 
+/** Leaves out messages of `messages` that their chat does not show, after another condition. */
+export const SHOWN_MESSAGE_CONDITION = `
+  -- Answers to an agent's question show inside its question card, where
+  -- neither find nor a jump can reach them.
+  AND messages.message_id NOT LIKE 'async-answer:%'
+  -- What a captain writes is hidden from the user, so a hit there would show text they never
+  -- saw. captainMessagesQuery reads what it sent them.
+  AND NOT (
+    messages.role = 'assistant'
+    AND EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_threads AS captain
+      WHERE captain.thread_id = messages.thread_id
+        AND messages.created_at >= json_extract(captain.payload_json, '$.captain.promotedAt')
+    )
+  )
+  -- Nor can they reach a rolled-back turn, or a message of a stopped turn
+  -- that no shown item carries, such as a queued prompt that never ran.
+  AND NOT EXISTS (
+    SELECT 1 FROM orchestration_v2_projection_runs AS runs
+    WHERE runs.run_id = messages.run_id
+      AND (
+        runs.status = 'rolled_back'
+        OR (
+          runs.status = 'cancelled'
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_turn_items AS items
+            -- Seeks migration 94's message index rather than reading every item of
+            -- the run; + drops the column's affinity, which would stop the seek.
+            WHERE items.thread_id = messages.thread_id
+              AND items.type IN ('user_message', 'assistant_message')
+              AND json_valid(items.payload_json)
+              AND json_extract(items.payload_json, '$.messageId') = +messages.message_id
+              AND items.run_id = runs.run_id
+              AND (
+                json_extract(items.payload_json, '$.inputIntent') IS NOT 'queued_turn'
+                OR json_extract(runs.payload_json, '$.startedAt') IS NOT NULL
+              )
+          )
+        )
+      )
+  )
+`;
+
 // Filter hidden subagents and side chats before the hit limit; JS checks word starts and ranking.
 // Both paths narrow Latin tokens with Latin-1 and Extended-A/B/Additional accent variants.
 // Without an index that serves the query, scan the same eligible messages;
@@ -604,35 +664,7 @@ export const messageHitsQuery = (
             ${nonPlaceholderMessageCondition(sql)}
         `
     }
-      -- Answers to an agent's question show inside its question card, where
-      -- neither find nor a jump can reach them.
-      AND messages.message_id NOT LIKE 'async-answer:%'
-      -- Nor can they reach a rolled-back turn, or a message of a stopped turn
-      -- that no shown item carries, such as a queued prompt that never ran.
-      AND NOT EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_runs AS runs
-        WHERE runs.run_id = messages.run_id
-          AND (
-            runs.status = 'rolled_back'
-            OR (
-              runs.status = 'cancelled'
-              AND NOT EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_turn_items AS items
-                -- Seeks migration 94's message index rather than reading every item of
-                -- the run; + drops the column's affinity, which would stop the seek.
-                WHERE items.thread_id = messages.thread_id
-                  AND items.type IN ('user_message', 'assistant_message')
-                  AND json_valid(items.payload_json)
-                  AND json_extract(items.payload_json, '$.messageId') = +messages.message_id
-                  AND items.run_id = runs.run_id
-                  AND (
-                    json_extract(items.payload_json, '$.inputIntent') IS NOT 'queued_turn'
-                    OR json_extract(runs.payload_json, '$.startedAt') IS NOT NULL
-                  )
-              )
-            )
-          )
-      )
+      ${sql.literal(SHOWN_MESSAGE_CONDITION)}
       -- SQLite normalizes each message once per filter, even when json_each has no rows.
       ${
         substrings === "[]"
@@ -666,6 +698,52 @@ export const messageHitsQuery = (
     LIMIT ${hitLimit}
   `;
 };
+
+// How many of the newest messages captains sent a search reads. They sit in tool items, outside
+// the message indexes, and only captains have them.
+const CAPTAIN_MESSAGE_LIMIT = 1000;
+
+/** What captains told the user. The item index passes over every other item without its payload. */
+export const captainMessagesQuery = (
+  sql: SqlClient.SqlClient,
+  { projectIds, excludedThreadIds }: typeof CaptainMessagesRequest.Encoded,
+) => sql`
+  SELECT
+    item.turn_item_id AS "itemId",
+    item.thread_id AS "threadId",
+    threads.project_id AS "projectId",
+    json_extract(item.payload_json, '$.toolName', '$.output') AS call,
+    item.updated_at AS "sentAt"
+  FROM orchestration_v2_projection_threads AS threads
+  CROSS JOIN projection_projects AS projects
+    ON projects.project_id = threads.project_id
+  CROSS JOIN orchestration_v2_projection_turn_items AS item
+    ON item.thread_id = threads.thread_id
+  LEFT JOIN orchestration_v2_projection_runs AS runs
+    ON runs.run_id = item.run_id
+  WHERE ${searchableThreadCondition(sql, "threads")}
+    AND (
+      json_type(threads.payload_json, '$.captain') = 'object'
+      OR json_type(threads.payload_json, '$.captainEndedAt') = 'text'
+    )
+    AND projects.deleted_at IS NULL
+    ${projectIds === null ? sql`` : sql`AND threads.project_id IN (SELECT value FROM json_each(${projectIds}))`}
+    AND threads.thread_id NOT IN (SELECT value FROM json_each(${excludedThreadIds}))
+    -- Spelled as the partial index's predicate, so it serves this read.
+    AND item.inline_work_output >= 0
+    AND item.inline_work_output = 1
+    AND item.type = 'dynamic_tool'
+    AND item.status = 'completed'
+    AND runs.status IS NOT 'rolled_back'
+    -- Other tools' output must not use up the limit. OpenCode sends through "execute".
+    AND (
+      json_extract(item.payload_json, '$.toolName') LIKE ${`%${MESSAGE_USER_TOOL_NAME}%`}
+      OR json_extract(item.payload_json, '$.toolName') LIKE ${`%${SEND_TO_USER_TOOL_NAME}%`}
+      OR json_extract(item.payload_json, '$.toolName') = 'execute'
+    )
+  ORDER BY item.updated_at DESC
+  LIMIT ${CAPTAIN_MESSAGE_LIMIT}
+`;
 
 const LatestUserMessageRow = Schema.Struct({
   threadId: ThreadId,
@@ -878,6 +956,12 @@ export const make = Effect.gen(function* () {
     execute: (request) => messageHitsQuery(sql, request),
   });
 
+  const captainMessages = SqlSchema.findAll({
+    Request: CaptainMessagesRequest,
+    Result: CaptainMessageRow,
+    execute: (request) => captainMessagesQuery(sql, request),
+  });
+
   const threadOpens = SqlSchema.findAll({
     Request: Schema.Struct({ threadIds: TokenList }),
     Result: ThreadOpensRow,
@@ -1008,11 +1092,31 @@ export const make = Effect.gen(function* () {
           has("orchestration_v2_message_cjk_search"),
         );
         if (messageSearch === null) return [];
-        return yield* searchRows({
-          ...messageSearch,
+        const scope = {
           projectIds: input.projectIds,
           excludedThreadIds: [...(input.excludedThreadIds ?? [])],
-        });
+        };
+        const sent = yield* captainMessages(scope);
+        return [
+          ...(yield* searchRows({ ...messageSearch, ...scope })),
+          ...sent.flatMap((row): ReadonlyArray<typeof SearchRow.Type> => {
+            const [toolName, output] = row.call;
+            const text = sentMessageFromToolItem({ toolName, output });
+            return text === undefined
+              ? []
+              : [
+                  {
+                    messageId: MessageId.make(row.itemId),
+                    threadId: row.threadId,
+                    projectId: row.projectId,
+                    source: "assistant",
+                    text,
+                    hasSearchText: 0,
+                    messageCreatedAt: row.sentAt,
+                  },
+                ];
+          }),
+        ];
       }),
     );
     const best = new Map<ThreadId, Hit>();

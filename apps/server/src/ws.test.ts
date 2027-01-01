@@ -3902,7 +3902,7 @@ const makeOmittableShellWireCaller = Effect.fn("test.makeOmittableShellWireCalle
   yield* RpcServer.make(Ws.OrchestrationReadWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
     Effect.provide(
       Layer.mergeAll(
-        Ws.layerOrchestrationReadWsRpc,
+        Ws.layerOrchestrationReadWsRpc({ isApp: false }),
         RpcAuthorization.layer(scopes),
         RpcInstrumentation.makeRpcInstrumentationLayer({
           userAgent: undefined,
@@ -4937,7 +4937,7 @@ it.effect(
       });
       const client = yield* RpcTest.makeClient(targetedProjectionRpcs).pipe(
         Effect.provide(
-          Ws.layerOrchestrationReadWsRpc.pipe(
+          Ws.layerOrchestrationReadWsRpc({ isApp: false }).pipe(
             Layer.provide(services),
             Layer.merge(RpcAuthorization.layer([AuthOrchestrationReadScope])),
           ),

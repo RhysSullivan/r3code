@@ -1,6 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -15,11 +15,12 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlitePersistence from "../src/persistence/Sqlite.ts";
 
 import * as ServerSecretStore from "../src/auth/ServerSecretStore.ts";
-import * as CheckpointStore from "../src/checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../src/config.ts";
 import * as GitWorkflow from "../src/git/GitWorkflowService.ts";
 import { CodexProviderCapabilities } from "../src/orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import * as ServerEnvironment from "../src/environment/ServerEnvironment.ts";
 import * as CommandReceiptStore from "../src/orchestration-v2/CommandReceiptStore.ts";
+import { DelegateLaunches } from "../src/orchestration-v2/DelegateLaunches.ts";
 import * as EffectOutbox from "../src/orchestration-v2/EffectOutbox.ts";
 import * as EventSink from "../src/orchestration-v2/EventSink.ts";
 import * as EventStore from "../src/orchestration-v2/EventStore.ts";
@@ -34,6 +35,7 @@ import * as TurnItemPositionStore from "../src/orchestration-v2/TurnItemPosition
 import * as ManagedPolicy from "../src/policy/ManagedPolicy.ts";
 import * as ProcessRunner from "../src/processRunner.ts";
 import * as ManagedProjectFolders from "../src/project/ManagedProjectFolders.ts";
+import * as PeerMcpClient from "../src/peer/PeerMcpClient.ts";
 import * as ProjectCloneTracker from "../src/project/ProjectCloneTracker.ts";
 import * as ProjectEnrichmentService from "../src/project/ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "../src/project/ProjectFaviconResolver.ts";
@@ -44,6 +46,8 @@ import * as T3ProjectFileLoader from "../src/project/T3ProjectFileLoader.ts";
 import * as WorktreeSetupTracker from "../src/project/WorktreeSetupTracker.ts";
 import * as ProviderRegistry from "../src/provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../src/scheduledTasks/ScheduledTaskService.ts";
+import * as ScriptChecks from "../src/scheduledTasks/ScriptChecks.ts";
+import * as StartFailureNotices from "../src/scheduledTasks/StartFailureNotices.ts";
 import * as Scheduler from "../src/scheduling/Scheduler.ts";
 import * as SecretRequests from "../src/secrets/SecretRequests.ts";
 import * as ServerSettings from "../src/serverSettings.ts";
@@ -51,6 +55,7 @@ import * as SourceControlProviderRegistry from "../src/sourceControl/SourceContr
 import * as SourceControlRepositoryService from "../src/sourceControl/SourceControlRepositoryService.ts";
 import * as TerminalManager from "../src/terminal/Manager.ts";
 import * as TextGeneration from "../src/textGeneration/TextGeneration.ts";
+import * as TextGenerators from "../src/textGeneration/TextGenerators.ts";
 import * as GitVcsDriver from "../src/vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../src/vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../src/vcs/VcsProcess.ts";
@@ -70,12 +75,21 @@ const defaultCodexAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
 };
 
 export interface ScheduledTaskDepsOptions {
+  /** How a linked environment answers a tool call; without it no environment is linked. */
+  readonly callPeer?: PeerMcpClient.PeerMcpClient["Service"]["call"];
   /** Supply an existing `SqlClient` to share one SQLite database across service restarts. */
   readonly sql?: SqlClient.SqlClient;
+  /** Supply an existing folder to share the server's files across service restarts too. */
+  readonly baseDir?: string;
   readonly policy?: Parameters<typeof ManagedPolicy.layerTest>[0];
   readonly adapters?: ReadonlyArray<ProviderAdapter.ProviderAdapter["Service"]>;
   readonly scheduler?: Scheduler.Scheduler["Service"];
+  /** Who answers a schedule's triage; without it only the replayed providers do. */
+  readonly triage?: TextGenerators.TextGenerators["Service"];
   readonly processRunner?: ProcessRunner.ProcessRunner["Service"];
+  /** The providers there are, and which OpenCode instances refused work for want of plan and balance. */
+  readonly providers?: ProviderRegistry.ProviderRegistry["Service"]["getProviders"];
+  readonly goRefusals?: DelegateLaunches["Service"]["goRefusals"];
   readonly decorateLaunch?: (
     real: ThreadLaunchService.ThreadLaunchService["Service"],
   ) => ThreadLaunchService.ThreadLaunchService["Service"];
@@ -98,9 +112,10 @@ export interface ScheduledTaskDepsOptions {
  */
 function makeScheduledTaskDepsLayer(options: ScheduledTaskDepsOptions = {}) {
   const layerNode = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
-  const layerConfig = ServerConfig.layerTest("/repo", {
-    prefix: "t3-sched-test-",
-  }).pipe(Layer.provide(layerNode));
+  const layerConfig = ServerConfig.layerTest(
+    "/repo",
+    options.baseDir ?? { prefix: "t3-sched-test-" },
+  ).pipe(Layer.provide(layerNode));
   const layerServerSettings = ServerSettings.layerTest();
   const layerWorkspacePaths = WorkspacePaths.layer.pipe(Layer.provide(NodeServices.layer));
   const layerVcsProcess = VcsProcess.layer.pipe(Layer.provide(layerNode));
@@ -115,11 +130,6 @@ function makeScheduledTaskDepsLayer(options: ScheduledTaskDepsOptions = {}) {
     Layer.provide(layerNode),
   );
   const layerGitWorkflow = GitWorkflow.layerGitOnly.pipe(
-    Layer.provide(layerGit),
-    Layer.provide(layerVcsDriverRegistry),
-    Layer.provide(layerNode),
-  );
-  const layerCheckpointStore = CheckpointStore.layer.pipe(
     Layer.provide(layerGit),
     Layer.provide(layerVcsDriverRegistry),
     Layer.provide(layerNode),
@@ -302,6 +312,28 @@ function makeScheduledTaskDepsLayer(options: ScheduledTaskDepsOptions = {}) {
     ),
   );
 
+  const layerProviders =
+    options.providers === undefined
+      ? ProviderRegistry.layerEmpty
+      : Layer.effect(
+          ProviderRegistry.ProviderRegistry,
+          Effect.map(ProviderRegistry.ProviderRegistry, (real) => ({
+            ...real,
+            getProviders: options.providers!,
+          })),
+        ).pipe(Layer.provide(ProviderRegistry.layerEmpty));
+  const layerDelegateLaunches =
+    options.goRefusals === undefined
+      ? Layer.empty
+      : Layer.succeed(DelegateLaunches, {
+          quotaBlocks: Effect.succeed([]),
+          goRefusals: options.goRefusals,
+          acquire: () => Effect.die("unused"),
+          accepted: () => Effect.void,
+          observe: () => Effect.void,
+          finish: () => Effect.void,
+        });
+
   const layerBaseThreadLaunch = ThreadLaunchService.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -312,11 +344,11 @@ function makeScheduledTaskDepsLayer(options: ScheduledTaskDepsOptions = {}) {
         layerReceipts,
         layerOutbox,
         layerGit,
-        layerCheckpointStore,
+        layerVcsDriverRegistry,
         layerTerminalManager,
         layerTaskFolders,
         WorktreeSetupTracker.layer,
-        ProviderRegistry.layerEmpty,
+        layerProviders,
         ProjectCloneTracker.layer.pipe(
           Layer.provide(
             SourceControlRepositoryService.layer.pipe(
@@ -381,7 +413,30 @@ function makeScheduledTaskDepsLayer(options: ScheduledTaskDepsOptions = {}) {
       ? Scheduler.layer
       : Layer.succeed(Scheduler.Scheduler, Scheduler.Scheduler.of(options.scheduler));
 
+  const layerStartFailureNotices = StartFailureNotices.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerThreadManagement,
+        NodeCrypto.layer,
+        Layer.succeed(PeerMcpClient.PeerMcpClient, {
+          call: options.callPeer ?? (() => Effect.die("no linked environment")),
+        }),
+        Layer.succeed(ServerEnvironment.ServerEnvironment, {
+          getEnvironmentId: Effect.succeed(EnvironmentId.make("env-local")),
+          getDescriptor: Effect.succeed({
+            environmentId: EnvironmentId.make("env-local"),
+            label: "workstation",
+            platform: { os: "linux" as const, arch: "x64" as const },
+            serverVersion: "0.0.0",
+            capabilities: { repositoryIdentity: false },
+          }),
+        }),
+      ),
+    ),
+  );
+
   const base = Layer.mergeAll(
+    layerStartFailureNotices,
     layerDatabase,
     layerScheduler,
     layerThreadLaunch,
@@ -390,9 +445,14 @@ function makeScheduledTaskDepsLayer(options: ScheduledTaskDepsOptions = {}) {
     layerSecretRequests,
     layerSecretStore,
     layerProjectService,
+    layerProviders,
+    layerDelegateLaunches,
   ).pipe(
     Layer.provideMerge(layerOrchestrator),
     Layer.provideMerge(layerManagedPolicy),
+    Layer.provideMerge(
+      ScriptChecks.layer.pipe(Layer.provide(layerConfig), Layer.provide(layerNode)),
+    ),
     Layer.provideMerge(NodeCrypto.layer),
   );
 
@@ -444,5 +504,11 @@ export function makeStubLaunchResult(
 }
 
 export function makeScheduledTaskServiceLayer(options: ScheduledTaskDepsOptions = {}) {
-  return ScheduledTaskService.layer.pipe(Layer.provideMerge(makeScheduledTaskDepsLayer(options)));
+  const service =
+    options.triage === undefined
+      ? ScheduledTaskService.layer
+      : ScheduledTaskService.layer.pipe(
+          Layer.provide(Layer.succeed(TextGenerators.TextGenerators, options.triage)),
+        );
+  return service.pipe(Layer.provideMerge(makeScheduledTaskDepsLayer(options)));
 }

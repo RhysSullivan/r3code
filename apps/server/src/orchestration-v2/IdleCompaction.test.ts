@@ -25,6 +25,7 @@ import type { ScheduledTask } from "@t3tools/contracts/scheduledTask";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -38,6 +39,7 @@ import * as BackgroundCompactionService from "./BackgroundCompactionService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import {
+  idleCompactionModeFor,
   idleCompactionWindow,
   isStaleReturnCompaction,
   type IdleCompactionRecords,
@@ -314,6 +316,7 @@ function makeIdleCompactionRuntime(input: {
   readonly tasks?: ReadonlyMap<ScheduledTaskId, ScheduledTask>;
   readonly onHistoryRead?: () => void;
   readonly onDispatch?: (commandId: CommandId) => void;
+  readonly folderExists?: (path: string) => boolean;
 }) {
   const databaseLayer = SqlitePersistence.layerMemory;
   const baseRuntime = ProviderReplayHarness.layerWithRegistry(
@@ -364,6 +367,9 @@ function makeIdleCompactionRuntime(input: {
     scheduledTaskLookupLayer(input.tasks ?? new Map()),
     layerProjectionStore,
     layerOrchestrator,
+    FileSystem.layerNoop({
+      exists: (path) => Effect.sync(() => input.folderExists?.(path) ?? true),
+    }),
   );
 }
 
@@ -527,6 +533,138 @@ describe("IdleCompactionService", () => {
         expect(dispatches).toBe(test.reads);
       });
     },
+  );
+
+  it.effect.each([
+    {
+      name: "compacts an idle worker, not the user's own chat, also after a restart",
+      folder: true,
+    },
+    { name: "leaves an idle worker alone whose worktree was cleaned up", folder: false },
+  ])("$name", ({ folder }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const own = records({ cacheExpiresInMs: 60 * MINUTE_MS });
+      const workerId = ThreadId.make("worker-thread");
+      const workerRunId = RunId.make("worker-run");
+      const workerSessionId = ProviderThreadId.make("worker-provider-thread");
+      const workerMessageId = MessageId.make("worker-message");
+      const nodeId = NodeId.make("worker-node");
+      const worker: IdleCompactionRecords = {
+        ...own,
+        thread: {
+          ...own.thread,
+          id: workerId,
+          createdBy: "agent",
+          creationSource: "mcp",
+          activeProviderThreadId: workerSessionId,
+          worktreePath: "/worktrees/worker",
+          // R3Code settles a worker right after its report.
+          settledOverride: "settled",
+          settledAt: DateTime.makeUnsafe(NOW_MS),
+          lineage: {
+            rootThreadId: threadId,
+            parentThreadId: threadId,
+            relationshipToParent: "subagent",
+          },
+        },
+        runs: own.runs.map((run) => ({
+          ...run,
+          id: workerRunId,
+          threadId: workerId,
+          rootNodeId: nodeId,
+          providerThreadId: workerSessionId,
+          userMessageId: workerMessageId,
+        })),
+        messages: own.messages.map((message) => ({
+          ...message,
+          id: workerMessageId,
+          threadId: workerId,
+          runId: workerRunId,
+          nodeId,
+        })),
+        providerThreads: own.providerThreads.map((thread) => ({
+          ...thread,
+          id: workerSessionId,
+          appThreadId: workerId,
+          ownerNodeId: nodeId,
+        })),
+        providerTurns: own.providerTurns.map((turn) => ({
+          ...turn,
+          id: ProviderTurnId.make("worker-turn"),
+          nodeId,
+          providerThreadId: workerSessionId,
+        })),
+      };
+      const native = {
+        ...worker,
+        thread: { ...worker.thread, creationSource: "provider" as const },
+      };
+      expect(idleCompactionWindow(worker, NOW_MS)?.runId).toBe(workerRunId);
+      const ownSettled = {
+        ...own,
+        thread: {
+          ...own.thread,
+          settledOverride: "settled" as const,
+          settledAt: worker.thread.settledAt,
+        },
+      };
+      expect(idleCompactionWindow(own, NOW_MS)).not.toBeNull();
+      expect(idleCompactionWindow(ownSettled, NOW_MS)).toBeNull();
+      expect(idleCompactionWindow(native, NOW_MS)).toBeNull();
+      // The user's own chat, which a captain runs for now.
+      const takenOver = { at: "2026-07-24T09:00:00.000Z", lineage: own.thread.lineage };
+      expect(idleCompactionModeFor({ ...worker.thread, takenOver }, "onReturn")).toBe("onReturn");
+      // Its command still wakes it afterwards, and so does a restart that cuts the command.
+      const waiting = {
+        ...worker,
+        providerThreads: worker.providerThreads.map((thread) => ({
+          ...thread,
+          pendingBackgroundTasks: [
+            {
+              taskId: "build",
+              kind: "command" as const,
+              runId: workerRunId,
+              awaited: true as const,
+            },
+          ],
+        })),
+      };
+      expect(idleCompactionWindow(waiting, NOW_MS)?.runId).toBe(workerRunId);
+
+      const dispatched: Array<string> = [];
+      const signal = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        yield* sink.write({ events: seedEventsFromRecords(own, "own") });
+        yield* sink.write({ events: seedEventsFromRecords(worker, "worker") });
+        // Both runs ended before this start, which nothing announces again.
+        const service = yield* IdleCompactionService.make;
+        yield* service.start();
+        yield* TestClock.adjust(50 * MINUTE_MS);
+        expect(dispatched).toEqual([]);
+        yield* TestClock.adjust(9 * MINUTE_MS);
+        yield* Deferred.await(signal);
+        // Past the end of the cache, so anything still to come has come.
+        yield* TestClock.adjust(5 * MINUTE_MS);
+      }).pipe(
+        Effect.provide(
+          makeIdleCompactionRuntime({
+            settings: { idleCompaction: "onReturn" },
+            folderExists: (path) => {
+              expect(path).toBe("/worktrees/worker");
+              if (!folder) Deferred.doneUnsafe(signal, Effect.void);
+              return folder;
+            },
+            onDispatch: (commandId) => {
+              dispatched.push(commandId);
+              Deferred.doneUnsafe(signal, Effect.void);
+            },
+          }),
+        ),
+      );
+      expect(dispatched).toEqual(folder ? ["server:idle-compact:worker-thread:worker-run"] : []);
+    }),
   );
 
   it.effect("keeps the latest run's compaction when an earlier run reports completed again", () =>
@@ -826,6 +964,123 @@ describe("IdleCompactionService", () => {
         yield* Deferred.await(done);
       }).pipe(Effect.provide(runtimeLayer), Effect.withTracer(tracer));
       expect(dispatches).toBe(test.dispatches);
+    }),
+  );
+
+  it.effect.each([
+    { name: "that wakes nobody", compacts: true },
+    { name: "that wakes it, as a new turn restarts the wait", wakes: true, compacts: false },
+    { name: "and a task that always runs", plain: true, compacts: false },
+    { name: "while the user is active in it", writtenHoursAgo: 1, compacts: false },
+    { name: "long after the user wrote", writtenHoursAgo: 5, compacts: true },
+  ] as const)("a chat due for a check $name compacts before its cache expires: $compacts", (test) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const taskId = ScheduledTaskId.make("check");
+      const base = records({ cacheExpiresInMs: 60 * MINUTE_MS });
+      const data: IdleCompactionRecords = {
+        ...base,
+        messages: [
+          { ...base.messages[0]!, createdBy: "agent", scheduledTaskId: taskId },
+          ...("writtenHoursAgo" in test
+            ? [
+                {
+                  ...base.messages[0]!,
+                  id: MessageId.make("written"),
+                  runId: null,
+                  nodeId: null,
+                  createdBy: "user" as const,
+                  createdAt: at(-test.writtenHoursAgo * 60 * MINUTE_MS),
+                  updatedAt: at(-test.writtenHoursAgo * 60 * MINUTE_MS),
+                },
+              ]
+            : []),
+        ],
+      };
+      const check: ScheduledTask = {
+        id: taskId,
+        title: "Watch the server",
+        prompt: "Something is wrong.",
+        gateScript: "./watch.sh",
+        enabled: true,
+        schedule: { type: "interval", everyMs: MINUTE_MS },
+        projectId: data.thread.projectId,
+        threadId,
+        sendMode: "queue",
+        threadMode: "continue",
+        workspaceStrategy: { type: "root" },
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdBy: "agent",
+        creationSource: "mcp",
+        createdAt: DateTime.formatIso(at(-MINUTE_MS)),
+        updatedAt: DateTime.formatIso(at()),
+        lastRunAt: DateTime.formatIso(at(-MINUTE_MS)),
+        nextRunAt: DateTime.formatIso(at(MINUTE_MS)),
+        lastRunStatus: "succeeded",
+        lastRunError: null,
+        runCount: 1,
+      };
+      const { gateScript: _, ...always } = check;
+      const plainId = ScheduledTaskId.make("always");
+      const dispatched: Array<string> = [];
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        yield* sink.write({ events: seedEventsFromRecords(data, "checked") });
+        const service = yield* IdleCompactionService.make;
+        yield* service.start();
+        yield* TestClock.adjust(50 * MINUTE_MS);
+        // The chat is compacted only once its checks left it idle for almost an hour.
+        expect(dispatched).toEqual([]);
+        if ("wakes" in test) {
+          const woken = {
+            ...data.runs[0]!,
+            id: RunId.make("woken"),
+            ordinal: 2,
+            status: "running" as const,
+            completedAt: null,
+          };
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("woken"),
+                type: "run.created",
+                threadId,
+                runId: woken.id,
+                occurredAt: at(50 * MINUTE_MS),
+                payload: woken,
+              },
+            ],
+          });
+        }
+        yield* TestClock.adjust(15 * MINUTE_MS);
+      }).pipe(
+        Effect.provide(
+          makeIdleCompactionRuntime({
+            settings: { idleCompaction: "onReturn" },
+            tasks: new Map([
+              [taskId, check],
+              ...("plain" in test
+                ? [
+                    [
+                      plainId,
+                      {
+                        ...always,
+                        id: plainId,
+                        nextRunAt: DateTime.formatIso(at(30 * MINUTE_MS)),
+                      },
+                    ] as const,
+                  ]
+                : []),
+            ]),
+            onDispatch: (commandId) => {
+              dispatched.push(commandId);
+            },
+          }),
+        ),
+      );
+      expect(dispatched).toEqual(test.compacts ? [`server:idle-compact:${threadId}:${runId}`] : []);
     }),
   );
 

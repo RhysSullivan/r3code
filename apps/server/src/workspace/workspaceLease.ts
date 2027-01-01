@@ -3,11 +3,8 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Quiescence from "@t3tools/shared/Quiescence";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import type * as FileSystem from "effect/FileSystem";
-import type * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 
 const EXCLUSIVE = Number.MAX_SAFE_INTEGER;
@@ -97,10 +94,102 @@ const makeKeyedLease = () => {
     });
 };
 
+/**
+ * A folder's turn starts and Git changes. Holders of one kind share the folder, holders of
+ * different kinds wait for each other, and `alone` shares it with nobody.
+ */
+type FolderUse = "turn-start" | "local" | "alone";
+interface FolderWaiter {
+  readonly use: FolderUse;
+  readonly admitted: Deferred.Deferred<void>;
+}
+
+interface FolderInUse {
+  use: FolderUse;
+  holders: number;
+  readonly waiting: Array<FolderWaiter>;
+}
+
+const makeFolderUses = () => {
+  const folders = new Map<string, FolderInUse>();
+  // Counts all of them before it wakes the first: a woken fiber runs at once, and can leave the
+  // folder again before the next one is woken.
+  const admit = (folder: FolderInUse, waiters: ReadonlyArray<FolderWaiter>) => {
+    for (const waiter of waiters) {
+      folder.waiting.splice(folder.waiting.indexOf(waiter), 1);
+      folder.holders++;
+    }
+    for (const waiter of waiters) Deferred.doneUnsafe(waiter.admitted, Effect.void);
+  };
+  const release = (cwd: string) => {
+    const folder = folders.get(cwd);
+    if (folder === undefined || --folder.holders > 0) return;
+    const next = folder.waiting[0];
+    if (next === undefined) {
+      folders.delete(cwd);
+      return;
+    }
+    folder.use = next.use;
+    admit(
+      folder,
+      next.use === "alone" ? [next] : folder.waiting.filter((waiter) => waiter.use === next.use),
+    );
+  };
+  const leave = (cwd: string, folder: FolderInUse, waiter: FolderWaiter) => {
+    const index = folder.waiting.indexOf(waiter);
+    // Admitted in the moment it was interrupted: nobody else would let the folder go.
+    if (index < 0) return release(cwd);
+    folder.waiting.splice(index, 1);
+    if (folder.use !== "turn-start") return;
+    // Starts that waited only behind this one join those that run.
+    const other = folder.waiting.findIndex((queued) => queued.use !== "turn-start");
+    admit(folder, folder.waiting.slice(0, other < 0 ? undefined : other));
+  };
+  /** Enters now, or gives the place to wait in. */
+  const enter = (cwd: string, use: FolderUse) => {
+    const folder = folders.get(cwd);
+    if (folder === undefined) {
+      folders.set(cwd, { use, holders: 1, waiting: [] });
+      return undefined;
+    }
+    // `local` work holds the folder while it waits for the checkout lease, which other `local`
+    // work can own: it joins past any waiter, or the two would wait for each other. A turn start
+    // waits behind other work, or a busy project would never let a branch switch in.
+    if (
+      folder.use === use &&
+      (use === "local" || (use === "turn-start" && folder.waiting.length === 0))
+    ) {
+      folder.holders++;
+      return undefined;
+    }
+    const waiter: FolderWaiter = { use, admitted: Deferred.makeUnsafe<void>() };
+    folder.waiting.push(waiter);
+    return { folder, waiter };
+  };
+  // Only the wait and the work can be interrupted. An interruption between entering and the
+  // finalizer would leave the folder held for good.
+  return <A, E, R>(
+    cwd: string,
+    use: FolderUse,
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> =>
+    Effect.uninterruptibleMask((restore) =>
+      Effect.suspend(() => {
+        const place = enter(cwd, use);
+        const work = restore(effect).pipe(Effect.ensuring(Effect.sync(() => release(cwd))));
+        if (place === undefined) return work;
+        return restore(Deferred.await(place.waiter.admitted)).pipe(
+          Effect.onInterrupt(() => Effect.sync(() => leave(cwd, place.folder, place.waiter))),
+          Effect.andThen(work),
+        );
+      }),
+    );
+};
+
 const workspaceLease = makeKeyedLease();
 const checkoutLease = makeKeyedLease();
 const terminalLease = makeKeyedLease();
-const turnStartLease = makeKeyedLease();
+const folderUse = makeFolderUses();
 
 /** Exclusive over the folder: for work that removes, recreates or rewrites it. */
 export const withWorkspaceLease = <A, E, R>(
@@ -114,25 +203,28 @@ const withSharedWorkspaceLease = <A, E, R>(
   effect: Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E, R> => workspaceLease(cwd, 1, effect);
 
-// Aliases can name the same non-reentrant lease, and projects can list checkouts in opposite orders.
-export const withTurnStartLeases = <A, E, R>(
+/**
+ * For threads that work in a project's own checkouts. Their starts never recreate one, so they do
+ * not wait for each other: in a busy project the exclusive lease made every message wait for all
+ * the starts before it.
+ */
+export const withSharedTurnStartLeases = <A, E, R>(
   roots: ReadonlyArray<string>,
   effect: Effect.Effect<A, E, R>,
-): Effect.Effect<A, E, R> => {
-  if (roots.length === 1) return withTurnStartLease(roots[0]!, effect);
-  return Effect.forEach(roots, (root) => withCanonicalKey(root, Effect.succeed), {
+): Effect.Effect<A, E, R> =>
+  // Aliases can name the same non-reentrant lease, and projects can list checkouts in opposite orders.
+  Effect.forEach(roots, (root) => withCanonicalKey(root, Effect.succeed), {
     concurrency: 8,
   }).pipe(
     Effect.flatMap((keys) =>
       [...new Set(keys)]
         .sort()
         .reduceRight(
-          (next, key) => withSharedWorkspaceLease(key, turnStartLease(key, EXCLUSIVE, next)),
+          (next, key) => withSharedWorkspaceLease(key, folderUse(key, "turn-start", next)),
           effect,
         ),
     ),
   );
-};
 
 // Turn startup can recreate the checkout. Keep it apart from terminal startup
 // and local Git changes, but let it overlap publishing an already prepared branch.
@@ -140,9 +232,7 @@ export const withTurnStartLease = <A, E, R>(
   cwd: string,
   effect: Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E, R> =>
-  withCanonicalKey(cwd, (key) =>
-    withSharedWorkspaceLease(key, turnStartLease(key, EXCLUSIVE, effect)),
-  );
+  withCanonicalKey(cwd, (key) => withSharedWorkspaceLease(key, folderUse(key, "alone", effect)));
 
 export type WithLocalChanges = <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
 
@@ -157,7 +247,7 @@ export const withGitActionLease = <A, E, R>(
       checkoutLease(
         key,
         EXCLUSIVE,
-        run((effect) => turnStartLease(key, 1, effect)),
+        run((effect) => folderUse(key, "local", effect)),
       ),
     ),
   );
@@ -169,7 +259,7 @@ export const withGitCheckoutLease = <A, E, R>(
   effect: Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E, R> =>
   withCanonicalKey(cwd, (key) =>
-    withSharedWorkspaceLease(key, turnStartLease(key, 1, checkoutLease(key, EXCLUSIVE, effect))),
+    withSharedWorkspaceLease(key, folderUse(key, "local", checkoutLease(key, EXCLUSIVE, effect))),
   );
 
 // Terminal startup can recreate a removed worktree, so opens on one path exclude
@@ -179,101 +269,5 @@ export const withTerminalLease = <A, E, R>(
   effect: Effect.Effect<A, E, R>,
 ): Effect.Effect<A, E, R> =>
   withCanonicalKey(cwd, (key) =>
-    terminalLease(key, EXCLUSIVE, withSharedWorkspaceLease(key, turnStartLease(key, 1, effect))),
+    terminalLease(key, EXCLUSIVE, withSharedWorkspaceLease(key, folderUse(key, "local", effect))),
   );
-
-// A restore rewrites files under its directory, so it must exclude provider
-// startup in any overlapping workspace: symlink aliases, parents, and children.
-// Kept apart from withWorkspaceLease because that lease is non-reentrant and
-// restores call Git work that leases the project root.
-interface Reservation {
-  readonly cwd: string;
-  readonly kind: "restore" | "turn-start";
-}
-
-const reservations = new Set<Reservation>();
-let reservationReleased = Deferred.makeUnsafe<void>();
-
-// path.relative folds win32 drive-letter case and treats a POSIX backslash as
-// part of a name, unlike a raw prefix check.
-const contains = (path: Path.Path, parent: string, child: string) => {
-  const relative = path.relative(parent, child);
-  return (
-    relative === "" ||
-    (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`))
-  );
-};
-
-const conflicts = (path: Path.Path, a: Reservation, b: Reservation) =>
-  (a.kind === "restore" || b.kind === "restore") &&
-  (contains(path, a.cwd, b.cwd) || contains(path, b.cwd, a.cwd));
-
-const reserve = (
-  path: Path.Path,
-  reservation: Reservation,
-  tracker: Quiescence.QuiescenceTracker,
-): Effect.Effect<void> =>
-  Effect.suspend(() => {
-    for (const held of reservations) {
-      if (conflicts(path, held, reservation)) {
-        return tracker
-          .waiting(Deferred.await(reservationReleased))
-          .pipe(Effect.andThen(reserve(path, reservation, tracker)));
-      }
-    }
-    reservations.add(reservation);
-    return Effect.void;
-  });
-
-const release = (reservation: Reservation) =>
-  Effect.sync(() => {
-    if (!reservations.delete(reservation)) return;
-    const released = reservationReleased;
-    reservationReleased = Deferred.makeUnsafe<void>();
-    Deferred.doneUnsafe(released, Effect.void);
-  });
-
-// A worktree removed by storage cleanup is recreated inside the reserved
-// section, so resolve its nearest existing ancestor: a symlink alias above it
-// must still canonicalize the same on both sides. Walks at most the path depth.
-const canonicalize = (
-  fileSystem: FileSystem.FileSystem,
-  path: Path.Path,
-  target: string,
-): Effect.Effect<string> =>
-  fileSystem.realPath(target).pipe(
-    Effect.catchReason("PlatformError", "NotFound", () => {
-      const parent = path.dirname(target);
-      return parent === target
-        ? Effect.succeed(target)
-        : canonicalize(fileSystem, path, parent).pipe(
-            Effect.map((resolved) => path.join(resolved, path.basename(target))),
-          );
-    }),
-    Effect.orElseSucceed(() => target),
-  );
-
-const withReservation =
-  (kind: Reservation["kind"]) =>
-  <A, E, R>(
-    fileSystem: FileSystem.FileSystem,
-    path: Path.Path,
-    cwd: string,
-    effect: Effect.Effect<A, E, R>,
-  ): Effect.Effect<A, E, R> =>
-    canonicalize(fileSystem, path, cwd).pipe(
-      Effect.flatMap((canonical) => {
-        const reservation: Reservation = { cwd: canonical, kind };
-        return Quiescence.Quiescence.pipe(
-          Effect.flatMap((tracker) => reserve(path, reservation, tracker)),
-          Effect.andThen(effect),
-          Effect.ensuring(release(reservation)),
-        );
-      }),
-    );
-
-/** Exclusive over every overlapping workspace while checkpoint files are restored. */
-export const withCheckpointRestoreReservation = withReservation("restore");
-
-/** Waits out overlapping restores; turn startups never wait on each other. */
-export const withTurnStartReservation = withReservation("turn-start");

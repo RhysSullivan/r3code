@@ -21,7 +21,7 @@ import * as TestConsole from "effect/testing/TestConsole";
 import * as Command from "effect/cli/Command";
 import { vi } from "vite-plus/test";
 
-import type { McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
+import { AcpMcpBridgeError, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
 import {
   makePersistedServerRuntimeState,
   persistServerRuntimeState,
@@ -351,7 +351,7 @@ it.effect("list shows that a thread is waiting for an answer, not only that it i
   ),
 );
 
-it.effect("send answers the question a thread waits on instead of queuing behind it", () =>
+it.effect("send never answers the question a thread waits on", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -365,7 +365,6 @@ it.effect("send answers the question a thread waits on instead of queuing behind
     });
     const calls: Array<{ readonly tool: string; readonly args: unknown }> = [];
     let requestIds = ["request-1"];
-    let questions: ReadonlyArray<Record<string, unknown>> = [];
     const withSession = provideToolSession((tool, args) => {
       calls.push({ tool, args });
       if (tool === "t3_thread_send") {
@@ -380,15 +379,9 @@ it.effect("send answers the question a thread waits on instead of queuing behind
         });
       }
       if (tool !== "t3_pending_request") return Effect.die(`unexpected ${tool} call`);
-      const action = (args as { readonly action: string }).action;
-      return Effect.succeed({
-        structuredContent:
-          action === "list"
-            ? { requestIds }
-            : action === "read"
-              ? { requestId: "request-1", questions }
-              : { sequence: 7 },
-      });
+      // Reading or answering the question would be a failure of this command.
+      assert.deepStrictEqual(args, { action: "list", threadId });
+      return Effect.succeed({ structuredContent: { requestIds } });
     });
     const send = (message: string, ...flags: ReadonlyArray<string>) =>
       Command.runWith(threadCommand, { version: "0.0.0" })([
@@ -399,76 +392,18 @@ it.effect("send answers the question a thread waits on instead of queuing behind
         baseDir,
         ...flags,
       ]).pipe(withSession);
-    const fixed = {
-      id: "color",
-      allowCustomAnswer: false,
-      options: [
-        { label: "Blue", value: "blue" },
-        { label: '" blue "', value: " blue " },
-      ],
-    };
-    for (const { question, message, answer } of [
-      { question: { id: "color", options: [] }, message: " blue ", answer: " blue " },
-      { question: fixed, message: "Blue", answer: "blue" },
-      { question: { ...fixed, allowCustomAnswer: true }, message: "Blue", answer: "blue" },
-      // Provider values that differ only in whitespace stay distinct.
-      { question: fixed, message: " blue ", answer: " blue " },
-      { question: { ...fixed, multiSelect: true }, message: "blue", answer: ["blue"] },
-      {
-        question: { ...fixed, multiSelect: true, allowCustomAnswer: true },
-        message: "Blue",
-        answer: ["blue"],
-      },
-    ]) {
-      questions = [question];
-      yield* send(message);
-      assert.deepStrictEqual(calls.at(-1)?.args, {
-        action: "respond",
-        threadId,
-        requestId: "request-1",
-        answers: { color: answer },
-      });
-    }
-    assert.strictEqual((yield* TestConsole.logLines).at(-1), "Answered.");
+    yield* send("blue");
+    assert.deepStrictEqual(calls.at(-1), {
+      tool: "t3_thread_send",
+      args: { threadId, message: "blue", mode: "queue" },
+    });
+    assert.strictEqual((yield* TestConsole.logLines).at(-1), "Queued.");
+    assert.match(String((yield* TestConsole.errorLines).at(-1)), /does not answer it/);
 
-    const unanswered = `Thread ${threadId} is waiting on a question this message does not answer. Answer it in T3 Code.`;
-    for (const { pending, message, detail } of [
-      {
-        pending: [
-          { id: "color", options: [] },
-          { id: "size", options: [] },
-        ],
-        message: "blue",
-        detail: `Thread ${threadId} is waiting on 2 questions. Answer them in T3 Code.`,
-      },
-      { pending: [fixed], message: "red", detail: unanswered },
-      { pending: [fixed], message: "blue ", detail: unanswered },
-      {
-        pending: [{ ...fixed, multiSelect: true, minSelections: 2 }],
-        message: "blue",
-        detail: unanswered,
-      },
-      {
-        pending: [{ ...fixed, multiSelect: true, minSelections: 2, allowCustomAnswer: true }],
-        message: "blue",
-        detail: unanswered,
-      },
-    ]) {
-      questions = pending;
-      const error = yield* Effect.flip(send(message));
-      assert.strictEqual(error.message, detail);
-      assert.deepStrictEqual(calls.at(-1)?.args, {
-        action: "read",
-        threadId,
-        requestId: "request-1",
-      });
-    }
-
-    // An answer would continue the session --fresh asks to leave.
-    questions = [{ id: "color", options: [] }];
+    const sent = calls.length;
     const refused = yield* Effect.flip(send("blue", "--fresh"));
     assert.match(refused.message, /waiting on a question.*--fresh/);
-    assert.deepStrictEqual(calls.at(-1)?.args, { action: "list", threadId });
+    assert.strictEqual(calls.length, sent + 1);
 
     requestIds = [];
     yield* send("Start over", "--fresh");
@@ -925,6 +860,9 @@ it.effect("start --local asks for the project folder and rejects worktree flags"
     });
     const projectId = ProjectId.make("sample");
     const strategies: Array<unknown> = [];
+    const listedUnder: Array<unknown> = [];
+    let env: NodeJS.ProcessEnv = {};
+    let older = false;
     const start = (...flags: ReadonlyArray<string>) =>
       Command.runWith(threadCommand, { version: "0.0.0" })([
         "start",
@@ -945,8 +883,21 @@ it.effect("start --local asks for the project folder and rejects worktree flags"
           }
           if (tool !== "t3_thread_launch") return Effect.die(`unexpected ${tool} call`);
           strategies.push(args.workspaceStrategy);
+          listedUnder.push(args.listUnder);
+          if (older && args.listUnder !== undefined) {
+            return Effect.fail(
+              new AcpMcpBridgeError({
+                message: "refused",
+                rpcError: {
+                  code: -32602,
+                  message: `Invalid parameters for tool 't3_thread_launch': Unknown argument "listUnder". Accepted arguments: title.`,
+                },
+              }),
+            );
+          }
           return Effect.succeed({ structuredContent: { threadId, projectId, runId } });
         }),
+        Effect.provideService(HostProcess.Environment, env),
       );
 
     yield* start();
@@ -967,6 +918,27 @@ it.effect("start --local asks for the project folder and rejects worktree flags"
       assert.strictEqual(error.message, "--local can't be combined with --worktree or --branch.");
     }
     assert.deepStrictEqual(strategies, launched);
+
+    // For the thread whose agent runs it, unless the script says for whom, here or elsewhere.
+    env = { T3CODE_THREAD_ID: "thread:own" };
+    listedUnder.length = 0;
+    yield* start("--for", "environment-1/thread:a/b");
+    env = { T3CODE_THREAD_ID: "thread:own/with-slash" };
+    yield* start();
+    yield* start("--for", "thread:chat");
+    env = {};
+    yield* start();
+    assert.deepStrictEqual(listedUnder, [
+      { environmentId: "environment-1", threadId: "thread:a/b" },
+      { threadId: "thread:own/with-slash" },
+      { threadId: "thread:chat" },
+      undefined,
+    ]);
+    // A server that doesn't know it yet starts the work all the same.
+    older = true;
+    listedUnder.length = 0;
+    yield* start("--for", "thread:chat");
+    assert.deepStrictEqual(listedUnder, [{ threadId: "thread:chat" }, undefined]);
   }).pipe(
     Effect.scoped,
     Effect.provide(

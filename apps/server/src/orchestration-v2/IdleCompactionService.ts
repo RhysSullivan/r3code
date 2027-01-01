@@ -1,5 +1,10 @@
-import { CommandId, MessageId, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
-import { IDLE_COMPACTION_TEXT } from "@t3tools/contracts/orchestrationV2";
+import {
+  CommandId,
+  type MessageId,
+  type RunId,
+  type ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import { IDLE_COMPACTION_TEXT, idleCompactionMessageId } from "@t3tools/contracts/orchestrationV2";
 import { type ScheduledTask, scheduledTaskThreadMode } from "@t3tools/contracts/scheduledTask";
 import {
   resolveIdleCompaction,
@@ -9,6 +14,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FiberMap from "effect/FiberMap";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 
@@ -16,10 +22,15 @@ import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { BackgroundCompactions } from "./BackgroundCompactionService.ts";
-import { idleCompactionWindow } from "./IdleCompaction.ts";
+import { idleCompactionModeFor, idleCompactionWindow } from "./IdleCompaction.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+
+/** Claude's longest prompt cache. A thread idle for longer has nothing left to save. */
+const MAX_CACHE_LIFETIME = Duration.hours(1);
+/** A chat the user wrote in this recently is theirs to compact, whatever its checks do. */
+const USER_ACTIVE_MS = Duration.toMillis(Duration.hours(4));
 
 function continuesThread(task: ScheduledTask, threadId: ThreadId): boolean {
   return task.enabled && task.threadId === threadId && scheduledTaskThreadMode(task) === "continue";
@@ -35,7 +46,7 @@ function nextRunInThreadMs(task: ScheduledTask, threadId: ThreadId): number | nu
 /**
  * Sends `/compact` to an idle Claude thread shortly before its prompt cache expires, or right
  * away after a scheduled run when the next task to continue it runs after expiry (Codex's cache
- * never expires). Timers live in memory, so a restart skips compactions still waiting.
+ * never expires). Timers live in memory, so a start sets them again for runs that ended lately.
  */
 export const make = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -44,24 +55,23 @@ export const make = Effect.gen(function* () {
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
   const backgroundCompactions = yield* BackgroundCompactions;
   const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const fileSystem = yield* FileSystem.FileSystem;
 
-  /** When the task behind this message next continues the thread, or null to not compact for it. */
-  const scheduledContinuation = Effect.fn("IdleCompactionService.scheduledContinuation")(function* (
-    threadId: ThreadId,
-    userMessageId: MessageId,
-  ) {
-    const message = (yield* projections.getMessagesById(threadId, [userMessageId])).get(
-      userMessageId,
-    );
-    if (message?.scheduledTaskId === undefined) return null;
-    const task = yield* scheduledTasks.findSettled(message.scheduledTaskId);
-    // A one-time task can already be gone when its turn completes.
-    if (task === null) return { nextRunMs: null };
-    if (!continuesThread(task, threadId)) return null;
-    const nextRunMs = nextRunInThreadMs(task, threadId);
-    // Only a one-time task is finished without a next run; a webhook can fire again at any time.
-    return nextRunMs === null && task.schedule.type !== "once" ? null : { nextRunMs };
-  });
+  /** Whether the task behind this message continues the thread on a known schedule. */
+  const isScheduledContinuation = Effect.fn("IdleCompactionService.isScheduledContinuation")(
+    function* (threadId: ThreadId, userMessageId: MessageId) {
+      const message = (yield* projections.getMessagesById(threadId, [userMessageId])).get(
+        userMessageId,
+      );
+      if (message?.scheduledTaskId === undefined) return false;
+      const task = yield* scheduledTasks.findSettled(message.scheduledTaskId);
+      // A one-time task can already be gone when its turn completes.
+      if (task === null) return true;
+      if (!continuesThread(task, threadId)) return false;
+      // Only a one-time task is finished without a next run; a webhook can fire again at any time.
+      return nextRunInThreadMs(task, threadId) !== null || task.schedule.type === "once";
+    },
+  );
 
   const compactWhenDue = Effect.fn("IdleCompactionService.compactWhenDue")(
     function* (
@@ -80,7 +90,10 @@ export const make = Effect.gen(function* () {
         const claudeInstance = Object.hasOwn(current.providerInstances, thread.providerInstanceId)
           ? current.providerInstances[thread.providerInstanceId]?.driver === "claudeAgent"
           : thread.providerInstanceId === "claudeAgent";
-        const mode = resolveIdleCompaction(current, thread.providerInstanceId);
+        const mode = idleCompactionModeFor(
+          thread,
+          resolveIdleCompaction(current, thread.providerInstanceId),
+        );
         if (
           !claudeInstance ||
           mode === "off" ||
@@ -91,10 +104,9 @@ export const make = Effect.gen(function* () {
           )
         )
           return;
-        const scheduled = run.freshContext
-          ? null
-          : yield* scheduledContinuation(threadId, run.userMessageId);
-        if (mode !== "beforeCacheExpires" && scheduled === null) return;
+        const scheduled =
+          !run.freshContext && (yield* isScheduledContinuation(threadId, run.userMessageId));
+        if (mode !== "beforeCacheExpires" && !scheduled) return;
         const activeProviderThreadIds =
           thread.activeProviderThreadId === null ? [] : [thread.activeProviderThreadId];
         const records = yield* projections.getThreadRecords(
@@ -124,10 +136,13 @@ export const make = Effect.gen(function* () {
             contextTransferStatuses: ["pending"],
           },
         );
-        const recordsMode = resolveIdleCompaction(current, records.thread.providerInstanceId);
+        const recordsMode = idleCompactionModeFor(
+          records.thread,
+          resolveIdleCompaction(current, records.thread.providerInstanceId),
+        );
         if (
           recordsMode === "off" ||
-          (recordsMode !== "beforeCacheExpires" && scheduled === null) ||
+          (recordsMode !== "beforeCacheExpires" && !scheduled) ||
           !resolveProjectProviderInstanceEnabled(
             current,
             records.thread.projectId,
@@ -149,19 +164,28 @@ export const make = Effect.gen(function* () {
         const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
         const window = idleCompactionWindow(records, nowMs);
         if (window?.runId !== run.id) return;
-        // The next scheduled run would miss the cache, so compact while it is warm, unless
+        // When the next scheduled run would miss the cache, compact while it is warm, unless
         // this run's own native background work is still running.
-        let compactNow =
-          scheduled !== null &&
-          (scheduled.nextRunMs === null || scheduled.nextRunMs > window.endMs) &&
-          !window.hasNativeBackgroundWork;
-        if (compactNow) {
+        let compactNow = false;
+        let compactBeforeExpiry = recordsMode === "beforeCacheExpires";
+        if (scheduled && !window.hasNativeBackgroundWork) {
           // Another task may still reuse the warm cache, or be the only one left to continue.
           const { tasks } = yield* scheduledTasks.list();
-          const nextRuns = tasks.flatMap((task) => nextRunInThreadMs(task, threadId) ?? []);
-          compactNow = nextRuns.length > 0 && nextRuns.every((runMs) => runMs > window.endMs);
+          const upcoming = tasks.filter((task) => nextRunInThreadMs(task, threadId) !== null);
+          const warm = upcoming.filter(
+            (task) => nextRunInThreadMs(task, threadId)! <= window.endMs,
+          );
+          compactNow = upcoming.length > 0 && warm.length === 0;
+          // Most checks wake nobody. One that does starts a run, which ends this wait.
+          if (!compactBeforeExpiry && warm.length > 0 && warm.every((task) => task.gateScript)) {
+            const writtenAt = (yield* projections.getThreadShell(threadId))
+              ?.latestUserAuthoredMessageAt;
+            compactBeforeExpiry =
+              writtenAt == null ||
+              window.startMs - DateTime.toEpochMillis(writtenAt) > USER_ACTIVE_MS;
+          }
         }
-        if (!compactNow && recordsMode !== "beforeCacheExpires") return;
+        if (!compactNow && !compactBeforeExpiry) return;
         if (!compactNow && nowMs < window.startMs) {
           yield* Effect.sleep(Duration.millis(window.startMs - nowMs));
           continue;
@@ -199,11 +223,18 @@ export const make = Effect.gen(function* () {
           )
             return;
         }
+        // Starting a turn would recreate a worktree that was cleaned up, and nothing would remove it.
+        const { worktreePath } = records.thread;
+        if (
+          worktreePath !== null &&
+          !(yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => true)))
+        )
+          return;
         yield* orchestrator.dispatch({
           type: "message.dispatch",
           // One compaction per completed run, even across duplicate events.
           commandId: CommandId.make(`server:idle-compact:${threadId}:${run.id}`),
-          messageId: MessageId.make(`idle-compact:${threadId}:${run.id}`),
+          messageId: idleCompactionMessageId(threadId, run.id),
           threadId,
           text: IDLE_COMPACTION_TEXT,
           attachments: [],
@@ -229,6 +260,25 @@ export const make = Effect.gen(function* () {
         event.type === "run.updated" && event.payload.status === "completed"
           ? FiberMap.run(timers, event.threadId, compactWhenDue(event.threadId, event.payload))
           : Effect.void,
+      ),
+    );
+    // Subscribed first, so a run that ends meanwhile is not missed and keeps its own timer.
+    yield* forkParked(
+      Effect.gen(function* () {
+        // First the server goes on with what the restart cut off, which gives those threads new runs.
+        yield* Effect.sleep("1 minute");
+        const since = DateTime.subtractDuration(yield* DateTime.now, MAX_CACHE_LIFETIME);
+        for (const { threadId, ...run } of yield* projections.listThreadsIdleSince(since)) {
+          yield* FiberMap.run(timers, threadId, compactWhenDue(threadId, run), {
+            onlyIfMissing: true,
+          });
+          // Hundreds of threads can be idle, and each reads its records.
+          yield* Effect.sleep("100 millis");
+        }
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("idle compactions from before the start skipped", { cause }),
+        ),
       ),
     );
   });

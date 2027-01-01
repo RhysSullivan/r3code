@@ -1,3 +1,4 @@
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { expect, it } from "@effect/vitest";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
@@ -76,6 +77,11 @@ import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
+import * as AgentGroupStore from "../agentGroups/AgentGroupStore.ts";
+import * as AgentMessageSearch from "../agentGroups/AgentMessageSearch.ts";
+import * as TopicProjectStore from "../topicProjects/TopicProjectStore.ts";
+import * as GroupHandlers from "./toolkits/group/handlers.ts";
+import { GroupToolkit } from "./toolkits/group/tools.ts";
 import * as FeedbackHandlers from "./toolkits/feedback/handlers.ts";
 import { FeedbackToolkit } from "./toolkits/feedback/tools.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
@@ -83,6 +89,7 @@ import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
+import * as PeerMessagesTestkit from "../peer/PeerMessages.testkit.ts";
 
 const environmentId = EnvironmentId.make("environment-mcp-test");
 const environmentDescriptor = descriptorOf(environmentId, "MCP HTTP server test");
@@ -1657,7 +1664,7 @@ it.effect("gives outside clients an upload URL on the origin their request reach
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("offers agent feedback tools only while the setting is on, to every client", () =>
+it.effect("offers agent feedback and group chat tools only while their settings are on", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const registryContext = yield* Layer.build(layerSessionRegistry);
@@ -1668,6 +1675,12 @@ it.effect("offers agent feedback tools only while the setting is on, to every cl
         capabilities: new Set(["orchestration"]),
       });
       const agentToken = agentIssued.config.authorizationHeader.slice("Bearer ".length);
+      const captainIssued = yield* registry.issue({
+        threadId: ThreadId.make("thread-captain"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        capabilities: new Set(["orchestration", "captain"]),
+      });
+      const captainToken = captainIssued.config.authorizationHeader.slice("Bearer ".length);
       // Any OAuth client can register under the label `t3 feedback` signs in with.
       const cliScope: McpInvocationContext.McpInvocationScope = {
         environmentId,
@@ -1682,10 +1695,25 @@ it.effect("offers agent feedback tools only while the setting is on, to every cl
       const serverLayer = McpHttpServer.layerMcpTransport(
         Layer.mergeAll(
           McpHttpServer.toolkitRegistration(FeedbackToolkit, FeedbackHandlers.layer),
+          McpHttpServer.toolkitRegistration(GroupToolkit, GroupHandlers.layer),
           McpHttpServer.layerToolSearch,
         ),
       ).pipe(
         Layer.provide(Layer.succeedContext(settingsContext)),
+        Layer.provide(
+          Layer.mergeAll(
+            PeerMessagesTestkit.layerWithoutLinks,
+            AgentGroupStore.layer,
+            AgentMessageSearch.layer,
+            TopicProjectStore.layer,
+          ).pipe(
+            Layer.provideMerge(NodeCrypto.layer),
+            Layer.provide(SqlitePersistence.layerMemory),
+            Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-groups-" })),
+            Layer.provide(Layer.succeedContext(settingsContext)),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
         Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
         Layer.provide(
           Layer.succeed(
@@ -1782,6 +1810,14 @@ it.effect("offers agent feedback tools only while the setting is on, to every cl
           error: { code: -32602, message: "Tool 't3_feedback' not found" },
         });
       }
+
+      yield* settings.updateSettings({ agentGroupsEnabled: true });
+      const groupTools = Object.keys(GroupToolkit.tools).toSorted();
+      for (const token of [agentToken, captainToken]) {
+        expect((yield* listed(token))?.toSorted()).toEqual(groupTools);
+      }
+      // Who may read a group depends on the thread that asks, and a client outside has none.
+      expect(yield* listed("cliToken")).toEqual([]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -2176,12 +2212,17 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
           .issue({
             threadId: ThreadId.make(`thread-${name}`),
             providerInstanceId: ProviderInstanceId.make("copilot"),
-            capabilities: new Set(["orchestration", "device"]),
+            capabilities: new Set([
+              "orchestration",
+              "device",
+              ...(name === "captainToken" ? (["captain"] as const) : []),
+            ]),
           })
           .pipe(Effect.map((issued) => issued.config.authorizationHeader.slice("Bearer ".length)));
       const deferringToken = yield* issueFor("deferringToken");
       const proxyToken = yield* issueFor("proxyToken");
       const otherToken = yield* issueFor("otherToken");
+      const captainToken = yield* issueFor("captainToken");
       const tool = (name: string, description: string) =>
         Tool.make(name, {
           description,
@@ -2216,6 +2257,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         tool("delegate_task", "Delegates a task."),
         tool("preview_open", "Opens a browser preview."),
         tool("schedule_task", "Schedules a task."),
+        tool("t3_claude_project_update", "Updates a Claude Project."),
         oversizedTool,
         smallBudgetTool,
         disabledTool,
@@ -2264,6 +2306,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
               delegate_task: reads,
               preview_open: reads,
               schedule_task: reads,
+              t3_claude_project_update: reads,
               oversized_budget_tool: reads,
               small_budget_tool: reads,
               disabled_secret: reads,
@@ -2367,7 +2410,21 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         "preview_open",
         "schedule_task",
         "small_budget_tool",
+        "t3_claude_project_update",
       ]);
+      // A captain has its own short list whatever its client defers, and calls nothing else.
+      const captain = yield* session(captainToken, "deferred-proxy");
+      const captainsOwn = ["delegate_task", "schedule_task", "t3_claude_project_update"];
+      expect(yield* captain.listed).toEqual(captainsOwn);
+      for (const name of captainsOwn) {
+        expect((yield* captain.call(name, {})).result?.structuredContent).toEqual({ ok: true });
+      }
+      for (const [name, args] of [
+        ["preview_open", {}],
+        ["tool_call", { name: "preview_open", arguments: {} }],
+      ] as const) {
+        expect((yield* captain.call(name, args)).error?.message).toContain("delegate the work");
+      }
       // Unlisted tools stay callable.
       expect((yield* deferring.call("schedule_task", {})).result?.structuredContent).toEqual({
         ok: true,
@@ -2488,6 +2545,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
         "preview_open",
         "schedule_task",
         "small_budget_tool",
+        "t3_claude_project_update",
       ]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),

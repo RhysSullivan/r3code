@@ -62,9 +62,9 @@ import {
   isTemporaryWorktreeBranch,
 } from "@t3tools/shared/git";
 
-import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
@@ -135,6 +135,10 @@ export interface ThreadLaunchInput {
   readonly toolOverrides?: ThreadToolOverrides;
   /** The group a new thread starts in. */
   readonly group?: ThreadGroup;
+  /** Starts a new thread as a captain. */
+  readonly captain?: boolean;
+  /** That captain is a Claude Project's main chat, which Captain mode does not gate. */
+  readonly captainForProject?: boolean;
   readonly workspaceStrategy: ThreadLaunchWorkspaceStrategy;
   readonly initialMessage?: ThreadLaunchInitialMessage;
   readonly importedNativeThread?: {
@@ -153,6 +157,8 @@ export interface ThreadLaunchInput {
   readonly delegatedFrom?: OrchestrationV2DelegatedFrom;
   /** The thread whose agent asked for this launch. */
   readonly launchedFrom?: OrchestrationV2ThreadReference;
+  /** The thread it is started for when `launchedFrom` does not say; null lists it by itself. */
+  readonly startedFor?: OrchestrationV2ThreadReference | null;
   /** The workflow run this thread is an agent step of. */
   readonly workflowRun?: OrchestrationV2WorkflowOrigin;
 }
@@ -306,6 +312,8 @@ export class ThreadLaunchService extends Context.Service<
       input: Pick<ThreadLaunchInput, "projectId" | "workspaceStrategy"> & {
         /** Skips the check when this launch was already accepted, so its retry replays. */
         readonly commandId?: CommandId;
+        /** For an agent, whose thread would otherwise start without the repositories nobody chose. */
+        readonly mustNameRepositories?: boolean;
       },
     ) => Effect.Effect<
       void,
@@ -331,11 +339,12 @@ export class ThreadLaunchService extends Context.Service<
       OrchestrationDispatchCommandError | ManagedProjectFolders.ScratchFolderError
     >;
     /**
-     * The repositories a worktree child gets in a project with several: those of the task folder
-     * at `parentWorktreePath`, else every one, since an agent cannot choose them. Fails when that
-     * leaves none of them.
+     * The repositories a worktree child gets in a project with several: the ones its agent named,
+     * else those of the task folder at `parentWorktreePath`, else the launch's own default. Fails
+     * when that leaves none of them, as it does above the cap.
      */
     readonly childWorktreeRepositories: (input: {
+      readonly repositories?: ReadonlyArray<string> | undefined;
       readonly projectId: ProjectId;
       readonly parentWorktreePath: string | null;
     }) => Effect.Effect<ReadonlyArray<{ readonly path: string }> | undefined, TaskFolderError>;
@@ -343,6 +352,11 @@ export class ThreadLaunchService extends Context.Service<
      * A person's worktree request runs in the folder when the project is a plain folder with no
      * repository to check out; agents keep the not-a-repository error from `checkWorktreeBase`.
      */
+    /**
+     * Whether a worktree launch that names no repositories can start in this project. Past the
+     * default repository cap it cannot, and a scheduled run has nobody to ask which it needs.
+     */
+    readonly startsWithoutNamedRepositories: (projectId: ProjectId) => Effect.Effect<boolean>;
     readonly resolveClientWorkspaceStrategy: (
       input: Pick<OrchestrationV2ThreadLaunchInput, "projectId" | "workspaceStrategy"> &
         Partial<
@@ -388,7 +402,7 @@ const make = Effect.gen(function* () {
   const cloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
   const terminals = yield* TerminalManager.TerminalManager;
   const git = yield* GitWorkflow.GitWorkflowService;
-  const checkpointStore = yield* CheckpointStore.CheckpointStore;
+  const vcsDrivers = yield* VcsDriverRegistry.VcsDriverRegistry;
   const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -561,6 +575,8 @@ const make = Effect.gen(function* () {
       projectId: project.id,
       repositories: strategy.repositories,
     });
+    if (input.mustNameRepositories === true)
+      yield* TaskFolders.requireSomeRepository(taskPlan, strategy.repositories === undefined);
     // Each repository of a plain project folder starts from its own default branch.
     if (taskPlan !== null && !taskPlan.projectIsRepository) return;
     const { baseRef, branch } = strategy;
@@ -585,7 +601,7 @@ const make = Effect.gen(function* () {
     );
     if (repositoryRoot === null) {
       // The registry reports a repository Git cannot read as none; ask Git whether it is one.
-      const unusable = yield* checkpointStore.isGitRepository(cwd).pipe(Effect.flip, Effect.option);
+      const unusable = yield* vcsDrivers.isGitRepository(cwd).pipe(Effect.flip, Effect.option);
       const attributes = { projectId: project.id, projectTitle: project.title, workspaceRoot: cwd };
       return yield* Option.isSome(unusable)
         ? new ThreadLaunchRepositoryUnusableError({ ...attributes, cause: unusable.value })
@@ -656,7 +672,7 @@ const make = Effect.gen(function* () {
       .pipe(Effect.orElseSucceed(() => Option.none()));
     if (Option.isNone(project)) return false;
     // Unlike `git.repositoryRoot`, this fails on a repository Git cannot read, which is not "no repository".
-    return yield* checkpointStore.isGitRepository(project.value.workspaceRoot).pipe(
+    return yield* vcsDrivers.isGitRepository(project.value.workspaceRoot).pipe(
       Effect.map((isRepository) => !isRepository),
       Effect.orElseSucceed(() => false),
     );
@@ -866,15 +882,22 @@ const make = Effect.gen(function* () {
           : null;
       if (branchName !== null) stopBranchName = Fiber.interrupt(branchName);
       if (input.workspaceStrategy.type === "worktree") {
+        const { repositories } = input.workspaceStrategy;
         const taskPlan = yield* taskFolders
           .plan({
             projectId: project.id,
-            repositories: input.workspaceStrategy.repositories,
-            // Nobody is there to choose repositories for a scheduled run.
-            uncapped: input.initialMessage?.scheduledTaskId !== undefined,
+            repositories,
             discoveredOptional: input.workspaceStrategy.discoveredOptional,
           })
-          .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+          .pipe(
+            // Nobody sees a scheduled run start, so it says why instead of working in an empty folder.
+            Effect.tap((plan) =>
+              input.initialMessage?.scheduledTaskId === undefined
+                ? Effect.void
+                : TaskFolders.requireSomeRepository(plan, repositories === undefined),
+            ),
+            Effect.mapError(mapError(input, "provision-worktree", threadId)),
+          );
         // A plain project folder has no branch of its own to fetch or start from.
         const projectIsRepository = taskPlan === null || taskPlan.projectIsRepository;
         if (runId !== null) {
@@ -1786,12 +1809,16 @@ const make = Effect.gen(function* () {
                 : { reviewPullRequest: input.reviewPullRequest }),
               ...(input.toolOverrides === undefined ? {} : { toolOverrides: input.toolOverrides }),
               ...(input.group === undefined ? {} : { group: input.group }),
+              ...(input.captain === true
+                ? { captain: true, captainForProject: input.captainForProject === true }
+                : {}),
               ...(input.importedNativeThread === undefined
                 ? {}
                 : { importedNativeThread: input.importedNativeThread }),
               ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
               ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
               ...(input.launchedFrom === undefined ? {} : { launchedFrom: input.launchedFrom }),
+              ...(input.startedFor === undefined ? {} : { startedFor: input.startedFor }),
               ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
               createdBy: input.createdBy,
               creationSource: input.creationSource,
@@ -2111,6 +2138,19 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const startsWithoutNamedRepositories: ThreadLaunchService["Service"]["startsWithoutNamedRepositories"] =
+    Effect.fn("ThreadLaunchService.startsWithoutNamedRepositories")(function* (projectId) {
+      // A project that cannot be read now says so when it launches.
+      const plan = yield* taskFolders
+        .plan({ projectId })
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (plan === undefined) return true;
+      return yield* TaskFolders.requireSomeRepository(plan, true).pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      );
+    });
+
   const resolveClientWorkspaceStrategy: ThreadLaunchService["Service"]["resolveClientWorkspaceStrategy"] =
     Effect.fn("ThreadLaunchService.resolveClientWorkspaceStrategy")(function* (input) {
       const strategy = input.workspaceStrategy;
@@ -2150,28 +2190,21 @@ const make = Effect.gen(function* () {
   const childWorktreeRepositories: ThreadLaunchService["Service"]["childWorktreeRepositories"] =
     Effect.fn("ThreadLaunchService.childWorktreeRepositories")(function* (input) {
       const parentFolder =
-        input.parentWorktreePath === null
+        input.repositories !== undefined || input.parentWorktreePath === null
           ? null
           : yield* taskFolders.find(input.parentWorktreePath);
-      if (parentFolder !== null) {
-        const repositories = parentFolder.repositories.map((repository) => ({
-          path: repository.repositoryPath,
-        }));
-        yield* TaskFolders.requireSomeRepository(
-          yield* taskFolders.plan({ projectId: input.projectId, repositories }),
-        );
-        return repositories;
-      }
-      // delegate_task cannot name repositories, so the agent cannot choose them for its child.
-      const plan = yield* taskFolders.plan({ projectId: input.projectId, uncapped: true });
-      yield* TaskFolders.requireSomeRepository(plan);
-      // Past the cap, the launch's own default selection would take none of them. A layout
-      // command picks its own checkouts from an empty selection, so it keeps that.
-      return plan !== null &&
-        !plan.laysOutFolder &&
-        plan.repositories.length > TASK_FOLDER_DEFAULT_REPOSITORIES_MAX
-        ? plan.repositories.map((repository) => ({ path: repository.path }))
-        : undefined;
+      const parents = parentFolder?.repositories ?? [];
+      const repositories =
+        input.repositories?.map((repository) => ({ path: repository })) ??
+        // A folder from before the cap can hold every repository; its children do not copy them all.
+        (parents.length > 0 && parents.length <= TASK_FOLDER_DEFAULT_REPOSITORIES_MAX
+          ? parents.map((repository) => ({ path: repository.repositoryPath }))
+          : undefined);
+      const plan = yield* taskFolders.plan({ projectId: input.projectId, repositories });
+      yield* TaskFolders.requireSomeRepository(plan, repositories === undefined);
+      return repositories === undefined
+        ? undefined
+        : plan?.repositories.map((repository) => ({ path: repository.path }));
     });
 
   const admitChild: ThreadLaunchService["Service"]["admitChild"] = Effect.fn(
@@ -2192,6 +2225,7 @@ const make = Effect.gen(function* () {
     admitChild,
     checkWorktreeBase,
     isNonGitProject,
+    startsWithoutNamedRepositories,
     childWorktreeRepositories,
     resolveClientWorkspaceStrategy,
     retryPreparation,

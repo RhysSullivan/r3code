@@ -9,6 +9,7 @@ import {
   OrchestratorMcpThreadWaitResult,
   type OrchestratorMcpEnvironmentLinksResult,
 } from "@t3tools/contracts/orchestratorMcp";
+import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { PeerLinkError } from "@t3tools/contracts/peerLink";
 import { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import * as Context from "effect/Context";
@@ -26,17 +27,24 @@ import { runtimeModeRank } from "../mcp/delegatedTaskModes.ts";
 import { assertNotLinked } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import {
-  DEFAULT_WAIT_TIMEOUT_MS,
-  MAX_WAIT_TIMEOUT_MS,
+  linkedWaitTimeoutMs,
   readCaller,
   unavailable,
   validateThreadWaitTimeoutMs,
 } from "../mcp/threadAccess.ts";
+import { AttachmentToolkit } from "../mcp/toolkits/attachment/tools.ts";
+import { listedChatFor } from "../orchestration-v2/startedFor.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as PeerAttachments from "./PeerAttachments.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
+import { plainLine } from "../agentGroups/agentGroups.ts";
+import { threadHome } from "./threadHome.ts";
 
 type Scope = McpInvocationContext.McpInvocationScope;
+
+/** How much later than it promised a wait's answer may arrive before it counts as lost. */
+const WAIT_ANSWER_GRACE_MS = 30_000;
 
 /**
  * Runs T3 MCP tools in a linked environment for an agent here. The tool's own
@@ -69,13 +77,20 @@ export class PeerForwarding extends Context.Service<
       environmentId: EnvironmentId,
       input: OrchestratorMcpThreadInterruptInput,
     ) => Effect.Effect<OrchestratorMcpThreadInterruptResult, OrchestratorMcpFailure>;
-    /** `t3_thread_wait` there, bounded like a local wait. */
+    /** Waits for a thread there. Only a follower passes a question cursor. */
     readonly waitForThread: (
       scope: Scope,
       environmentId: EnvironmentId,
       input: OrchestratorMcpThreadWaitInput,
       questionCursor?: string,
     ) => Effect.Effect<OrchestratorMcpThreadWaitResult, OrchestratorMcpFailure>;
+    /**
+     * The environment whose thread the caller works for, itself or through the threads above it,
+     * or nothing when it works for no other environment.
+     */
+    readonly home: (
+      scope: Scope,
+    ) => Effect.Effect<EnvironmentId | undefined, OrchestratorMcpFailure>;
     /** The environments this one links to, as an agent sees them. */
     readonly links: (
       scope: Scope,
@@ -99,6 +114,20 @@ export const notListedHint = (hereLabel: string) =>
   `This machine, ${JSON.stringify(hereLabel)}, is left out: you are already running on it. Any other machine not listed is not linked yet: call t3_environment_link with a hint from the user's words.`;
 
 const isRuntimeMode = Schema.is(RuntimeMode);
+
+/** Tools whose message starts or reaches an agent there, which cannot open a file of this machine. */
+const CARRIES_FILES: ReadonlySet<string> = new Set([
+  "t3_thread_launch",
+  "t3_thread_send",
+  "t3_thread_send_attachments",
+]);
+
+/** Tools that start threads there, now or on a schedule, for the chat of the caller here. */
+const STARTS_THREADS: ReadonlySet<string> = new Set([
+  "schedule_task",
+  "t3_thread_launch",
+  "t3_thread_transfer",
+]);
 
 const linkStorageFailure = (error: PeerLinkError) =>
   new OrchestratorMcpFailure({ code: "orchestration_error", message: error.message });
@@ -130,6 +159,7 @@ const make = Effect.gen(function* () {
   const crypto = yield* Digest.Digest;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const environment = yield* ServerEnvironment.ServerEnvironment;
+  const carryAttachments = yield* PeerAttachments.make;
 
   /**
    * The caller's own limits and thread, which travel with every forwarded call: the peer sees only the
@@ -140,6 +170,17 @@ const make = Effect.gen(function* () {
   const forwardingCaller = (scope: Scope) =>
     readCaller().pipe(
       Effect.tap((caller) => assertNotLinked(caller, "use this environment's links")),
+      Effect.catchIf(
+        ({ code }) => code === "thread_not_found" && scope.thread?.outlivesDeletion === true,
+        () =>
+          threads.getThreadRecords(scope.thread!.threadId, []).pipe(
+            Effect.map(({ thread }) => ({
+              caller: thread,
+              limits: { runtimeMode: thread.runtimeMode, interactionMode: thread.interactionMode },
+            })),
+            Effect.mapError(unavailable),
+          ),
+      ),
       Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
       Effect.provideService(ThreadManagement.ThreadManagementService, threads),
     );
@@ -177,6 +218,26 @@ const make = Effect.gen(function* () {
     });
   });
 
+  const homeOf = (scope: Scope) =>
+    scope.thread === undefined
+      ? Effect.undefined
+      : threadHome(threads, scope.thread.threadId).pipe(Effect.mapError(unavailable));
+
+  const home: PeerForwarding["Service"]["home"] = Effect.fn("PeerForwarding.home")(
+    function* (scope) {
+      const found = yield* homeOf(scope);
+      if (found === undefined || found.environmentId === scope.environmentId) return undefined;
+      const link = yield* links.get(found.environmentId).pipe(Effect.mapError(linkStorageFailure));
+      if (Option.isNone(link)) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: `This thread works for the thread "${plainLine(found.title)}" on another machine and uses the group chats, message search and project there. This machine is not linked to that one, so nothing was done. Tell the agent that started you what you need from them.`,
+        });
+      }
+      return found.environmentId;
+    },
+  );
+
   /** Tool and contract schemas are plain data: they encode and decode without services. */
   const forward = Effect.fn("PeerForwarding.forward")(function* <A>(
     scope: Scope,
@@ -190,16 +251,18 @@ const make = Effect.gen(function* () {
     const { caller, limits } = yield* forwardingCaller(scope);
     const encoded = (yield* Schema.encodeUnknownEffect(parameters as Schema.Encoder<unknown>)(
       params,
-    ).pipe(Effect.mapError(unavailable))) as Record<string, unknown>;
+    ).pipe(
+      Effect.mapError(
+        () =>
+          // oxlint-disable-next-line t3code/require-error-cause -- MCP wire failure with no cause field
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: `These arguments do not fit \`${toolName}\` over a link. The call did not run there.`,
+          }),
+      ),
+    )) as Record<string, unknown>;
     const { environmentId: _target, ...args } = encoded;
     yield* assertWithinLinkAccess(environmentId, args.runtimeMode);
-    // A pending upload lives here, so it cannot go with the call.
-    if (Array.isArray(args.attachments) && args.attachments.length > 0) {
-      return yield* new OrchestratorMcpFailure({
-        code: "invalid_request",
-        message: "A launch in a linked environment cannot carry attachments yet.",
-      });
-    }
     if (typeof args.clientRequestId === "string") {
       args.clientRequestId = yield* scopedRequestId(scope.requestNamespace, args.clientRequestId);
     }
@@ -212,13 +275,90 @@ const make = Effect.gen(function* () {
             threadId: caller.id,
             title: caller.title,
           };
-    return yield* peers.call({
+    const from = yield* homeOf(scope);
+    // Named here, where the workers above the caller are known.
+    const listedChat =
+      caller === undefined || !STARTS_THREADS.has(toolName)
+        ? undefined
+        : yield* listedChatFor((threadId) => threads.getThreadShell(threadId), {
+            threadId: caller.id,
+          }).pipe(Effect.mapError(unavailable));
+    // A thread named without its machine is one of this machine.
+    for (const key of ["listUnder", "under"]) {
+      const reference = args[key];
+      if (typeof reference === "object" && reference !== null) {
+        args[key] = { environmentId: scope.environmentId, ...reference };
+      }
+    }
+    const call = {
       environmentId,
-      tool: toolName,
       questionCursor,
-      arguments: args,
       limits,
       ...(sender === undefined ? {} : { sender }),
+      ...(from?.environmentId === environmentId ? { worksFor: from.threadId } : {}),
+      ...(listedChat === undefined
+        ? {}
+        : {
+            listedChat: {
+              environmentId: listedChat.environmentId ?? scope.environmentId,
+              threadId: listedChat.threadId,
+              title: listedChat.title ?? "",
+            },
+          }),
+    };
+    if (!CARRIES_FILES.has(toolName)) {
+      return yield* peers.call({
+        ...call,
+        tool: toolName,
+        arguments: args,
+        success: success as Schema.Decoder<A>,
+      });
+    }
+    const { message, attachments } = yield* carryAttachments(call, {
+      message: typeof args.message === "string" ? args.message : undefined,
+      attachments: (args.attachments ?? []) as ReadonlyArray<ChatAttachment>,
+      key: typeof args.clientRequestId === "string" ? args.clientRequestId : undefined,
+      callerId: caller?.id,
+    });
+    if (toolName === "t3_thread_send" && attachments.length > 0) {
+      // Only its own tool there takes attachments, and it always picks the mode itself.
+      if (
+        (args.mode !== undefined && args.mode !== "auto") ||
+        args.freshContext === true ||
+        args.outputSchema !== undefined
+      ) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message:
+            "Not sent: the message names an attachment of this machine, and those go to a linked one only with mode `auto`, without `freshContext` and `outputSchema`. Leave them out, or leave the file out.",
+        });
+      }
+      const tool = AttachmentToolkit.tools.t3_thread_send_attachments;
+      const sent = yield* peers.call({
+        ...call,
+        tool: tool.name,
+        arguments: {
+          threadId: args.threadId,
+          message,
+          attachments,
+          ...(args.clientRequestId === undefined ? {} : { clientRequestId: args.clientRequestId }),
+        },
+        success: tool.successSchema,
+      });
+      return {
+        ...sent,
+        // An older peer does not say.
+        delivery: sent.delivery ?? (sent.status === "queued" ? "queued" : "started"),
+      } as A;
+    }
+    return yield* peers.call({
+      ...call,
+      tool: toolName,
+      arguments: {
+        ...args,
+        ...(message === undefined ? {} : { message }),
+        ...(attachments.length === 0 ? {} : { attachments }),
+      },
       success: success as Schema.Decoder<A>,
     });
   });
@@ -252,22 +392,24 @@ const make = Effect.gen(function* () {
     environmentId,
     input,
     questionCursor,
-  ) =>
-    forward<OrchestratorMcpThreadWaitResult>(
+  ) => {
+    const timeoutMs = linkedWaitTimeoutMs(input.timeoutMs, questionCursor);
+    return forward<OrchestratorMcpThreadWaitResult>(
       scope,
       "t3_thread_wait",
       OrchestratorMcpThreadWaitInput,
       OrchestratorMcpThreadWaitResult,
       environmentId,
-      {
-        ...input,
-        timeoutMs: Math.min(
-          MAX_WAIT_TIMEOUT_MS,
-          Math.max(1, input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
-        ),
-      },
+      { ...input, timeoutMs },
       questionCursor,
+    ).pipe(
+      // A route that went dead without closing would otherwise hold the wait for minutes.
+      Effect.timeoutOrElse({
+        duration: timeoutMs + WAIT_ANSWER_GRACE_MS,
+        orElse: () => Effect.fail(PeerMcpClient.PeerTransportFailure.from({ kind: "replyLost" })),
+      }),
     );
+  };
 
   // While a policy turns links off, agents start nothing over them. Tasks already running there
   // keep following through readThread, waitForThread and interruptThread, so they still finish.
@@ -341,6 +483,7 @@ const make = Effect.gen(function* () {
     readThread,
     interruptThread,
     waitForThread,
+    home,
     links: listLinks,
   });
 });

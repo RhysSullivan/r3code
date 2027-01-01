@@ -30,6 +30,7 @@ import { makeLinkedThreadsChangeDetector } from "../pullRequest/linkedThreads.ts
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../serverActivation.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
+import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import { makeNoPullRequestRechecks } from "./noPullRequestRechecks.ts";
 import {
   threadPullRequestKeyOf,
@@ -133,6 +134,7 @@ export const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const workspaceFolders = yield* WorkspaceFolders.WorkspaceFolders;
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
   const pendingBackfill = new Map<ThreadId, number>();
   const noPullRequestRechecks = makeNoPullRequestRechecks();
@@ -165,8 +167,8 @@ export const make = Effect.gen(function* () {
     );
 
   // Tracked repositories checked out in a thread's own worktrees have their own branch, so an
-  // open pull request there is linked like one the thread opened. Shared project checkouts
-  // (cwd === repositoryPath) are skipped because another thread or user can move them at any time.
+  // open pull request there is linked like one the thread opened. A thread without a worktree
+  // reaches shared project checkouts, which another thread or user can move at any time.
   const linkRepositoryPullRequests = Effect.fn(
     "ThreadPullRequestServiceV2.linkRepositoryPullRequests",
   )(function* (
@@ -178,16 +180,17 @@ export const make = Effect.gen(function* () {
     refresh: boolean,
   ) {
     const tracked = project.trackedFolders ?? [];
-    if (tracked.length === 0 || thread.archivedAt !== null) return;
-    const { checkpointScopes } = yield* orchestrator.getThreadRecords(thread.id, [
-      "checkpointScopes",
-    ]);
+    if (tracked.length === 0 || thread.archivedAt !== null || thread.worktreePath === null) return;
+    const { folders } = yield* workspaceFolders.forThread({
+      projectId: project.id,
+      worktreePath: thread.worktreePath,
+    });
     const cwds = new Set(
-      checkpointScopes.flatMap((scope) =>
-        typeof scope.repositoryPath === "string" &&
-        scope.cwd !== scope.repositoryPath &&
-        tracked.some((folder) => folder.path === scope.repositoryPath)
-          ? [scope.cwd]
+      folders.flatMap((folder) =>
+        folder.isGitRepository &&
+        folder.repositoryPath !== undefined &&
+        tracked.some(({ path }) => path === folder.repositoryPath)
+          ? [folder.path]
           : [],
       ),
     );
@@ -198,7 +201,7 @@ export const make = Effect.gen(function* () {
           const branch = yield* git.readNonDefaultBranch(cwd);
           if (branch === null) return;
           // A worktree thread's repositories follow its branch; skip checkouts switched elsewhere.
-          if (thread.worktreePath !== null && branch !== thread.branch) return;
+          if (branch !== thread.branch) return;
           const detected = yield* git.branchPullRequest(
             { cwd, branch },
             { refresh, confirmTerminal: false },

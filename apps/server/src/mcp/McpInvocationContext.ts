@@ -19,6 +19,8 @@ import * as Fiber from "effect/Fiber";
 import type { McpToolExposureMode } from "@t3tools/provider-core/server/mcpSession";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
 
+import type { ScriptRun } from "../scheduledTasks/ScriptChecks.ts";
+
 const ALL_MCP_CAPABILITIES = [
   "preview",
   "orchestration",
@@ -27,6 +29,7 @@ const ALL_MCP_CAPABILITIES = [
   "pull-requests",
   "issues",
   "background-wait",
+  "captain",
 ] as const;
 export type McpCapability = (typeof ALL_MCP_CAPABILITIES)[number];
 
@@ -36,6 +39,8 @@ export interface McpThreadCaller {
   readonly providerInstanceId: ProviderInstanceId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
+  /** T3 Code itself follows a task the thread started elsewhere, also once the thread is deleted. */
+  readonly outlivesDeletion?: true;
 }
 
 /** The MCP client name the `t3` CLI connects with. */
@@ -59,6 +64,10 @@ export interface McpClientCaller {
   readonly narrowedTo?: ClientModes | undefined;
   /** A linked environment's thread this request is made for (`T3-Sender-Thread`). */
   readonly senderThread?: OrchestrationV2LinkedSender | undefined;
+  /** The thread here that `senderThread` works for (`T3-Works-For`). */
+  readonly worksFor?: ThreadId | undefined;
+  /** The chat in the thread lists that `senderThread` belongs to (`T3-Listed-Chat`). */
+  readonly listedChat?: OrchestrationV2LinkedSender | undefined;
   /** An outside client's thread links go through this hosted app, as Copy thread's do. */
   readonly hostedAppUrl?: string | undefined;
 }
@@ -90,6 +99,19 @@ export const KEEP_LINK_EXPIRY_HEADER = "t3-keep-link-expiry";
  * it. Read only from a linked client.
  */
 export const SENDER_THREAD_HEADER = "t3-sender-thread";
+
+/**
+ * `T3-Works-For: <URI-encoded thread id>`: the thread here that the sender thread works for, itself
+ * or through the threads above it. Read only from a linked client that names its sender.
+ */
+export const WORKS_FOR_HEADER = "t3-works-for";
+
+/**
+ * `T3-Listed-Chat`, written like `T3-Sender-Thread`: the chat in the thread lists that the sender
+ * thread belongs to, sent when a worker of that chat starts something here. What it starts is
+ * listed there, also once the worker is done. Read only from a linked client.
+ */
+export const LISTED_CHAT_HEADER = "t3-listed-chat";
 
 /** A header because older peers reject unknown tool arguments. */
 export const QUESTION_CURSOR_HEADER = "t3-question-cursor";
@@ -178,6 +200,11 @@ export interface McpInvocationScope {
   readonly requestNamespace: string;
   readonly thread: McpThreadCaller | undefined;
   readonly client: McpClientCaller | undefined;
+  /**
+   * A scheduled script that runs now, instead of the agent of `thread`. It has that thread's rights
+   * minus what `scriptAccess.ts` keeps back, and none when `thread` is undefined.
+   */
+  readonly script?: ScriptRun | undefined;
   /** False while a managed policy turns links off here. */
   readonly linkedEnvironments?: boolean;
   /** The Agent feedback mode here; `/mcp` reads it per request. Unset is off. */
@@ -188,6 +215,8 @@ export interface McpInvocationScope {
   readonly workflows?: boolean;
   /** True while Labs → Thread groups is on here; `/mcp` reads it per request. Unset is off. */
   readonly threadGroups?: boolean;
+  /** True while Labs → Group chats is on here; `/mcp` reads it per request. Unset is off. */
+  readonly agentGroups?: boolean;
   /**
    * The origin this `/mcp` request reached, e.g. a T3 Connect tunnel. Hosted clients cannot
    * see the URL they were configured with, so links they must fetch carry it. Unset in-process.
@@ -204,6 +233,26 @@ export const callerThread = (
   scope: Pick<McpInvocationScope, "thread" | "client">,
 ): OrchestrationV2ThreadReference | undefined =>
   scope.thread === undefined ? scope.client?.senderThread : { threadId: scope.thread.threadId };
+
+/** A thread as this environment names it: one of its own has no `environmentId`. */
+export const referenceFrom = (
+  scope: Pick<McpInvocationScope, "environmentId">,
+  { environmentId, ...reference }: OrchestrationV2ThreadReference,
+): OrchestrationV2ThreadReference =>
+  environmentId === undefined || environmentId === scope.environmentId
+    ? reference
+    : { ...reference, environmentId };
+
+/** What a thread the caller starts is started for: its own chat, as far as the caller can say. */
+export const startsFor = (
+  scope: Pick<McpInvocationScope, "thread" | "client" | "environmentId">,
+): OrchestrationV2ThreadReference | undefined => {
+  const caller =
+    scope.thread === undefined
+      ? (scope.client?.listedChat ?? scope.client?.senderThread)
+      : callerThread(scope);
+  return caller === undefined ? undefined : referenceFrom(scope, caller);
+};
 
 /**
  * T3 Code renders `t3-thread://` links as thread chips. Other MCP clients cannot open them, so
@@ -260,6 +309,23 @@ export const hiddenWithoutBackgroundWait = (): boolean => {
   );
 };
 
+/** `McpSchema.EnabledWhen` for the one way a captain speaks to the user. */
+export const captainsOnly = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope === undefined || scope.capabilities.has("captain");
+};
+
+/** `McpSchema.EnabledWhen` for tools of the `t3` command that scheduled scripts use too. */
+export const scriptsAndOutsideClients = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.thread === undefined || scope.script !== undefined;
+};
+
+/** `captainsOnly`, and for a link that passes on a captain's call from its environment. */
+export const captainsAndLinkedCallers = (): boolean => captainsOnly() || linkedCallersOnly();
+
 /** `McpSchema.EnabledWhen` for tools only a client outside a thread drives, such as the CLI. */
 export const hiddenFromThreads = (): boolean => {
   const fiber = Fiber.getCurrent();
@@ -289,6 +355,54 @@ export const hiddenWhileThreadGroupsOff = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope?.threadGroups === true;
+};
+
+/** A linked environment's thread that works for one here. */
+export type LinkedWorker = OrchestrationV2LinkedSender & { readonly worksFor: ThreadId };
+
+/**
+ * The linked thread a call is made for, when it works for a thread here: it uses what is this
+ * environment's own, such as its group chats, as a worker here does.
+ */
+export const linkedWorker = (
+  scope: Pick<McpInvocationScope, "client" | "environmentId">,
+): LinkedWorker | undefined => {
+  const { client } = scope;
+  // A link may not speak for a thread of this environment.
+  return client?.linked === true &&
+    client.senderThread !== undefined &&
+    client.senderThread.environmentId !== scope.environmentId &&
+    client.worksFor !== undefined
+    ? { ...client.senderThread, worksFor: client.worksFor }
+    : undefined;
+};
+
+/** `McpSchema.EnabledWhen` for what a thread and a linked environment's worker both may call. */
+export const threadsAndLinkedWorkers = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope === undefined || scope.thread !== undefined || linkedWorker(scope) !== undefined;
+};
+
+/**
+ * A tool that acts on what the user has in one place. For a thread that works for one in a linked
+ * environment, that place is there.
+ */
+export const ActsAtHome = Context.Reference<boolean>("t3/mcp/ActsAtHome", {
+  defaultValue: () => false,
+});
+
+/**
+ * `McpSchema.EnabledWhen` for group chat tools: threads only, while Group chats is on. A linked
+ * worker gets a refusal that says when it is off, not a tool that seems not to exist.
+ */
+export const hiddenWhileAgentGroupsOff = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  if (scope === undefined) return false;
+  return scope.thread === undefined
+    ? linkedWorker(scope) !== undefined
+    : scope.agentGroups === true;
 };
 
 /** `McpSchema.EnabledWhen` for agent feedback tools, for every client including `t3 feedback`. */

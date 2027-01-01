@@ -66,7 +66,7 @@ const hasUnguardedCycle = (root: SchemaAST.AST): boolean => {
 };
 
 // A schema built from JSON Schema needs no services, which its `Schema.Top` type cannot say.
-const compile = (schema: OutputSchema) =>
+export const compile = (schema: OutputSchema) =>
   Result.try(() => {
     const compiled = SchemaRepresentation.fromJsonSchemaDocument(
       JsonSchema.fromSchemaDraft2020_12(schema),

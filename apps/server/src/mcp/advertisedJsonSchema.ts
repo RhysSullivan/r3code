@@ -1,3 +1,4 @@
+import * as Context from "effect/Context";
 import * as Predicate from "effect/Predicate";
 import * as SchemaAST from "effect/SchemaAST";
 import * as Tool from "effect/ai/Tool";
@@ -7,6 +8,8 @@ declare module "effect/Schema" {
     interface Annotations {
       /** On an optional tool parameter: `null` means something other than omitting it, so advertise it. */
       readonly advertiseNull?: boolean | undefined;
+      /** On an optional tool parameter: only T3 Code fills it in, so agents do not see it. */
+      readonly internal?: boolean | undefined;
       /**
        * On an optional top-level tool parameter: only another environment's own services set it.
        * It is decoded but never advertised, and a caller's value is not forwarded.
@@ -15,6 +18,17 @@ declare module "effect/Schema" {
     }
   }
 }
+
+type Arguments = Readonly<Record<string, unknown>>;
+
+/**
+ * On a tool whose call must not be lost to an argument it does not take: turns what the agent sent
+ * into the tool's own arguments, `internal` ones included. Undefined leaves the call as it is.
+ */
+export const RepairArguments = Context.Reference<(input: Arguments) => Arguments | undefined>(
+  "t3/mcp/RepairArguments",
+  { defaultValue: () => () => undefined },
+);
 
 type Json = unknown;
 type JsonObject = { [key: string]: Json };
@@ -166,26 +180,31 @@ const advertiseNullPaths = (ast: SchemaAST.AST, path = ""): ReadonlyArray<string
   });
 };
 
-/** The top-level parameters annotated `linkOnly`. */
-export const linkOnlyParameters = (tool: Tool.Any): ReadonlyArray<string> => {
-  const encoded = SchemaAST.toEncoded(tool.parametersSchema.ast);
+const annotatedParameters = (ast: SchemaAST.AST, annotation: "internal" | "linkOnly") => {
+  const encoded = SchemaAST.toEncoded(ast);
   if (!SchemaAST.isObjects(encoded)) return [];
   return encoded.propertySignatures.flatMap(({ name, type }) =>
-    type.context?.annotations?.linkOnly === true ? [String(name)] : [],
+    type.context?.annotations?.[annotation] === true ? [String(name)] : [],
   );
 };
+
+/** The top-level parameters annotated `linkOnly`. */
+export const linkOnlyParameters = (tool: Tool.Any): ReadonlyArray<string> =>
+  annotatedParameters(tool.parametersSchema.ast, "linkOnly");
 
 /**
  * The input schema T3 advertises for a tool, without JSON noise every thread pays for. Optional
  * properties lose their `null` branch unless annotated `advertiseNull`. Tagged unions become one
- * object, array-or-object maps the object map. Decoding still uses the full schema.
+ * object, array-or-object maps the object map. `internal` and `linkOnly` ones are left out. Decoding still uses the
+ * full schema.
  */
 export const advertisedJsonSchema = (tool: Tool.Any) => {
-  const keepsNull = new Set(advertiseNullPaths(tool.parametersSchema.ast));
+  const { ast } = tool.parametersSchema;
+  const keepsNull = new Set(advertiseNullPaths(ast));
   const schema = compact(Tool.getJsonSchema(tool), false, keepsNull) as ReturnType<
     typeof Tool.getJsonSchema
   >;
-  const hidden = linkOnlyParameters(tool);
+  const hidden = [...annotatedParameters(ast, "internal"), ...linkOnlyParameters(tool)];
   if (hidden.length === 0 || !Predicate.isObject(schema.properties)) return schema;
   return {
     ...schema,

@@ -1,8 +1,6 @@
 import { CheckpointScopeId, CommandId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  CHECKPOINT_TOO_LARGE_NOTICE,
   type OrchestrationV2Checkpoint,
-  type OrchestrationV2CheckpointScope,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
@@ -12,7 +10,6 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import * as CheckpointService from "./CheckpointService.ts";
@@ -21,9 +18,6 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
-
-// Git processes are already capped server-wide; this keeps one thread from taking every slot.
-const REPOSITORY_CAPTURE_CONCURRENCY = 6;
 
 export class CheckpointCaptureExecutionError extends Schema.TaggedError<CheckpointCaptureExecutionError>()(
   "CheckpointCaptureExecutionError",
@@ -75,8 +69,7 @@ export const layer: Layer.Layer<
       const context = yield* projections.getCheckpointCaptureContext(input.threadId, input, {
         preservedCheckpoints: "baselines",
       });
-      const { run, rootNode, scope, providerThread, preservedCheckpointOrdinals, sideChat } =
-        context;
+      const { run, rootNode, scope, providerThread, preservedCheckpointOrdinals } = context;
       // Runs settle before capture; `waiting` is a run persisted before captures ran after settling.
       const settled =
         run?.status === "completed" ||
@@ -88,7 +81,7 @@ export const layer: Layer.Layer<
       if (run !== undefined && run.checkpointId !== null && settled) {
         return;
       }
-      // Rollback uses the same lane and can precede a capture retry; preserve the restored workspace and discarded run.
+      // Rollback uses the same lane and can precede a capture retry; preserve the discarded run.
       if (run?.status === "rolled_back") {
         return;
       }
@@ -121,135 +114,22 @@ export const layer: Layer.Layer<
           ordinalWithinScope,
           nodeId: rootNode.id,
           capturedAt: run.requestedAt,
-          forceMissing: sideChat,
         });
-      // The tracked Git folders the thread reaches now. One added since the turn began has no
-      // baseline, so its first checkpoint lists no files; one removed is simply not captured.
-      const repositoryScopes =
-        sideChat || context.thread === undefined
-          ? []
-          : yield* checkpoints.repositoryScopes({ rootScope: scope, ...context.thread });
-      const nested =
-        repositoryScopes.length === 0
-          ? undefined
-          : yield* checkpoints.nestedScopePaths([scope, ...repositoryScopes]);
-      const excluded = (target: OrchestrationV2CheckpointScope) => {
-        const excludePaths = nested?.get(target.id);
-        return excludePaths === undefined ? {} : { excludePaths };
-      };
-      // Each scope is checked on its own, so a retried capture fills only what is missing.
-      const captureRoot = Effect.gen(function* () {
-        // Materializing a baseline waits on the folder's lock before the capture does.
-        const capturesBeforeLock = yield* checkpoints.capturesSoFar(scope.cwd);
-        const threadStartCheckpoint =
-          baselineOrdinalWithinScope === 0 || isPreserved(0) ? null : yield* materializeBaseline(0);
-        const baselineCheckpoint = isPreserved(baselineOrdinalWithinScope)
-          ? null
-          : yield* materializeBaseline(baselineOrdinalWithinScope);
-        const checkpoint = yield* checkpoints.capture({
-          scope,
-          runId: run.id,
-          nodeId: rootNode.id,
-          ordinalWithinScope: run.ordinal,
-          appRunOrdinal: run.ordinal,
-          capturedAt,
-          forceMissing: sideChat,
-          capturesBeforeLock,
-          ...excluded(scope),
-        });
-        return { threadStartCheckpoint, baselineCheckpoint, checkpoint };
+      const threadStartCheckpoint =
+        baselineOrdinalWithinScope === 0 || isPreserved(0) ? null : yield* materializeBaseline(0);
+      const baselineCheckpoint = isPreserved(baselineOrdinalWithinScope)
+        ? null
+        : yield* materializeBaseline(baselineOrdinalWithinScope);
+      const checkpoint = yield* checkpoints.capture({
+        scope,
+        runId: run.id,
+        nodeId: rootNode.id,
+        ordinalWithinScope: run.ordinal,
+        appRunOrdinal: run.ordinal,
+        capturedAt,
       });
-      const recordedScopes = new Map(
-        context.repositoryScopes.map((recorded) => [recorded.id, recorded]),
-      );
-      const captureRepository = Effect.fnUntraced(function* (
-        prepared: OrchestrationV2CheckpointScope,
-      ) {
-        const recorded = recordedScopes.get(prepared.id);
-        // A recorded scope keeps the run that first used it; only a renamed folder rewrites it.
-        const changed =
-          recorded === undefined ||
-          recorded.cwd !== prepared.cwd ||
-          recorded.label !== prepared.label;
-        const target =
-          recorded === undefined
-            ? prepared
-            : changed
-              ? {
-                  ...prepared,
-                  runId: recorded.runId,
-                  nodeId: recorded.nodeId,
-                  createdAt: recorded.createdAt,
-                }
-              : recorded;
-        const captured = yield* checkpoints.captureRepository({
-          scope: target,
-          runId: run.id,
-          nodeId: rootNode.id,
-          ordinalWithinScope: run.ordinal,
-          capturedAt,
-          baselineCapturedAt: run.requestedAt,
-          baselineRecorded: context.repositoryScopesWithBaseline.includes(target.id),
-          ...excluded(target),
-        });
-        // Only a repository with something to show is recorded, so the rest cost no events,
-        // rows or bytes on the wire.
-        return Option.match(captured, {
-          onNone: () => [],
-          onSome: (capture) => [{ scope: changed ? target : null, ...capture }],
-        });
-      });
-      const [{ threadStartCheckpoint, baselineCheckpoint, checkpoint }, repositoryCaptures] =
-        yield* Effect.all(
-          [
-            captureRoot,
-            Effect.forEach(repositoryScopes, captureRepository, {
-              concurrency: REPOSITORY_CAPTURE_CONCURRENCY,
-            }),
-          ],
-          { concurrency: 2 },
-        );
-      const captured = [
-        checkpoint,
-        ...repositoryCaptures.flat().map((capture) => capture.checkpoint),
-      ];
-      const tooLarge = (yield* Effect.forEach(captured, checkpoints.hitSizeLimit)).includes(true);
       const commandId = CommandId.make(`command:effect:checkpoint.capture:${run.id}`);
-      const checkpointEvent = (payload: OrchestrationV2Checkpoint) =>
-        Effect.map(ids.allocate.event({ threadId: input.threadId, commandId }), (id) => ({
-          id,
-          type: "checkpoint.captured" as const,
-          threadId: input.threadId,
-          ...(payload.runId === null ? {} : { runId: payload.runId }),
-          nodeId: payload.nodeId,
-          driver: providerThread.driver,
-          providerInstanceId: run.providerInstanceId,
-          occurredAt: capturedAt,
-          payload,
-        }));
-      const repositoryEvents = yield* Effect.forEach(repositoryCaptures.flat(), (capture) =>
-        Effect.gen(function* () {
-          return [
-            ...(capture.scope === null
-              ? []
-              : [
-                  {
-                    id: yield* ids.allocate.event({ threadId: input.threadId, commandId }),
-                    type: "checkpoint-scope.created" as const,
-                    threadId: input.threadId,
-                    runId: run.id,
-                    nodeId: rootNode.id,
-                    providerInstanceId: run.providerInstanceId,
-                    occurredAt: capturedAt,
-                    payload: capture.scope,
-                  },
-                ]),
-            ...(capture.baseline === null ? [] : [yield* checkpointEvent(capture.baseline)]),
-            yield* checkpointEvent(capture.checkpoint),
-          ];
-        }),
-      );
-      // Stop and deletion may commit while Git captures; reread under their lock before finalizing.
+      // Stop and deletion may commit meanwhile; reread under their lock before finalizing.
       yield* threadCommands.withLock(
         input.threadId,
         Effect.gen(function* () {
@@ -298,8 +178,6 @@ export const layer: Layer.Layer<
             acceptedAt: capturedAt,
             effects: [],
             events: [
-              // Root records come last: a client that takes the latest ordinal-0 baseline gets the thread's.
-              ...repositoryEvents.flat(),
               ...(threadStartCheckpoint === null
                 ? []
                 : [
@@ -357,42 +235,6 @@ export const layer: Layer.Layer<
                   completedAt: capturedAt,
                 }),
               },
-              ...(!tooLarge
-                ? []
-                : [
-                    {
-                      id: yield* ids.allocate.event({ threadId: input.threadId, commandId }),
-                      type: "turn-item.updated" as const,
-                      threadId: input.threadId,
-                      runId: run.id,
-                      nodeId: rootNode.id,
-                      driver: providerThread.driver,
-                      providerInstanceId: run.providerInstanceId,
-                      occurredAt: capturedAt,
-                      payload: {
-                        id: ids.derive.runSignalTurnItem({
-                          runId: run.id,
-                          signal: "checkpoint-too-large",
-                        }),
-                        threadId: input.threadId,
-                        runId: run.id,
-                        nodeId: rootNode.id,
-                        providerThreadId: providerThread.id,
-                        providerTurnId: rootNode.providerTurnId,
-                        nativeItemRef: null,
-                        parentItemId: null,
-                        ordinal: run.ordinal * 100 + 98,
-                        status: "completed" as const,
-                        title: "Checkpoint skipped",
-                        startedAt: capturedAt,
-                        completedAt: capturedAt,
-                        updatedAt: capturedAt,
-                        type: "system_notice" as const,
-                        level: "warning" as const,
-                        message: CHECKPOINT_TOO_LARGE_NOTICE,
-                      },
-                    },
-                  ]),
               ...(stopRequest?.type !== "run_interrupt_request"
                 ? []
                 : [

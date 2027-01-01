@@ -3,6 +3,7 @@ import {
   DatabaseReclaimError,
   type DatabaseStorageStatus,
 } from "@t3tools/contracts/settings";
+import { eventHistoryHours } from "@t3tools/shared/personalSwitches";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -43,7 +44,9 @@ const RECLAIM_PASS_BUDGET_NANOS = 1_000_000_000n;
 const RECLAIM_MAX_INTERVAL_MINUTES = 4;
 // Resting 3x as long as a batch took holds the writer 25% of the time.
 const RECLAIM_REST_FACTOR = 3;
-const COMPACTION_INTERVAL = Duration.hours(6);
+// A shorter history is worth little if it is only cut every six hours.
+const COMPACTION_INTERVAL = Duration.hours(eventHistoryHours === undefined ? 6 : 1);
+const IDLE_OUTPUT_INTERVAL_MS = Duration.toMillis(Duration.hours(24));
 // Below this, old steps cost too little to delete.
 const MIN_BYTES_TO_PRUNE_STEPS = 1024 ** 3;
 const NO_STEPS_PRUNED = { deletedStepCount: 0, expiredOutputCount: 0, deletedNodeCount: 0 };
@@ -270,15 +273,23 @@ const make = Effect.gen(function* () {
   // so restarting does not trigger another scan before the six-hour interval.
   // Versioned: a stamp from before passes purged deleted threads must not delay the first purge.
   const compactedAtPath = path.join(path.dirname(config.dbPath), "compacted-at-v2");
+  // While this file exists beside the database, a pass rests. It needs no restart.
+  const pauseSwitch = path.join(path.dirname(config.dbPath), "pause-history-cleanup");
+  const paused = fs.exists(pauseSwitch).pipe(Effect.orElseSucceed(() => false));
   const compact = Effect.gen(function* () {
     let sliceStarted = yield* Clock.monotonicTimeNanos;
     const betweenPages = Effect.gen(function* () {
+      while (eventHistoryHours !== undefined && (yield* paused)) {
+        yield* Effect.sleep("10 seconds");
+        sliceStarted = yield* Clock.monotonicTimeNanos;
+      }
       const elapsed = (yield* Clock.monotonicTimeNanos) - sliceStarted;
       if (elapsed < 25_000_000n) return;
       // Keep background maintenance at 10% duty, including pages that exceed the budget.
       yield* Effect.sleep((Number(elapsed) / 1_000_000) * 9);
       sliceStarted = yield* Clock.monotonicTimeNanos;
     });
+    yield* betweenPages;
     const events = yield* maintenance.pruneEventStore(betweenPages);
     const { databaseBytes, reclaimableBytes } = yield* readPages;
     const steps = yield* Effect.scoped(
@@ -352,6 +363,35 @@ const make = Effect.gen(function* () {
       ),
     ),
   );
+
+  // A file beside the database switches this on, and removing it ends a pass within a
+  // page, without a restart. It lists what may go, one SHA-256 of a backed-up step per line; an
+  // empty file clears nothing. Each pass rests nine times as long as it works.
+  const idleOutputSwitch = path.join(path.dirname(config.dbPath), "clear-old-tool-output");
+  const idleOutputOn = fs.exists(idleOutputSwitch).pipe(Effect.orElseSucceed(() => false));
+  let idleOutputDone = { at: Number.NEGATIVE_INFINITY, list: "" };
+  const clearIdleOutput = Effect.gen(function* () {
+    if (!(yield* idleOutputOn)) return;
+    const { size, mtime } = yield* fs.stat(idleOutputSwitch);
+    const list = `${size}:${Option.match(mtime, { onNone: () => "", onSome: (at) => at.getTime() })}`;
+    const waits = (yield* Clock.currentTimeMillis) - idleOutputDone.at < IDLE_OUTPUT_INTERVAL_MS;
+    if (waits && list === idleOutputDone.list) return;
+    const backedUp = new Set((yield* fs.readFileString(idleOutputSwitch)).split("\n"));
+    let workedSince = yield* Clock.monotonicTimeNanos;
+    const expired = yield* maintenance.expireIdleOutput({
+      keepGoing: idleOutputOn,
+      backedUp,
+      betweenPages: Effect.gen(function* () {
+        const worked = Number((yield* Clock.monotonicTimeNanos) - workedSince) / 1_000_000;
+        yield* Effect.sleep(Math.max(5, worked * 9));
+        workedSince = yield* Clock.monotonicTimeNanos;
+      }),
+    });
+    const finished = yield* idleOutputOn;
+    if (finished) idleOutputDone = { at: yield* Clock.currentTimeMillis, list };
+    yield* Effect.logInfo("Cleared old tool output", { expired, finished });
+  }).pipe(Effect.catch((cause) => Effect.logWarning("Clearing old tool output failed", { cause })));
+  yield* forkParked(clearIdleOutput.pipe(Effect.repeat(Schedule.spaced("30 seconds"))));
 
   const requestReclaim = Effect.gen(function* () {
     if (restart === null || pending === null || openedFile === null) {

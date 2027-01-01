@@ -4,6 +4,7 @@ import type {
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -22,6 +23,11 @@ import { delegatedCompletionText, isUndeliveredMailboxSteer } from "./Notificati
 import { forkParked } from "../serverActivation.ts";
 
 const CONTINUATION_MESSAGE_TEXT = "Background task completed.";
+// Storing takes milliseconds. A wake must not hang on a run whose events are stuck.
+const FENCE_TIMEOUT = "10 seconds";
+// A provider that is gone passes no fence on. Its wake is mostly out of date and others wait behind
+// it, so what it still reported gets only this long.
+const ENDED_EVENTS_WAIT = "1 second";
 
 // The provider already has a buffered wake's text, so the stored copy can be cut to fit a message.
 function bufferedWakeText(text: string): string {
@@ -86,6 +92,30 @@ export const layer = Layer.effectDiscard(
       Effect.asVoid(
         request.clearIfCurrent?.() ?? request.dispatchIfCurrent?.(Effect.void) ?? Effect.void,
       );
+
+    const awaitEarlierEvents = Effect.fnUntraced(function* (
+      request: ProviderContinuationRequests.ProviderContinuationRequest,
+    ) {
+      if (request.sendFence === undefined) return;
+      const stored = yield* Deferred.make<void>();
+      const reached = yield* request
+        .sendFence({
+          type: "events.fence",
+          reached: () => Deferred.doneUnsafe(stored, Effect.void),
+        })
+        .pipe(
+          Effect.flatMap((sent) =>
+            sent ? Deferred.await(stored) : Effect.sleep(ENDED_EVENTS_WAIT),
+          ),
+          Effect.timeoutOption(FENCE_TIMEOUT),
+        );
+      if (Option.isNone(reached)) {
+        yield* Effect.logWarning("orchestration-v2.provider-continuation.earlier-events-late", {
+          threadId: request.threadId,
+          providerThreadId: request.providerThreadId,
+        });
+      }
+    });
 
     const followRun = Effect.fn("ProviderContinuationService.followRun")(function* (
       request: ProviderContinuationRequests.ProviderContinuationRequest,
@@ -292,6 +322,7 @@ export const layer = Layer.effectDiscard(
             creationSource: request.delivery === "message_text" ? "server" : "provider",
           })
           .pipe(Effect.tap((dispatched) => followRun(request, messageId, dispatched)));
+        yield* awaitEarlierEvents(request);
         yield* (request.dispatchIfCurrent ?? Effect.asSome)(dispatch).pipe(
           // Catch after dispatchIfCurrent so adapters see raw failures first; clearIfCurrent is idempotent and covers others.
           Effect.catchTags({

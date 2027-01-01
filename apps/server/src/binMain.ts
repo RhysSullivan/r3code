@@ -36,6 +36,9 @@ export async function runCliCommand() {
       // Exit 2 identifies document rejections; OS and process failures remain retryable.
       process.exitCode = 2;
     }
+  } else if (command === "__scale-image") {
+    const { scaleImage } = await import("./assets/scaleImage.ts");
+    await scaleImage(process.argv[3]!, process.argv[4]!);
   } else if (command === "__service-preflight") {
     // The launcher checks the staged runtime again on the user's restart path.
     enableCliCompileCache();
@@ -72,6 +75,13 @@ export async function runCliCommand() {
     ]);
     await runCursorSdkWorker(NodeServices.layer);
   } else {
+    const { scriptCommandRefusal } = await import("./cli/scriptCommands.ts");
+    const refusal = scriptCommandRefusal(process.argv.slice(2), process.env);
+    if (refusal !== undefined) {
+      process.stderr.write(`${refusal}\n`);
+      process.exitCode = 1;
+      return;
+    }
     enableCliCompileCache();
     // Windows desktop launches without stdin; attach before reading, except on fast paths using pipes.
     const { attachConsoleStdin } = await import("./cli/consoleStdin.ts");

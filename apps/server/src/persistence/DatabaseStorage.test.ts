@@ -283,3 +283,57 @@ it.effect(
       ),
     ),
 );
+
+it.effect("clears old output by the list in a file, and at once by a new list", () =>
+  Effect.gen(function* () {
+    const lists = yield* Queue.unbounded<ReadonlyArray<string>>();
+    const clock = yield* Clock.Clock;
+    // The loop that looks for the file reports here when it starts waiting.
+    const waiting = yield* Queue.unbounded<void>();
+    const reporting = {
+      ...clock,
+      sleep: (duration: Duration.Duration) =>
+        Duration.toMillis(duration) === 30_000
+          ? Effect.andThen(Queue.offer(waiting, undefined), clock.sleep(duration))
+          : clock.sleep(duration),
+    };
+    const maintenance = Layer.effect(
+      ProjectionMaintenance.ProjectionMaintenanceV2,
+      Effect.map(ProjectionMaintenance.ProjectionMaintenanceV2, (real) =>
+        ProjectionMaintenance.ProjectionMaintenanceV2.of({
+          ...real,
+          expireIdleOutput: ({ backedUp }) =>
+            Effect.as(Queue.offer(lists, Array.from(backedUp)), backedUp.size),
+        }),
+      ),
+    ).pipe(Layer.provide(ProjectionMaintenance.layer));
+    const layer = DatabaseStorage.layer.pipe(
+      Layer.provide(maintenance),
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provideMerge(Sqlite.layerConfig),
+      Layer.provideMerge(testConfig),
+      Layer.provideMerge(NodeServices.layer),
+    );
+    yield* Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { dbPath } = yield* ServerConfig.ServerConfig;
+      const file = path.join(path.dirname(dbPath), "clear-old-tool-output");
+      const next = Effect.gen(function* () {
+        yield* TestClock.adjust("30 seconds");
+        yield* Queue.take(waiting);
+        return yield* Queue.clear(lists);
+      });
+      yield* Queue.take(waiting);
+      assert.deepEqual(yield* next, []);
+      yield* fs.writeFileString(file, "one");
+      assert.deepEqual(yield* next, [["one"]]);
+      assert.deepEqual(yield* next, []);
+      yield* fs.writeFileString(file, "one\ntwo");
+      assert.deepEqual(yield* next, [["one", "two"]]);
+      assert.deepEqual(yield* next, []);
+      yield* fs.remove(file);
+      assert.deepEqual(yield* next, []);
+    }).pipe(Effect.provide(layer), Effect.provideService(Clock.Clock, reporting));
+  }),
+);

@@ -23,9 +23,13 @@ export const OPEN_REMOTE_DELEGATED_TASK = `(
   OR json_type(payload_json, '$.remoteChild.stoppedThere') = 'false'
 )`;
 
+/** Recorded as the result of a task whose thread there ended without a reply. */
+export const REMOTE_TASK_NO_REPLY = "(The thread in the linked environment ended without a reply.)";
+
 /**
  * Whether a thread's `delegatedFrom` may be released when its parent has no task for it. Before
  * November 2026 a local subagent copied its parent's claim, and no parent there lists that one.
+ * A captain that took a thread over has no task for it until it writes to it.
  */
 export const hasReleasableDelegationClaim = (
   thread: Pick<
@@ -34,6 +38,7 @@ export const hasReleasableDelegationClaim = (
   >,
 ) =>
   thread.delegatedFrom != null &&
+  thread.delegatedFrom.takenOver !== true &&
   thread.deletedAt === null &&
   isListedThreadLineage(thread.lineage) &&
   thread.workflowRun == null &&

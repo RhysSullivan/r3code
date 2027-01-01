@@ -1,9 +1,11 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Tests run the native status fixture on a loopback HTTP server and sqlite step logs.
 import * as NodeHttp from "node:http";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeChildProcess from "node:child_process";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
 import {
   CheckpointId,
@@ -79,6 +81,8 @@ import {
   type AntigravityAdapterRuntimeInput,
   makeAntigravityAcpAdapterFlavor,
   makeAntigravityAdapter,
+  antigravityCommandProcessAlive,
+  antigravityCommandProcessPrepare,
 } from "./AntigravityAdapter.ts";
 
 const layerSession = AdapterHarness.testLayer();
@@ -1146,6 +1150,91 @@ describe("AntigravityAdapter profile MCP wait", () => {
       assert.deepEqual(sent, ["A"]);
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
+});
+
+describe("AntigravityAdapter command process hold", () => {
+  it.live("finds a live command under the ACP process and notices its exit", () =>
+    Effect.gen(function* () {
+      const child = NodeChildProcess.spawn("sleep", ["60"]);
+      try {
+        const runtime = {
+          processPid: process.pid,
+        } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+        const tool = {
+          toolCallId: "command-process-test",
+          status: "inProgress",
+          data: { rawInput: { CommandLine: "sleep 60" } },
+        } as unknown as import("@t3tools/provider-acp/server/runtimeModel").AcpToolCallState;
+        yield* Effect.promise(
+          () => new Promise<void>((resolve) => child.once("spawn", () => resolve())),
+        );
+        const state = yield* antigravityCommandProcessPrepare(runtime, tool);
+        const alive = yield* antigravityCommandProcessAlive(runtime, tool, state);
+        assert.isTrue(alive);
+        const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+        child.kill("SIGTERM");
+        yield* Effect.promise(() => exited);
+        const gone = yield* antigravityCommandProcessAlive(runtime, tool, state);
+        assert.isFalse(gone);
+      } finally {
+        child.kill("SIGKILL");
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("goes on without processes that do not answer, on few of the threads for files", () => {
+    const answer = Deferred.makeUnsafe<void>();
+    return Effect.gen(function* () {
+      const tool = {
+        toolCallId: "command-process-stuck",
+        data: { rawInput: { CommandLine: "sleep 2" } },
+      } as unknown as import("@t3tools/provider-acp/server/runtimeModel").AcpToolCallState;
+      const runtime = {
+        processPid: 10,
+      } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+      let stuck = false;
+      let waiting = 0;
+      let members = "10\n11\n12\n13\n";
+      const files = FileSystem.makeNoop({
+        readFileString: (path) => {
+          if (path === "/proc/10/cgroup") return Effect.succeed("0::/agent.scope\n");
+          if (path === "/sys/fs/cgroup/agent.scope/cgroup.procs") return Effect.succeed(members);
+          const text = path.endsWith("/cmdline")
+            ? path === "/proc/11/cmdline"
+              ? "sleep\u00002\u0000"
+              : "node\u0000"
+            : `1 (a) S 10 ${"0 ".repeat(17)}77 0`;
+          if (!stuck) return Effect.succeed(text);
+          waiting++;
+          return Deferred.await(answer).pipe(
+            Effect.as(text),
+            Effect.ensuring(Effect.sync(() => void waiting--)),
+          );
+        },
+      });
+      const onLinux = <A>(effect: Effect.Effect<A, never, FileSystem.FileSystem>) =>
+        effect.pipe(
+          Effect.provideService(FileSystem.FileSystem, files),
+          Effect.provideService(HostProcess.Platform, "linux"),
+        );
+      const state = yield* onLinux(antigravityCommandProcessPrepare(runtime, tool));
+      const alive = onLinux(antigravityCommandProcessAlive(runtime, tool, state));
+      assert.isTrue(yield* alive);
+      stuck = true;
+      for (let round = 0; round < 3; round++) {
+        const asked = yield* Effect.forkChild(alive);
+        yield* TestClock.adjust("5 seconds");
+        assert.isUndefined(yield* Fiber.join(asked));
+        assert.equal(waiting, 2);
+      }
+      stuck = false;
+      yield* Deferred.succeed(answer, undefined);
+      // The command is found again, also after it left the agent's group.
+      members = "10\n12\n";
+      assert.isTrue(yield* alive);
+      assert.equal(waiting, 0);
+    }).pipe(Effect.ensuring(Deferred.succeed(answer, undefined)));
+  });
 });
 
 describe("AntigravityAdapter session open", () => {

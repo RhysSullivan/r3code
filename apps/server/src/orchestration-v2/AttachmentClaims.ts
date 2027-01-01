@@ -1,3 +1,5 @@
+// oxlint-disable effecttsgo/node-builtin-import -- plain path names, next to the synchronous helpers of the attachment store
+import * as NodePath from "node:path";
 import * as FileSystem from "effect/FileSystem";
 import {
   ChatAttachmentId,
@@ -5,16 +7,23 @@ import {
   type ChatAttachment,
 } from "@t3tools/contracts/chatAttachment";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { isSvgAttachment } from "@t3tools/shared/image";
 
-import { attachmentStoragePaths, extractedTextPath } from "../attachmentPaths.ts";
 import {
+  attachmentStoragePaths,
+  extractedTextPath,
+  largeAttachmentPiecesDir,
+  largeAttachmentsDir,
+} from "../attachmentPaths.ts";
+import {
+  attachmentRelativePath,
   parseThreadSegmentFromAttachmentId,
   PENDING_ATTACHMENT_THREAD_SEGMENT,
   planAttachmentClaim,
-  resolveAttachmentPath,
 } from "../attachmentStore.ts";
+import { withRoomForCopy } from "../assets/AttachmentUpload.ts";
 import * as ServerConfig from "../config.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 
@@ -122,18 +131,51 @@ export const claimPendingAttachments = Effect.fn("AttachmentClaims.claimPendingA
                 : attachment.name,
             mimeType: attachment.mimeType.toLowerCase(),
           };
-          const expectedPath = resolveAttachmentPath({
-            attachmentsDir: serverConfig.attachmentsDir,
-            attachment: normalized,
-          });
-          if (expectedPath !== claim.finalPath) {
+          if (attachmentRelativePath(normalized) !== NodePath.basename(claim.finalPath)) {
             return yield* new AttachmentClaimError({
               message: `Attachment '${attachment.name}' cannot be sent: attachment type does not match the upload.`,
             });
           }
           // Copies isolate edits from the retry source. Keep the uncancellable copy and rollback registration
           // uninterruptible so cleanup always sees completed writes.
-          yield* fileSystem.copyFile(claim.currentPath, claim.finalPath).pipe(
+          const copy = fileSystem.copyFile(claim.currentPath, claim.finalPath);
+          // A second copy of a large file costs its size and minutes, so it is linked instead.
+          const isLarge =
+            NodePath.dirname(claim.currentPath) ===
+            NodePath.resolve(largeAttachmentsDir(serverConfig.attachmentsDir));
+          yield* (
+            isLarge
+              ? fileSystem.link(claim.currentPath, claim.finalPath).pipe(
+                  Effect.catch(() => {
+                    // A drive without hard links. The name must not appear before all of the file.
+                    const name = `${NodePath.basename(claim.finalPath)}.copy.part`;
+                    const part = NodePath.join(
+                      largeAttachmentPiecesDir(serverConfig.attachmentsDir),
+                      name,
+                    );
+                    return withRoomForCopy(
+                      serverConfig.attachmentsDir,
+                      name,
+                      attachment.sizeBytes,
+                      fileSystem.copyFile(claim.currentPath, part).pipe(
+                        Effect.andThen(fileSystem.rename(part, claim.finalPath)),
+                        Effect.onError(() =>
+                          fileSystem.remove(part, { force: true }).pipe(Effect.ignore),
+                        ),
+                      ),
+                    ).pipe(
+                      Effect.filterOrFail(
+                        Option.isSome,
+                        () =>
+                          new AttachmentClaimError({
+                            message: "Not enough disk space for a copy of this file.",
+                          }),
+                      ),
+                    );
+                  }),
+                )
+              : copy
+          ).pipe(
             Effect.mapError(
               (cause) =>
                 new AttachmentClaimError({

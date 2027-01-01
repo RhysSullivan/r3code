@@ -20,6 +20,7 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import { T3_PROJECT_FILE_NAME } from "@t3tools/contracts/t3ProjectFile";
 import type { TaskFolderError } from "@t3tools/contracts/workspaceFolders";
 import type * as Tool from "effect/ai/Tool";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -58,7 +59,21 @@ import {
 import * as LaunchNotices from "../../LaunchNotices.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import {
+  advertisedModel,
+  startsWorkers,
+  withHighUnsetReasoning,
+  workerSelection,
+} from "../../workerReasoning.ts";
+import * as TopicProjectStore from "../../../topicProjects/TopicProjectStore.ts";
 import * as OrchestrationMcp from "../../OrchestratorMcpService.ts";
+import {
+  agentDeepSeekAdjustment,
+  isAgentDeepSeekModel,
+  isAgentDeepSeekRequest,
+  normalizeAgentDeepSeekSelection,
+  providersForAgentModel,
+} from "../../agentModelDefaults.ts";
 import { firstLineTitle } from "../../firstLineTitle.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as SpawnGroup from "../../spawnGroup.ts";
@@ -264,6 +279,25 @@ const agentProjectRow = ({
   ...(archivedAt == null ? {} : { archivedAt }),
 });
 
+/** The caller's own model for a thread that names none. DeepSeek's speed is chosen anew. */
+const inheritedSelection = Effect.fn("mcp.inheritedSelection")(function* (
+  caller: Parameters<typeof workerSelection>[1],
+) {
+  const registry = yield* ProviderRegistry.ProviderRegistry;
+  const deepSeek = isAgentDeepSeekModel(caller.modelSelection.model);
+  const providers = yield* deepSeek
+    ? providersForAgentModel(registry, caller.modelSelection)
+    : registry.getProviders;
+  const selection = yield* workerSelection(
+    yield* TopicProjectStore.TopicProjectStore,
+    caller,
+    providers,
+  );
+  return deepSeek
+    ? normalizeAgentDeepSeekSelection(selection, providers, yield* Clock.currentTimeMillis)
+    : selection;
+});
+
 /** A linked environment gets no `next`: its own caller may be a thread, which can be woken. */
 const withOutsideNext = (
   scope: McpInvocationContext.McpInvocationScope,
@@ -460,6 +494,7 @@ const launchesThread = McpToolAccess.startsThreads(
       } else {
         workspaceStrategy = input.workspaceStrategy;
       }
+      const launchedFrom = McpInvocationContext.callerThread(scope);
       // The thread runs in this folder, whose own provider config can add models and options.
       const cwd =
         workspaceStrategy?.type === "existing_worktree"
@@ -467,7 +502,20 @@ const launchesThread = McpToolAccess.startsThreads(
           : project?.workspaceRoot;
       let validatedModelSelection = input.modelSelection;
       if (!replaying && input.modelSelection !== undefined) {
-        const requestedSelection = input.modelSelection;
+        const requestedSelection =
+          launchedFrom === undefined
+            ? input.modelSelection
+            : normalizeAgentDeepSeekSelection(
+                input.modelSelection,
+                yield* providersForAgentModel(
+                  yield* ProviderRegistry.ProviderRegistry,
+                  input.modelSelection,
+                ),
+                yield* Clock.currentTimeMillis,
+              );
+        const forWorker =
+          caller !== undefined &&
+          (yield* startsWorkers(yield* TopicProjectStore.TopicProjectStore, caller));
         const { instanceId, model } = requestedSelection;
         const registry = yield* ProviderRegistry.ProviderRegistry;
         const validateSelection = Effect.fn("mcp.validateLaunchModelSelection")(function* (
@@ -499,16 +547,26 @@ const launchesThread = McpToolAccess.startsThreads(
             requestedSelection.options === undefined && projectSettings !== undefined
               ? OrchestrationMcp.savedModelOptions(projectSettings, provider, model)
               : undefined;
-          if (savedOptions !== undefined) return { ...requestedSelection, options: savedOptions };
+          // A linked environment's delegate, or a thread from a project's chat, that names no effort
+          // follows the rule for tasks. An empty list still asks for the model's own defaults.
+          const descriptors = advertisedModel(provider, model)?.capabilities?.optionDescriptors;
+          const withEffort = (options: ModelSelection["options"]) =>
+            (input.delegatedFrom === undefined && !forWorker) || options?.length === 0
+              ? options
+              : withHighUnsetReasoning(options, descriptors, { forWorker });
+          if (savedOptions !== undefined) {
+            return { ...requestedSelection, options: withEffort(savedOptions) ?? savedOptions };
+          }
           const options = yield* OrchestrationMcp.validateModelOptions(
             provider,
             model,
             requestedSelection.options,
             optionCatalogModel,
           );
-          return options === undefined || options === requestedSelection.options
+          const started = withEffort(options);
+          return started === undefined || started === requestedSelection.options
             ? requestedSelection
-            : { ...requestedSelection, options };
+            : { ...requestedSelection, options: started };
         });
         const checked = validateSelection(yield* registry.getProviders);
         validatedModelSelection = yield* cwd === undefined
@@ -553,7 +611,11 @@ const launchesThread = McpToolAccess.startsThreads(
       if (!replaying && strategy?.type === "worktree")
         yield* ThreadLaunch.ThreadLaunchService.pipe(
           Effect.flatMap((launches) =>
-            launches.checkWorktreeBase({ projectId, workspaceStrategy: strategy }),
+            launches.checkWorktreeBase({
+              projectId,
+              workspaceStrategy: strategy,
+              mustNameRepositories: true,
+            }),
           ),
           Effect.mapError(
             (error) =>
@@ -576,7 +638,7 @@ const launchesThread = McpToolAccess.startsThreads(
       const resolvedSelection =
         launchedModel ??
         validatedModelSelection ??
-        caller?.modelSelection ??
+        (caller && (yield* inheritedSelection(caller))) ??
         (models
           ? resolveNewThreadModelSelection({
               defaultSelection: replaceHiddenModel(
@@ -627,10 +689,15 @@ const launchesThread = McpToolAccess.startsThreads(
           )?.supportedRuntimeModes,
         });
       }
-      const launchedFrom = McpInvocationContext.callerThread(scope);
       // Only the link's own session names a parent or a workflow run there. An agent in a thread
       // a link started inherits `linkOrigin`, but no parent or run would own what it claimed.
       const fromLink = scope.client?.linked === true;
+      const startedFor =
+        input.listUnder === undefined
+          ? McpInvocationContext.startsFor(scope)
+          : input.listUnder === null
+            ? null
+            : McpInvocationContext.referenceFrom(scope, input.listUnder);
       const launch = ThreadMessageIntake.launchThread({
         commandId,
         threadId,
@@ -668,6 +735,7 @@ const launchesThread = McpToolAccess.startsThreads(
           ? { delegatedFrom: input.delegatedFrom }
           : {}),
         ...(launchedFrom === undefined ? {} : { launchedFrom }),
+        ...(startedFor === undefined ? {} : { startedFor }),
         ...(fromLink && input.workflowRun !== undefined ? { workflowRun: input.workflowRun } : {}),
       });
       const result = yield* (
@@ -720,6 +788,12 @@ const launchesThread = McpToolAccess.startsThreads(
         link,
         projectId: thread.projectId,
         modelSelection: thread.modelSelection,
+        ...(launchedFrom !== undefined &&
+        input.modelSelection !== undefined &&
+        isAgentDeepSeekRequest(input.modelSelection.model) &&
+        input.modelSelection.model !== thread.modelSelection.model
+          ? { modelAdjustment: agentDeepSeekAdjustment(thread.modelSelection.model) }
+          : {}),
         runId: run?.id ?? null,
         status: run?.status ?? null,
       });
@@ -845,12 +919,15 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                   uploadOwner,
                 });
         // A moved thread keeps its group only where Thread groups is on.
-        const { group, ...moved } = input;
+        const { group, startedFor, ...moved } = input;
         return yield* imports
           .importThread({
             ...moved,
             projectId,
             ...(scope.threadGroups === true && group !== undefined ? { group } : {}),
+            ...(startedFor === undefined
+              ? {}
+              : { startedFor: McpInvocationContext.referenceFrom(scope, startedFor) }),
             ...(worktreePath === undefined ? {} : { worktreePath }),
             runtimeMode: offeredMode,
             interactionMode,

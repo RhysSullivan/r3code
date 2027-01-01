@@ -21,6 +21,7 @@ import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as DateTime from "effect/DateTime";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -40,6 +41,7 @@ import * as ThreadImportService from "../../../orchestration-v2/ThreadImportServ
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../../../persistence/Sqlite.ts";
+import * as TopicProjectStore from "../../../topicProjects/TopicProjectStore.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as Project from "../../../project/ProjectService.ts";
 import * as DocumentText from "../../../provider/DocumentText.ts";
@@ -653,6 +655,85 @@ it.effect("a worker launched by a thread starts with that thread's tool override
   ),
 );
 
+it.effect("a thread launched from a project's chat runs at high unless it names an effort", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const effort = (value: string) => [{ id: "effort", value }];
+      const model = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus" };
+      const callerId = ThreadId.make("thread:project-chat");
+      const { projectId, built, call } = yield* clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        launched,
+        providers: [
+          {
+            instanceId: model.instanceId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+            installed: true,
+            status: "ready",
+            version: null,
+            auth: { status: "authenticated" },
+            checkedAt: "2026-01-01T00:00:00Z",
+            models: [
+              {
+                slug: model.model,
+                name: model.model,
+                isCustom: false,
+                capabilities: {
+                  optionDescriptors: [
+                    {
+                      id: "effort",
+                      label: "Effort",
+                      type: "select",
+                      options: ["low", "medium", "high"].map((id) => ({
+                        id,
+                        label: id,
+                        isDefault: id === "medium",
+                      })),
+                    },
+                  ],
+                },
+              },
+            ],
+            slashCommands: [],
+            skills: [],
+          },
+        ],
+        callerThread: {
+          ...liveThreadShell(callerId, {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            activeRunId: RunId.make("run:project-chat"),
+          }),
+          projectId: ProjectId.make("project:client-target"),
+          providerInstanceId: model.instanceId,
+          modelSelection: { ...model, options: effort("low") },
+        },
+      });
+      const store = Context.get(built, TopicProjectStore.TopicProjectStore);
+      yield* call("t3_thread_launch", { projectId, title: "Ordinary" });
+      yield* call("t3_thread_launch", { projectId, title: "Ordinary", modelSelection: model });
+      const { slug } = yield* store.create({ name: "Kites", summary: "" });
+      yield* store.assignThread(slug, callerId);
+      yield* call("t3_thread_launch", { projectId, title: "In a project" });
+      yield* call("t3_thread_launch", { projectId, title: "Model only", modelSelection: model });
+      yield* call("t3_thread_launch", {
+        projectId,
+        title: "Named",
+        modelSelection: { ...model, options: effort("low") },
+      });
+      expect(launched.map((launch) => launch.modelSelection.options)).toEqual([
+        effort("low"),
+        undefined,
+        effort("high"),
+        effort("high"),
+        effort("low"),
+      ]);
+    }),
+  ),
+);
+
 it.effect("a launch with a model its provider does not advertise creates no thread", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -745,18 +826,15 @@ it.effect("a launch with a model its provider does not advertise creates no thre
       expect(yield* launchWith("claudeAgent", "Opus")).toMatchObject({
         modelSelection: { instanceId: "claudeAgent", model: "Opus" },
       });
-      expect(yield* launchWith("codex", "folder-local")).toMatchObject({
-        modelSelection: {
-          instanceId: "codex",
-          model: "folder-local",
-          // Nobody chose the Fast tier that the user's Codex config sets.
-          options: [{ id: "serviceTier", value: "default" }],
-        },
+      // The tier stays unset, so the Fast tier that the user's Codex config sets applies.
+      const local = yield* launchWith("codex", "folder-local");
+      expect(local).toMatchObject({
+        modelSelection: { instanceId: "codex", model: "folder-local" },
       });
+      expect(local).not.toHaveProperty("modelSelection.options");
       const byDefault = yield* call("t3_thread_launch", { title: "Fix", projectId });
-      expect(byDefault.at(-1)?.result).toMatchObject({
-        modelSelection: { model: "gpt-5.4", options: [{ id: "serviceTier", value: "default" }] },
-      });
+      expect(byDefault.at(-1)?.result).toMatchObject({ modelSelection: { model: "gpt-5.4" } });
+      expect(byDefault.at(-1)?.result).not.toHaveProperty("modelSelection.options");
       expect(launched).toHaveLength(3);
     }),
   ),

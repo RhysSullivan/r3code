@@ -27,6 +27,7 @@ import {
   type ProviderReplayEntry,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { imageNotShownNote } from "@t3tools/provider-core/server/attachmentPrompt";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { PROVIDER_RETRY_BUDGET_MS } from "@t3tools/provider-core/server/failure";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -47,6 +48,7 @@ import { projectComposerContextForProvider } from "@t3tools/shared/composerConte
 import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
 import {
   htmlRenderFromToolItem,
+  sentMessageExtrasFromToolItem,
   sentMessageFromToolItem,
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
@@ -5696,8 +5698,15 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         }));
         yield* Effect.forEach(pages, (p, i) => mcp.recordHtmlRender(threadId, p, refs[i]!));
         const msgs = ["First mid-turn note", "Second mid-turn note"];
-        yield* Effect.forEach(msgs, (m) =>
-          mcp.recordToolResult(threadId, "send_to_user", { message: m }, { sentMessage: m }),
+        // The second one is in the user's Notifications, where only its id leads to it.
+        const inNotifications = [{}, { workDoneId: "w7" }];
+        yield* Effect.forEach(msgs, (m, i) =>
+          mcp.recordToolResult(
+            threadId,
+            "send_to_user",
+            { message: m },
+            { sentMessage: m, ...inNotifications[i] },
+          ),
         );
         const td = (content: string, status: string) => ({ content, status });
         const tc = (tool: string, input: Record<string, unknown>) => ({
@@ -5886,6 +5895,10 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
             return m ? [m] : [];
           }),
           msgs,
+        );
+        assert.deepEqual(
+          dyn.filter((i) => sentMessageFromToolItem(i)).map(sentMessageExtrasFromToolItem),
+          inNotifications,
         );
         const execSend = dyn.findLast((i) => i.toolName === "execute");
         assert.deepEqual(toolOutputImages(execSend?.output), [
@@ -6455,14 +6468,21 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         });
         assert.equal((yield* turn.awaitTerminal()).status, "completed");
         assert.equal(prompts.length, 2);
+        const unseen = (name: string) =>
+          external
+            ? [imageNotShownNote(name, "this OpenCode server may not have T3 Code's files")]
+            : [];
         for (const [i, attachment] of [screenshot, chart].entries()) {
           const path = resolveAttachmentPath({ attachmentsDir, attachment })!;
           assert.deepInclude(prompts[i], {
             text: [
               i === 0 ? "What is in this image?" : "And this one?",
               `[Attached image "${attachment.name}" is saved at: ${path}]`,
+              ...unseen(attachment.name),
               `[Attached image "missing.png" is saved at: ${attachmentsDir}/${missing.id}.png]`,
+              ...unseen("missing.png"),
               `[Attached image "diagram.svg" is saved at: ${attachmentsDir}/${unsupported.id}.svg]`,
+              imageNotShownNote("diagram.svg", "its format, image/svg+xml, cannot be shown to you"),
               `[Attached file "requirements.pdf" is saved at: ${attachmentsDir}/${doc.id}.pdf]`,
             ].join("\n\n"),
           });

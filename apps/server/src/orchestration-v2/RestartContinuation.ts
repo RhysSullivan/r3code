@@ -2,9 +2,12 @@ import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { CommandId, MessageId, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
+  idleCompactionMessageId,
   idleCompactionOf,
   isCompactionCommandMessage,
+  isIdleCompactionRun,
   isOrchestrationV2WorkActive,
+  isNativeMaintenanceCommand,
   type OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
@@ -17,7 +20,7 @@ import type {
 } from "./ProjectionStore.ts";
 
 import * as ServerSettings from "../serverSettings.ts";
-import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
+import { originalTaskId } from "./captain.ts";
 import { isPromptCacheWarm } from "./IdleCompaction.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import {
@@ -28,16 +31,15 @@ import {
   continuationFailedBeforePrompt,
   isAwaitedWork,
   isRestartContinuationSource,
-  cancelledBeforeStart,
   isRestartNoteSource,
+  isSettledRun,
   neverStarted,
-  restartCancelledBackgroundWorkNote,
+  turnRanSince,
   restartContinuationBlockReason,
   restartContinuationNote,
+  restartContinuationPrompt,
+  wakesAfterRestart,
 } from "./RestartBackgroundNote.ts";
-
-const CONTINUE_PROMPT =
-  "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.";
 
 const MAX_CONTINUATION_CHAIN = 3;
 const CONTINUATION_LOOP_WINDOW_MS = 5 * 60 * 1_000;
@@ -56,8 +58,11 @@ export const restartStopRequested = Effect.fn("RestartContinuation.restartStopRe
       fields: ReadonlyArray<K>,
       filter: ProjectionRecordFilter,
     ) => Effect.Effect<ProjectionRecords<K>, E>,
-    thread: Pick<ProjectionRuntimeRecoveryState["thread"], "id" | "lineage" | "forkedFrom">,
-    source: Pick<OrchestrationV2Run, "id" | "delegatedTaskId">,
+    thread: Pick<
+      ProjectionRuntimeRecoveryState["thread"],
+      "id" | "lineage" | "forkedFrom" | "takenOver"
+    >,
+    source: Pick<OrchestrationV2Run, "id" | "delegatedTaskId" | "requestedAt">,
   ) {
     const { turnItems } = yield* getThreadRecords(thread.id, ["turnItems"], {
       turnItemRunIds: [source.id],
@@ -66,9 +71,8 @@ export const restartStopRequested = Effect.fn("RestartContinuation.restartStopRe
     });
     if (turnItems.some((item) => item.runId === source.id && item.type === "run_interrupt_request"))
       return true;
-    const { lineage, forkedFrom } = thread;
-    const taskId =
-      source.delegatedTaskId ?? (forkedFrom?.type === "node" ? forkedFrom.nodeId : undefined);
+    const { lineage } = thread;
+    const taskId = source.delegatedTaskId ?? originalTaskId(thread);
     if (
       lineage.relationshipToParent !== "subagent" ||
       lineage.parentThreadId === null ||
@@ -86,19 +90,29 @@ export const restartStopRequested = Effect.fn("RestartContinuation.restartStopRe
       !isOrchestrationV2WorkActive(task.status)
     )
       return false;
-    return (
-      (yield* getThreadRecords(lineage.parentThreadId, ["turnItems"], {
+    const { turnItems: parentStops } = yield* getThreadRecords(
+      lineage.parentThreadId,
+      ["turnItems"],
+      {
         turnItemTypes: ["run_interrupt_request"],
         turnItemStatuses: ["completed"],
         turnItemRunIds: [task.runId],
-      })).turnItems.length > 0
+      },
+    );
+    // Work can start under a run that was stopped before, or a captain can take it over then.
+    const sinceMs = Math.max(
+      DateTime.toEpochMillis(source.requestedAt),
+      thread.takenOver == null ? 0 : Date.parse(thread.takenOver.at),
+    );
+    return parentStops.some(
+      (item) => DateTime.toEpochMillis(item.startedAt ?? item.updatedAt) >= sinceMs,
     );
   },
 );
 
 /** App-owned delegations continue in their own threads and report back. */
-function hasOpenAwaitedWork(
-  projection: Pick<ProjectionRuntimeRecoveryState, "runs" | "turnItems">,
+function hasOpenBackgroundWork(
+  projection: Pick<ProjectionRuntimeRecoveryState, "thread" | "runs" | "turnItems">,
   providerThread: ProjectionRuntimeRecoveryState["providerThreads"][number],
 ): boolean {
   const openItem = projection.turnItems.some((item) => {
@@ -113,7 +127,7 @@ function hasOpenAwaitedWork(
     const work = cancelledTurnItemWork(item);
     return (
       work !== undefined &&
-      isAwaitedWork(work) &&
+      wakesAfterRestart(projection.thread, work) &&
       awaitingProviderThreadId(item, projection.runs) === providerThread.id
     );
   });
@@ -121,7 +135,7 @@ function hasOpenAwaitedWork(
     openItem ||
     (providerThread.ownerNodeId === null &&
       (providerThread.pendingBackgroundTasks ?? []).some((task) =>
-        isAwaitedWork(cancelledRosterTaskWork(task)),
+        wakesAfterRestart(projection.thread, cancelledRosterTaskWork(task)),
       ))
   );
 }
@@ -140,19 +154,36 @@ export function restartContinuationRun(
   >,
   now: DateTime.Utc,
 ): OrchestrationV2Run | undefined {
-  const run = projection.runs.reduce<OrchestrationV2Run | undefined>(
-    (latest, candidate) =>
-      candidate.status !== "queued" &&
-      !neverStarted(candidate) &&
-      (!latest || runRanAfter(candidate, latest))
-        ? candidate
-        : latest,
-    undefined,
-  );
-  if (!run) return;
+  const latestOf = (runs: ReadonlyArray<OrchestrationV2Run>) =>
+    runs.reduce<OrchestrationV2Run | undefined>(
+      (latest, candidate) =>
+        candidate.status !== "queued" &&
+        !neverStarted(candidate) &&
+        (!latest || runRanAfter(candidate, latest))
+          ? candidate
+          : latest,
+      undefined,
+    );
+  const latest = latestOf(projection.runs);
+  if (!latest) return;
+  if (isIdleCompactionRun(latest)) {
+    // The turn before the summary may still wait on a command. Telling it that the command is gone
+    // comes first, also when the restart cut the summary itself.
+    const waiting = latestOf(projection.runs.filter((run) => !isIdleCompactionRun(run)));
+    const source = waiting && continuableRun(projection, waiting, now);
+    if (source && isSettledRun(source)) return source;
+  }
+  return continuableRun(projection, latest, now);
+}
+
+function continuableRun(
+  projection: Parameters<typeof restartContinuationRun>[0],
+  run: OrchestrationV2Run,
+  now: DateTime.Utc,
+): OrchestrationV2Run | undefined {
   const preparedContinuation =
     run.status === "starting" && run.restartContinuationOfRunId !== undefined;
-  const settled = run.status === "completed" || run.status === "waiting";
+  const settled = isSettledRun(run);
   if (run.status !== "running" && !preparedContinuation && !settled) return;
   if (restartContinuationBlocked(projection, run, now, settled)) return;
   const liveTurnRequired = !preparedContinuation && !settled;
@@ -184,7 +215,7 @@ export function restartContinuationRun(
     (!preparedContinuation && (session.status === "stopped" || session.status === "error"))
   )
     return;
-  if (settled) return hasOpenAwaitedWork(projection, providerThread) ? run : undefined;
+  if (settled) return hasOpenBackgroundWork(projection, providerThread) ? run : undefined;
   if (
     liveTurnRequired &&
     !projection.providerTurns.some(
@@ -197,6 +228,14 @@ export function restartContinuationRun(
     return;
   return run;
 }
+
+/** The message that continues a cut run. A summary's retry stays recognisable as a summary. */
+export const restartContinuationMessageId = (
+  source: Pick<OrchestrationV2Run, "id" | "threadId" | "userMessageId">,
+): MessageId =>
+  isIdleCompactionRun(source)
+    ? idleCompactionMessageId(source.threadId, source.id)
+    : MessageId.make(`message:restart-continuation:${source.id}`);
 
 export const continueRestartedRun = Effect.fn("RestartContinuation.continueRestartedRun")(
   function* (input: {
@@ -213,39 +252,39 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     const enabled = yield* settings.getSettings.pipe(Effect.orElseSucceed(() => null));
     if (!enabled) return yield* skip("settings-unavailable");
     const threads = yield* ThreadManagementService.ThreadManagementService;
-    const messageId = MessageId.make(`message:restart-continuation:${input.sourceRunId}`);
     const projection = yield* threads.getThreadRecords(
       input.threadId,
-      ["messages", "runs", "providerTurns", "attempts", "runtimeRequests", "turnItems"],
-      { messageIds: [messageId], turnItemTypes: ["secret_request"] },
+      ["runs", "providerTurns", "attempts", "runtimeRequests", "turnItems"],
+      { turnItemTypes: ["secret_request"] },
     );
     if (
       !resolveProjectSettings(enabled, projection.thread.projectId).settings
         .continueThreadsAfterServerUpdate
     )
       return yield* skip("disabled");
-    if (projection.messages.some((message) => message.id === messageId))
-      return yield* skip("already-dispatched");
     const source = projection.runs.find((run) => run.id === input.sourceRunId);
     if (!source) return yield* skip("source-not-found");
+    const messageId = restartContinuationMessageId(source);
+    const { messages: sent } = yield* threads.getThreadRecords(input.threadId, ["messages"], {
+      messageIds: [messageId, source.userMessageId],
+    });
+    if (sent.some((message) => message.id === messageId)) return yield* skip("already-dispatched");
     if (
-      !isRestartContinuationSource(source, projection.providerTurns) &&
+      !isRestartContinuationSource(projection.thread, source, projection.providerTurns) &&
       !continuationFailedBeforePrompt(source, projection.providerTurns)
     )
       return yield* skip("source-ineligible");
     const settled = isRestartNoteSource(source, projection.providerTurns);
+    // An agent process that exits by itself often leaves only a dev server behind.
+    if (
+      input.cause === "provider_exit" &&
+      settled &&
+      !(source.restartCancelledBackgroundWork ?? []).some(isAwaitedWork)
+    )
+      return yield* skip("nothing-awaited");
     const reason = restartContinuationBlockReason(projection, source, yield* DateTime.now, settled);
     if (reason) return yield* skip(reason);
-    if (
-      projection.runs.some(
-        (run) =>
-          run.id !== source.id &&
-          run.status !== "queued" &&
-          !cancelledBeforeStart(run) &&
-          runRanAfter(run, source),
-      )
-    )
-      return yield* skip("newer-run");
+    if (turnRanSince(projection.runs, source)) return yield* skip("newer-run");
     if (projection.thread.providerInstanceId !== source.providerInstanceId)
       return yield* skip("provider-changed");
     // A turn that keeps crashing the server would otherwise restart it forever.
@@ -273,9 +312,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
     }
     if (yield* restartStopRequested(threads.getThreadRecords, projection.thread, source))
       return yield* skip("stop-requested");
-    const sourceMessage = (yield* threads.getThreadRecords(input.threadId, ["messages"], {
-      messageIds: [source.userMessageId],
-    })).messages.find((message) => message.id === source.userMessageId);
+    const sourceMessage = sent.find((message) => message.id === source.userMessageId);
     const compact =
       sourceMessage && isCompactionCommandMessage(sourceMessage) ? sourceMessage : undefined;
     if (sourceMessage && isNativeMaintenanceCommand(sourceMessage) && (!compact || settled))
@@ -300,16 +337,7 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       projection.providerTurns,
       projection.attempts,
     );
-    const noteText =
-      note.work.length === 0
-        ? undefined
-        : restartCancelledBackgroundWorkNote(note.work, input.cause);
-    const text =
-      noteText === undefined
-        ? CONTINUE_PROMPT
-        : note.settled
-          ? noteText
-          : `${noteText}\n\n${CONTINUE_PROMPT}`;
+    const text = restartContinuationPrompt(note.work, input.cause);
     yield* threads
       .dispatch({
         type: "message.dispatch",

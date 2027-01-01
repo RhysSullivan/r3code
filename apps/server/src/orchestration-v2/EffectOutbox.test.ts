@@ -32,10 +32,12 @@ import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import {
+  makeMessage,
   makeProviderSession,
   makeProviderThread,
   makeRun,
   makeThread,
+  messageUpdatedEvent,
   providerThreadUpdatedEvent,
   runEvent,
   TEST_PROVIDER_DRIVER,
@@ -280,6 +282,31 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
         SELECT status FROM orchestration_v2_effect_outbox WHERE effect_id = 'effect:unknown-type'
       `;
       assert.equal(row?.status, "failed");
+    }).pipe(Effect.provide(layerIsolatedOutbox)),
+  );
+
+  it.effect("a capture waits for no housekeeping", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      yield* outbox.enqueue([
+        {
+          id: "capture",
+          commandId: CommandId.make("capture"),
+          threadId: ThreadId.make("captured"),
+          request: {
+            type: "checkpoint.capture",
+            runId: RunId.make("run:captured"),
+            scopeId: CheckpointScopeId.make("scope:captured"),
+          },
+        },
+      ]);
+      assert.isTrue(
+        Option.isNone(yield* outbox.claimNext({ workerId: "cleanup", lane: "housekeeping" })),
+      );
+      assert.equal(
+        Option.getOrThrow(yield* outbox.claimNext({ workerId: "control", lane: "control" })).id,
+        "capture",
+      );
     }).pipe(Effect.provide(layerIsolatedOutbox)),
   );
 
@@ -983,7 +1010,7 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
   );
 
   it.effect(
-    "preserves per-thread FIFO across lanes and wakes turns immediately when housekeeping settles",
+    "preserves per-thread FIFO across lanes and wakes turns immediately when a capture settles",
     () =>
       Effect.gen(function* () {
         const outbox = yield* EffectOutbox.EffectOutboxV2;
@@ -1028,7 +1055,7 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
               },
             },
           ]);
-          yield* outbox.notifyAvailable(["housekeeping", "turns"]);
+          yield* outbox.notifyAvailable(["control", "turns"]);
 
           yield* Deferred.await(captureStarted);
           assert.equal(Option.getOrThrow(yield* outbox.get(turnEffectId)).status, "pending");
@@ -1168,110 +1195,141 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
         const projections = yield* ProjectionStore.ProjectionStoreV2;
         const outbox = yield* EffectOutbox.EffectOutboxV2;
         const now = yield* DateTime.now;
-        const threadId = ThreadId.make("thread:shutdown-prepare");
-        const runId = RunId.make("run:shutdown-prepare");
-        const providerThreadId = ProviderThreadId.make("provider-thread:shutdown-prepare");
-        const sessionId = ProviderSessionId.make("session:shutdown-prepare");
-        const attemptId = RunAttemptId.make("attempt:shutdown-prepare");
+        // More than fit into one commit.
+        const threads = Array.from({ length: 33 }, (_, index) => ({
+          threadId: ThreadId.make(`thread:shutdown-prepare:${index}`),
+          runId: RunId.make(`run:shutdown-prepare:${index}`),
+        }));
+        for (const [index, { threadId, runId }] of threads.entries()) {
+          const providerThreadId = ProviderThreadId.make(
+            `provider-thread:shutdown-prepare:${index}`,
+          );
+          const sessionId = ProviderSessionId.make(`session:shutdown-prepare:${index}`);
+          const attemptId = RunAttemptId.make(`attempt:shutdown-prepare:${index}`);
 
-        yield* sink.write({
-          events: [
-            threadCreatedEvent("event:shutdown-prepare:thread", makeThread(threadId, now)),
-            {
-              id: EventId.make("event:shutdown-prepare:session"),
-              type: "provider-session.attached",
-              threadId,
-              occurredAt: now,
-              payload: makeProviderSession(sessionId, now, { status: "running" }),
-            },
-            providerThreadUpdatedEvent(
-              "event:shutdown-prepare:provider-thread",
-              makeProviderThread(threadId, providerThreadId, now, {
-                providerSessionId: sessionId,
-                status: "active",
-                nativeThreadRef: {
-                  driver: TEST_PROVIDER_DRIVER,
-                  nativeId: "saved-native-thread",
-                  strength: "strong",
-                },
-              }),
-            ),
-            runEvent(
-              "event:shutdown-prepare:run",
-              "run.created",
-              makeRun(threadId, runId, now, {
-                providerThreadId,
-                activeAttemptId: attemptId,
-                status: "running",
-              }),
-            ),
-            {
-              id: EventId.make("event:shutdown-prepare:attempt"),
-              type: "run-attempt.created",
-              threadId,
-              runId,
-              occurredAt: now,
-              payload: {
-                id: attemptId,
+          yield* sink.write({
+            events: [
+              threadCreatedEvent(
+                `event:shutdown-prepare:thread:${index}`,
+                makeThread(threadId, now),
+              ),
+              {
+                id: EventId.make(`event:shutdown-prepare:session:${index}`),
+                type: "provider-session.attached",
+                threadId,
+                occurredAt: now,
+                payload: makeProviderSession(sessionId, now, { status: "running" }),
+              },
+              providerThreadUpdatedEvent(
+                `event:shutdown-prepare:provider-thread:${index}`,
+                makeProviderThread(threadId, providerThreadId, now, {
+                  providerSessionId: sessionId,
+                  status: "active",
+                  nativeThreadRef: {
+                    driver: TEST_PROVIDER_DRIVER,
+                    nativeId: `saved-native-thread:${index}`,
+                    strength: "strong",
+                  },
+                }),
+              ),
+              runEvent(
+                `event:shutdown-prepare:run:${index}`,
+                "run.created",
+                makeRun(threadId, runId, now, {
+                  providerThreadId,
+                  activeAttemptId: attemptId,
+                  status: "running",
+                }),
+              ),
+              {
+                id: EventId.make(`event:shutdown-prepare:attempt:${index}`),
+                type: "run-attempt.created",
+                threadId,
                 runId,
-                attemptOrdinal: 1,
-                providerInstanceId: TEST_PROVIDER_INSTANCE_ID,
-                providerThreadId,
-                rootNodeId: NodeId.make("node:shutdown-prepare"),
-                providerTurnId: ProviderTurnId.make("provider-turn:shutdown-prepare"),
-                reason: "initial",
-                status: "running",
-                startedAt: now,
-                completedAt: null,
+                occurredAt: now,
+                payload: {
+                  id: attemptId,
+                  runId,
+                  attemptOrdinal: 1,
+                  providerInstanceId: TEST_PROVIDER_INSTANCE_ID,
+                  providerThreadId,
+                  rootNodeId: NodeId.make(`node:shutdown-prepare:${index}`),
+                  providerTurnId: ProviderTurnId.make(`provider-turn:shutdown-prepare:${index}`),
+                  reason: "initial",
+                  status: "running",
+                  startedAt: now,
+                  completedAt: null,
+                },
               },
-            },
-            {
-              id: EventId.make("event:shutdown-prepare:provider-turn"),
-              type: "provider-turn.updated",
-              threadId,
-              runId,
-              driver: TEST_PROVIDER_DRIVER,
-              occurredAt: now,
-              payload: {
-                id: ProviderTurnId.make("provider-turn:shutdown-prepare"),
-                providerThreadId,
-                nodeId: NodeId.make("node:shutdown-prepare"),
-                runAttemptId: attemptId,
-                nativeTurnRef: null,
-                ordinal: 1,
-                status: "running",
-                startedAt: now,
-                completedAt: null,
+              {
+                id: EventId.make(`event:shutdown-prepare:provider-turn:${index}`),
+                type: "provider-turn.updated",
+                threadId,
+                runId,
+                driver: TEST_PROVIDER_DRIVER,
+                occurredAt: now,
+                payload: {
+                  id: ProviderTurnId.make(`provider-turn:shutdown-prepare:${index}`),
+                  providerThreadId,
+                  nodeId: NodeId.make(`node:shutdown-prepare:${index}`),
+                  runAttemptId: attemptId,
+                  nativeTurnRef: null,
+                  ordinal: 1,
+                  status: "running",
+                  startedAt: now,
+                  completedAt: null,
+                },
               },
-            },
-          ],
-        });
+            ],
+          });
+        }
 
-        assert.include(
-          yield* projections.getRecoveryThreadIds("restart-continuations", { exclude: [] }),
-          threadId,
+        assert.includeMembers(
+          [...(yield* projections.getRecoveryThreadIds("restart-continuations", { exclude: [] }))],
+          threads.map(({ threadId }) => threadId),
         );
+        const writes: Array<number> = [];
+        let failing: string | undefined;
         const recovery = yield* ProviderRuntimeRecovery.make.pipe(
           Effect.provide(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true })),
+          Effect.provideService(EventSink.EventSinkV2, {
+            ...sink,
+            writeWithEffects: (input) => {
+              writes.push(input.effects.length);
+              return writes.length === 1 ||
+                input.effects.some((effect) => effect.threadId === failing)
+                ? Effect.fail(new EventSink.EventSinkWriteError({ eventCount: 0, cause: "busy" }))
+                : sink.writeWithEffects(input);
+            },
+          }),
         );
-        yield* recovery.prepareForShutdown;
-        yield* recovery.prepareForShutdown;
+        assert.isTrue(yield* recovery.prepareForShutdown);
+        // The first group fails, so each of its threads gets a write of its own.
+        assert.deepEqual(writes, [32, ...Array.from({ length: 32 }, () => 1), 1]);
+        writes.length = 1;
+        assert.isTrue(yield* recovery.prepareForShutdown);
+        assert.deepEqual(writes.slice(1), [32, 1]);
+        // An update must not end the server early while one thread has no note.
+        failing = threads[0]!.threadId;
+        assert.isFalse(yield* recovery.prepareForShutdown);
 
-        const effects = yield* outbox.listByCommandId(
-          CommandId.make(`command:restart-prepare:${runId}`),
-        );
-        assert.lengthOf(effects, 1);
-        assert.equal(effects[0]?.status, "pending");
-        assert.deepEqual(effects[0]?.request, {
-          type: "provider-runtime.continue",
-          sourceRunId: runId,
-          processLossCount: 0,
-        });
-        yield* outbox.cancelUnsettled({
-          threadId,
-          effectTypes: ["provider-runtime.continue"],
-          reason: "fixture complete",
-        });
+        for (const { threadId, runId } of threads) {
+          const effects = yield* outbox.listByCommandId(
+            CommandId.make(`command:restart-prepare:${runId}`),
+          );
+          assert.lengthOf(effects, 1);
+          assert.equal(effects[0]?.status, "pending");
+          assert.deepEqual(effects[0]?.request, {
+            type: "provider-runtime.continue",
+            sourceRunId: runId,
+            processLossCount: 0,
+          });
+          yield* outbox.cancelUnsettled({
+            threadId,
+            effectTypes: ["provider-runtime.continue"],
+            reason: "fixture complete",
+          });
+        }
       }),
   );
 
@@ -1353,5 +1411,76 @@ it.layer(layerTest)("EffectOutboxV2 and EffectWorkerV2", (it) => {
         assert.equal(reclaimed.attemptCount, 2);
         yield* outbox.succeed({ effectId: reclaimed.id, workerId: "recovery-worker" });
       }),
+  );
+
+  // regression: after a restart, all the threads that went on by themselves were
+  // ahead of whatever the user wrote.
+  it.effect("the user's message, and the turn it waits behind, overtake every other start", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const key = "outbox-user-first";
+      const thread = (name: string) => makeThread(ThreadId.make(`thread:${key}:${name}`), now);
+      /** A turn that waits for its start, asked for by the user or by an agent. */
+      const ask = (
+        owner: ReturnType<typeof thread>,
+        name: string,
+        createdBy: "user" | "agent",
+        status: "starting" | "queued" = "starting",
+      ) => {
+        const run = makeRun(owner.id, RunId.make(`run:${key}:${name}`), now, {
+          status,
+          ordinal: status === "queued" ? 2 : 1,
+        });
+        const effectId = `effect:${key}:${name}`;
+        return sink
+          .commitCommand({
+            commandId: CommandId.make(`command:${key}:${name}`),
+            threadId: owner.id,
+            commandType: "message.dispatch",
+            acceptedAt: now,
+            events: [
+              ...(status === "queued" ? [] : [threadCreatedEvent(`thread:${key}:${name}`, owner)]),
+              messageUpdatedEvent(
+                `message:${key}:${name}`,
+                makeMessage(owner.id, run.userMessageId, now, {
+                  role: "user",
+                  runId: run.id,
+                  createdBy,
+                }),
+              ),
+              runEvent(`run:${key}:${name}`, "run.created", run),
+            ],
+            effects:
+              status === "queued"
+                ? []
+                : [
+                    {
+                      id: effectId,
+                      commandId: CommandId.make(`command:${key}:${name}`),
+                      threadId: owner.id,
+                      request: { type: "provider-turn.start", runId: run.id },
+                    },
+                  ],
+          })
+          .pipe(Effect.as(effectId));
+      };
+      const claim = outbox
+        .claimNext({ workerId: key, lane: "first" })
+        .pipe(Effect.map(Option.map((effect) => effect.id)));
+
+      const resumed = thread("resumed");
+      const resumedStart = yield* ask(resumed, "resumed", "agent");
+      yield* ask(thread("other"), "other", "agent");
+      assert.isTrue(Option.isNone(yield* claim), "agents' turns do not use the user's lane");
+
+      const mine = yield* ask(thread("mine"), "mine", "user");
+      assert.deepEqual(yield* claim, Option.some(mine));
+
+      yield* ask(resumed, "to-resumed", "user", "queued");
+      assert.deepEqual(yield* claim, Option.some(resumedStart));
+      assert.isTrue(Option.isNone(yield* claim));
+    }),
   );
 });

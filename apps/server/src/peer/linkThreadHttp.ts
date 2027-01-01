@@ -5,6 +5,7 @@ import {
   OrchestrationV2ThreadStreamItem,
 } from "@t3tools/contracts/orchestrationV2";
 import {
+  PEER_LINK_THREAD_FILE_ROUTE,
   PEER_LINK_THREAD_HISTORY_ROUTE,
   PEER_LINK_THREAD_ITEM_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
@@ -13,6 +14,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -20,10 +22,13 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
+import { resolveThreadFile } from "../assets/AssetAccess.ts";
+import { openMediaFile, streamMediaFile } from "../assets/MediaFile.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import { eventStreamResponse } from "../eventStreamResponse.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { subscribeOrchestrationV2Thread } from "../ws.ts";
 import { linkedSnapshotHash } from "./linkedSnapshotHash.ts";
@@ -70,6 +75,8 @@ const admitLink = Effect.gen(function* () {
   }
   return {
     threadId: shell.value.id,
+    shell: shell.value,
+    client: client.value,
     params,
     linkExpiresAt: client.value.linkExpiresAt,
     /** Completes once the link's session no longer admits it. */
@@ -180,5 +187,56 @@ const itemRoute = HttpRouter.add(
   }),
 );
 
+/**
+ * A file the thread's text names, which its reader on the linking environment cannot open there. A
+ * link with full access may read what a thread in full access may, as its own agents here can. Any
+ * other gets only the files in the folder of a thread it started itself.
+ */
+const fileRoute = HttpRouter.add(
+  "GET",
+  PEER_LINK_THREAD_FILE_ROUTE,
+  Effect.gen(function* () {
+    const admitted = yield* admitLink;
+    if (HttpServerResponse.isHttpServerResponse(admitted)) return admitted;
+    const { client, params, shell } = admitted;
+    const named = params.get("path");
+    if (!named || named.includes("\0")) return refusal(400, "invalid_request");
+    const hasFullAccess = client.access === "full-access";
+    if (!hasFullAccess && shell.linkOrigin?.sessionId !== client.sessionId) {
+      return refusal(403, "not_this_links_thread");
+    }
+    const projects = yield* ProjectService.ProjectService;
+    const workspaceRoot =
+      shell.worktreePath ??
+      (yield* projects.getById(shell.projectId).pipe(
+        Effect.map(Option.getOrUndefined),
+        Effect.orElseSucceed(() => undefined),
+      ))?.workspaceRoot;
+    if (workspaceRoot === undefined) return refusal(404, "no_such_file");
+    return yield* Effect.gen(function* () {
+      const resolved = yield* resolveThreadFile({
+        path: named,
+        workspaceRoot,
+        anywhere: hasFullAccess && shell.runtimeMode === "full-access",
+      });
+      const file = resolved === null ? null : yield* openMediaFile(resolved);
+      if (file === null) return refusal(404, "no_such_file");
+      const headers = { ...NO_STORE, "content-length": String(file.info.size) };
+      const body = file.info.size === 0n ? Stream.empty : streamMediaFile(file, 0n, file.info.size);
+      if (body === null) return refusal(413, "too_large");
+      return withLinkExpiry(
+        HttpServerResponse.stream(body, { headers, contentType: "application/octet-stream" }),
+        admitted.linkExpiresAt,
+      );
+    }).pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not read a file for a linked environment", { cause }).pipe(
+          Effect.as(refusal(500, "file_read_failed")),
+        ),
+      ),
+    );
+  }),
+);
+
 /** What an environment serves of its threads to the environments linked to it. */
-export const layer = Layer.mergeAll(streamRoute, historyRoute, itemRoute);
+export const layer = Layer.mergeAll(streamRoute, historyRoute, itemRoute, fileRoute);

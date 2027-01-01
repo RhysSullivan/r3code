@@ -140,7 +140,7 @@ describe("Spec: Provider Switch & Context Handoff", () => {
       Story.when(Thread.send(t, "keep planning")),
       Story.turnStarts(t, /keep planning$/),
       Story.when(Thread.queue(t, "then summarize")),
-      Story.when(Thread.respond(t, "ask", { answers: { q: "Yes" } })),
+      Story.when(Thread.respond(t, "ask", { answers: { q: "Yes" }, createdBy: "user" })),
       // A turn on another session can't take the answer, so Send now only moves it to the front.
       Story.when(Thread.promoteQueued(t, 1)),
       Story.when(Thread.promoteQueued(t)),
@@ -174,7 +174,7 @@ describe("Spec: Provider Switch & Context Handoff", () => {
         Story.turnStarts(t, /check the branches/),
         Story.emit(Provider.assistantMessage(t, "REPORT_1")),
         Story.emit(Provider.turnCompleted(t)),
-        Story.when(Thread.respond(t, "first", { answers: { q: "Yes" } })),
+        Story.when(Thread.respond(t, "first", { createdBy: "user", answers: { q: "Yes" } })),
         Story.call(codex.startTurn, {
           threadId: t,
           text: /^(?![\s\S]*REPORT_1)[\s\S]*Delete these\?\nYes$/,
@@ -184,7 +184,7 @@ describe("Spec: Provider Switch & Context Handoff", () => {
         Story.call(codex.startTurn, { threadId: t, text: /REPORT_1[\s\S]*yes$/ }),
         Story.fail(codex.startTurn, refused),
         // The unsent "yes" goes along with this answer and may be about the report.
-        Story.when(Thread.respond(t, "second", { answers: { q: "Yes" } })),
+        Story.when(Thread.respond(t, "second", { createdBy: "user", answers: { q: "Yes" } })),
         Story.turnStarts(t, /REPORT_1[\s\S]*Delete these\?\nYes$/),
       );
     },
@@ -831,7 +831,7 @@ describe("Spec: Provider Switch & Context Handoff", () => {
   );
 
   it.effect(
-    "[#62929] queued messages that name their model do not follow a scheduled run queued ahead of them",
+    "[#62929] queued messages that name their model stay out of the conversation of a scheduled run queued before them",
     () => {
       const t = Thread.ref("queued-behind-queued-schedule");
       return story(
@@ -849,15 +849,16 @@ describe("Spec: Provider Switch & Context Handoff", () => {
         Story.emit(Provider.turnCompleted(t)),
         Story.call(codex.unloadThread, { threadId: t }),
         Story.succeed(codex.unloadThread),
-        Story.turnStarts(t, /daily check/, { provider: claude }),
-        Story.emit(Provider.turnCompleted(t)),
+        // The user's messages go before the schedule that was queued first.
         Story.turnStarts(t, /CODEX_PLAN[\s\S]*queued reply/, { provider: claude }),
         Story.emit(Provider.turnCompleted(t)),
         Story.turnStarts(t, "second reply", { provider: claude }),
+        Story.emit(Provider.turnCompleted(t)),
+        Story.turnStarts(t, /daily check/, { provider: claude }),
         Story.projection(t, (p) => {
-          const runs = p.runs.toSorted((a, b) => a.ordinal - b.ordinal);
-          assert.notEqual(runs[2]?.providerThreadId, runs[1]?.providerThreadId);
-          assert.equal(runs[3]?.providerThreadId, runs[2]?.providerThreadId);
+          const [, queued, second, scheduled] = p.runs.toSorted((a, b) => a.ordinal - b.ordinal);
+          assert.equal(second?.providerThreadId, queued?.providerThreadId);
+          assert.notEqual(scheduled?.providerThreadId, second?.providerThreadId);
         }),
       );
     },

@@ -1,3 +1,4 @@
+import { isHiddenAgentTool } from "@t3tools/shared/personalSwitches";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import { graphemePrefix } from "@t3tools/shared/graphemes";
 import { hasThreadLinks } from "@t3tools/shared/threadLinks";
@@ -19,8 +20,10 @@ import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
+import type { ServerSettings as ServerSettingsValue } from "@t3tools/contracts/settings";
 import * as Stream from "effect/Stream";
 import type * as Types from "effect/Types";
 import * as AiError from "effect/ai/AiError";
@@ -74,8 +77,13 @@ import {
   MAX_REPORTED_DEPTH,
   toolOutcome,
 } from "../telemetry/ProviderDimensions.ts";
-import { advertisedJsonSchema, linkOnlyParameters } from "./advertisedJsonSchema.ts";
+import {
+  advertisedJsonSchema,
+  linkOnlyParameters,
+  RepairArguments,
+} from "./advertisedJsonSchema.ts";
 import * as McpClientInput from "./McpClientInput.ts";
+import { CAPTAIN_TOOL_REFUSAL, CAPTAIN_TOOLS } from "./captainTools.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
@@ -84,6 +92,7 @@ import * as McpWebhookTransport from "./McpWebhookTransport.ts";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import {
   compactT3McpToolOutput,
+  MESSAGE_USER_TOOL_NAME,
   MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
   MAX_TOOL_OUTPUT_IMAGES,
 } from "@t3tools/shared/toolOutput";
@@ -103,15 +112,29 @@ import { FeedbackToolkit } from "./toolkits/feedback/tools.ts";
 import * as Feedback from "../feedback/FeedbackService.ts";
 import { EnvironmentToolkit } from "./toolkits/environment/tools.ts";
 import * as EnvironmentHandlers from "./toolkits/environment/handlers.ts";
+import * as GroupHandlers from "./toolkits/group/handlers.ts";
+import { GroupToolkit } from "./toolkits/group/tools.ts";
+import * as AgentGroupStore from "../agentGroups/AgentGroupStore.ts";
+import * as AgentMessageSearch from "../agentGroups/AgentMessageSearch.ts";
+import * as ResponsibilityHandlers from "./toolkits/responsibility/handlers.ts";
+import { ResponsibilityToolkit } from "./toolkits/responsibility/tools.ts";
 import { ThemeToolkit } from "./toolkits/theme/tools.ts";
 import * as ThemeHandlers from "./toolkits/theme/handlers.ts";
 import { HomeWidgetToolkit } from "./toolkits/homeWidgets/tools.ts";
 import * as HomeWidgetHandlers from "./toolkits/homeWidgets/handlers.ts";
 import { ProjectToolkit } from "./toolkits/project/tools.ts";
 import * as ProjectHandlers from "./toolkits/project/handlers.ts";
+import { ClaudeProjectToolkit } from "./toolkits/claudeProject/tools.ts";
+import * as ClaudeProjectHandlers from "./toolkits/claudeProject/handlers.ts";
+import * as LinkedMentions from "../peer/LinkedMentions.ts";
+import * as ChatNotificationStore from "../topicProjects/ChatNotificationStore.ts";
+import * as TopicProjectStore from "../topicProjects/TopicProjectStore.ts";
 import { AttachmentToolkit } from "./toolkits/attachment/tools.ts";
 import * as AttachmentHandlers from "./toolkits/attachment/handlers.ts";
 import { ThreadToolkit } from "./toolkits/thread/tools.ts";
+import * as ScriptChecks from "../scheduledTasks/ScriptChecks.ts";
+import * as AskHandlers from "./toolkits/ask/handlers.ts";
+import { AskToolkit } from "./toolkits/ask/tools.ts";
 import { WorkflowToolkit } from "./toolkits/workflow/tools.ts";
 import * as WorkflowHandlers from "./toolkits/workflow/handlers.ts";
 import * as ThreadHandlers from "./toolkits/thread/handlers.ts";
@@ -144,10 +167,13 @@ import {
 import * as HtmlHandlers from "./toolkits/html/handlers.ts";
 import { MessageToolkit } from "./toolkits/message/tools.ts";
 import * as MessageHandlers from "./toolkits/message/handlers.ts";
+import { makeMessageOrder } from "./toolkits/message/messageOrder.ts";
 import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
 import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
 import { routineSpan } from "@t3tools/shared/observability";
+import * as UserHoldHandlers from "./toolkits/userHold/handlers.ts";
+import { UserHoldToolkit } from "./toolkits/userHold/tools.ts";
 
 const mcpResourceMetadataUrl = (request: HttpServerRequest.HttpServerRequest) =>
   requestUrl(request).pipe(
@@ -331,30 +357,62 @@ const withModeLimit = (
 
 const decodeSenderThread = Schema.decodeUnknownOption(OrchestrationV2LinkedSender);
 
-/** Records the thread a linked environment calls for; a malformed header only loses the name. */
+/** The thread a linked environment names in a header; a malformed one only loses the name. */
+const threadInHeader = (header: string | undefined): OrchestrationV2LinkedSender | undefined => {
+  const [environmentId, threadId, title, ...rest] = header?.trim().split("/") ?? [];
+  if (environmentId === undefined || threadId === undefined || title === undefined)
+    return undefined;
+  if (rest.length > 0) return undefined;
+  try {
+    return Option.getOrUndefined(
+      decodeSenderThread({
+        environmentId: decodeURIComponent(environmentId),
+        threadId: decodeURIComponent(threadId),
+        title: decodeURIComponent(title),
+      }),
+    );
+  } catch {
+    return undefined;
+  }
+};
+
+/** Records the thread a linked environment calls for, and the chat that thread belongs to. */
 const withSenderThread = (
   invocation: McpInvocationContext.McpInvocationScope,
   request: HttpServerRequest.HttpServerRequest,
 ): McpInvocationContext.McpInvocationScope => {
-  const header = request.headers[McpInvocationContext.SENDER_THREAD_HEADER];
-  if (header === undefined || invocation.client?.linked !== true) return invocation;
-  const [environmentId, threadId, title, ...rest] = header.trim().split("/");
-  if (environmentId === undefined || threadId === undefined || title === undefined)
+  if (invocation.client?.linked !== true) return invocation;
+  const senderThread = threadInHeader(request.headers[McpInvocationContext.SENDER_THREAD_HEADER]);
+  if (senderThread === undefined) return invocation;
+  const listedChat = threadInHeader(request.headers[McpInvocationContext.LISTED_CHAT_HEADER]);
+  return {
+    ...invocation,
+    client: {
+      ...invocation.client,
+      senderThread,
+      ...(listedChat === undefined ? {} : { listedChat }),
+    },
+  };
+};
+
+/** Records the thread here that the sender works for; a malformed header only loses it. */
+const withWorksFor = (
+  invocation: McpInvocationContext.McpInvocationScope,
+  request: HttpServerRequest.HttpServerRequest,
+): McpInvocationContext.McpInvocationScope => {
+  const header = request.headers[McpInvocationContext.WORKS_FOR_HEADER];
+  const client = invocation.client;
+  if (header === undefined || client?.linked !== true || client.senderThread === undefined) {
     return invocation;
-  if (rest.length > 0) return invocation;
-  let decoded: Option.Option<OrchestrationV2LinkedSender>;
+  }
   try {
-    decoded = decodeSenderThread({
-      environmentId: decodeURIComponent(environmentId),
-      threadId: decodeURIComponent(threadId),
-      title: decodeURIComponent(title),
-    });
+    const worksFor = decodeURIComponent(header.trim());
+    return worksFor === ""
+      ? invocation
+      : { ...invocation, client: { ...client, worksFor: ThreadId.make(worksFor) } };
   } catch {
     return invocation;
   }
-  return Option.isNone(decoded)
-    ? invocation
-    : { ...invocation, client: { ...invocation.client, senderThread: decoded.value } };
 };
 
 /** Same bound as a client name at registration (`McpOAuth`). */
@@ -398,17 +456,20 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       agentFeedback: settings.agentFeedback.mode,
       workflows: settings.workflowsEnabled,
       threadGroups: settings.threadGroupsEnabled,
+      agentGroups: settings.agentGroupsEnabled,
     })),
     Effect.orElseSucceed(() => ({
       agentFeedback: "off" as const,
       workflows: false,
       threadGroups: false,
+      agentGroups: false,
     })),
   );
   const pullRequests = yield* Effect.serviceOption(PullRequestService.PullRequestService);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const sessions = yield* Effect.serviceOption(SessionStore.SessionStore);
   const environment = yield* Effect.serviceOption(ServerEnvironment.ServerEnvironment);
+  const scripts = yield* Effect.serviceOption(ScriptChecks.ScriptChecks);
   // The descriptor reads files, and every forwarded call passes here.
   const environmentLabel = yield* Effect.cachedWithTTL(
     Option.isNone(environment)
@@ -529,6 +590,25 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       Effect.map(Option.getOrUndefined),
     );
   });
+  const environmentId = Option.isNone(environment)
+    ? undefined
+    : yield* environment.value.getEnvironmentId;
+  const scriptInvocation = (token: string): McpInvocationContext.McpInvocationScope | undefined => {
+    const script = Option.isSome(scripts) ? scripts.value.resolve(token) : undefined;
+    if (script === undefined || environmentId === undefined) return undefined;
+    return {
+      environmentId,
+      capabilities: new Set(["orchestration"]),
+      issuedAt: 0,
+      requestNamespace: script.runId,
+      thread:
+        script.author === null
+          ? undefined
+          : { ...script.author, providerSessionId: script.runId, subagent: false },
+      client: undefined,
+      script,
+    };
+  };
   const authenticateRequest = Effect.fn("McpHttpServer.authenticateRequest")(function* (
     request: HttpServerRequest.HttpServerRequest,
   ) {
@@ -536,6 +616,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     const token = parseBearerToken(request) ?? "";
     const invocation =
       (yield* registry.resolve(token)) ??
+      scriptInvocation(token) ??
       (Option.isSome(clients) && token.length > 0
         ? yield* clients.value.authenticate(request)
         : undefined);
@@ -557,12 +638,15 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       });
     }
     const asked = withModeLimit(
-      withLinkLabel(yield* withReceiverLabel(withSenderThread(invocation, request)), request),
+      withLinkLabel(
+        yield* withReceiverLabel(withWorksFor(withSenderThread(invocation, request), request)),
+        request,
+      ),
       request,
     );
     if (asked === undefined) return invalidModeLimit;
     const limited = McpInvocationContext.withRuntimeModeCeiling(asked, runtimeModeCeiling);
-    const { agentFeedback, workflows, threadGroups } = yield* settingsFlags;
+    const { agentFeedback, workflows, threadGroups, agentGroups } = yield* settingsFlags;
     if (limited.client?.linked === true && linksDisabled !== undefined) {
       return linkedEnvironmentsOff;
     }
@@ -580,6 +664,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       agentFeedback,
       workflows,
       threadGroups,
+      agentGroups,
       origin,
       ...(forge === undefined ? {} : { forge }),
       ...(toolExposure === undefined ? {} : { toolExposure }),
@@ -857,6 +942,7 @@ const decodeJsonText = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.U
  * Rejects top-level arguments the advertised schema does not list, naming them, and the same inside
  * `delegate_task`'s `target`, where a dropped key runs the task on another model. Other nested objects stay
  * lenient: the advertised schema merges tagged unions, so strict decoding would reject keys agents were shown.
+ * A tool with `RepairArguments` can take what it does not list.
  */
 const advertisedArgumentsOnly = (tool: Tool.Any) => {
   const { properties } = advertisedJsonSchema(tool);
@@ -869,8 +955,10 @@ const advertisedArgumentsOnly = (tool: Tool.Any) => {
     Predicate.isObject(targetSchema) && Predicate.isObject(targetSchema.properties)
       ? new Set(Object.keys(targetSchema.properties).map((key) => `target.${key}`))
       : undefined;
-  return Schema.Record(Schema.String, Schema.Unknown).check(
+  const repair = Context.get(tool.annotations, RepairArguments);
+  const sent = Schema.Record(Schema.String, Schema.Unknown).check(
     Schema.makeFilter((input) => {
+      if (repair(input) !== undefined) return undefined;
       const unknown = Object.keys(input).filter((key) => !accepted.has(key));
       if (unknown.length > 0) return unknownArgumentsMessage(unknown, acceptedText);
       if (acceptedTarget === undefined) return undefined;
@@ -886,6 +974,15 @@ const advertisedArgumentsOnly = (tool: Tool.Any) => {
         ? undefined
         : unknownArgumentsMessage(unknownTarget, [...acceptedTarget].join(", "));
     }),
+  );
+  return sent.pipe(
+    Schema.decodeTo(
+      Schema.Record(Schema.String, Schema.Unknown),
+      SchemaTransformation.transform({
+        decode: (input) => repair(input) ?? input,
+        encode: (input) => input,
+      }),
+    ),
   );
 };
 
@@ -1650,6 +1747,26 @@ const withToolResultCapture = Effect.fn("McpHttpServer.withToolResultCapture")(f
   return yield* registration.pipe(Effect.provideService(McpServer.McpServer, capturingServer));
 });
 
+// A quiet task can outlast a tunnel's idle timeout. Keep its one POST alive without
+// re-reading the thread. Only linked followers send both a question cursor and a progress token.
+const withFollowerProgress = Effect.fnUntraced(function* <A, E, R>(
+  server: McpServer.McpServer["Service"],
+  wait: Effect.Effect<A, E, R>,
+) {
+  const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+  if (Option.getOrUndefined(scope)?.questionCursor === undefined) return yield* wait;
+  const progressToken = (yield* McpSchema.McpRequestContext).requestMetadata?.progressToken;
+  if (typeof progressToken !== "string") return yield* wait;
+  let progress = 0;
+  const heartbeat = Effect.sleep("25 seconds").pipe(
+    Effect.andThen(() =>
+      server.notifications["notifications/progress"]({ progressToken, progress: ++progress }),
+    ),
+    Effect.forever,
+  );
+  return yield* Effect.raceFirst(wait, heartbeat);
+});
+
 /** Each tool call gets a span named for its tool; arguments stay out, as they carry prompts and IDs. */
 const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, R>(
   registration: Effect.Effect<A, E, R>,
@@ -1672,7 +1789,10 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                 "mcp.tool.name": name,
               },
             },
-            () => options.handle(payload),
+            () =>
+              name === "t3_thread_wait"
+                ? withFollowerProgress(server, options.handle(payload))
+                : options.handle(payload),
           ),
       });
     }),
@@ -1710,6 +1830,26 @@ const withClientInput = Effect.fn("McpHttpServer.withClientInput")(function* <A,
     }),
   });
   return yield* registration.pipe(Effect.provideService(McpServer.McpServer, askingServer));
+});
+
+/** A captain's messages reach the user in the order it wrote them, also when one is refused. */
+const withMessageOrder = Effect.fn("McpHttpServer.withMessageOrder")(function* <A, E, R>(
+  registration: Effect.Effect<A, E, R>,
+) {
+  const server = yield* McpServer.McpServer;
+  const sessions = yield* Effect.serviceOption(McpProviderSessions.McpProviderSessions);
+  const inOrder = makeMessageOrder(Option.getOrUndefined(sessions));
+  const orderingServer = McpServer.McpServer.of({
+    ...server,
+    addTool: Effect.fn("McpServer.addTool", { attributes: routineSpan })(function (options) {
+      return server.addTool(
+        options.tool.name === MESSAGE_USER_TOOL_NAME
+          ? { ...options, handle: (payload) => inOrder(options.handle(payload)) }
+          : options,
+      );
+    }),
+  });
+  return yield* registration.pipe(Effect.provideService(McpServer.McpServer, orderingServer));
 });
 
 /** `McpServer.registerToolkit` advertises the full codec schema; agents get the compact one. */
@@ -1767,7 +1907,12 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
       withToolResultCapture(
         withToolSpans(
           withClientInput(
-            withAdvertisedSchemas(toolkit, McpServer.registerToolkit(decodeAsAdvertised(toolkit))),
+            withMessageOrder(
+              withAdvertisedSchemas(
+                toolkit,
+                McpServer.registerToolkit(decodeAsAdvertised(toolkit)),
+              ),
+            ),
           ),
         ),
       ),
@@ -1824,12 +1969,26 @@ export const layerPreviewToolkit = Layer.mergeAll(
 export const layerOrchestratorToolkit = servedToolkitRegistration(
   OrchestratorToolkit,
   OrchestratorHandlers.layer,
-).pipe(Layer.provide(OrchestratorMcpService.layer), Layer.provide(ThreadMetadataMcpService.layer));
+).pipe(
+  Layer.provide(OrchestratorMcpService.layer.pipe(Layer.provide(TopicProjectStore.layer))),
+  Layer.provide(TopicProjectStore.layer),
+  Layer.provide(ThreadMetadataMcpService.layer),
+);
 
 export const layerThreadToolkit = servedToolkitRegistration(ThreadToolkit, ThreadHandlers.layer);
+const layerAskToolkit = servedToolkitRegistration(AskToolkit, AskHandlers.layer);
 const layerWorkflowToolkit = servedToolkitRegistration(WorkflowToolkit, WorkflowHandlers.layer);
 
-export const layerMessageToolkit = servedToolkitRegistration(MessageToolkit, MessageHandlers.layer);
+export const layerMessageToolkit = servedToolkitRegistration(
+  MessageToolkit,
+  MessageHandlers.layer,
+).pipe(
+  Layer.provide(ChatNotificationStore.layer),
+  Layer.provide(LinkedMentions.layer),
+  Layer.provide(AgentGroupStore.layer),
+  Layer.provide(TopicProjectStore.layer),
+  Layer.provide(HtmlRender.layer),
+);
 
 const layerWorktreeToolkitRegistration = servedToolkitRegistration(
   WorktreeToolkit,
@@ -1862,7 +2021,23 @@ const layerHomeWidgetToolkit = Layer.unwrap(
 export const layerProjectRegistration = servedToolkitRegistration(
   ProjectToolkit,
   ProjectHandlers.layer,
+).pipe(Layer.provide(TopicProjectStore.layer));
+
+// The store the app's routes use too, by layer memoization, so moves from both take turns.
+export const layerClaudeProjectToolkit = servedToolkitRegistration(
+  ClaudeProjectToolkit,
+  ClaudeProjectHandlers.layer,
+).pipe(Layer.provide(TopicProjectStore.layer));
+
+const layerGroupToolkit = servedToolkitRegistration(GroupToolkit, GroupHandlers.layer).pipe(
+  Layer.provide(AgentGroupStore.layer),
+  Layer.provide(AgentMessageSearch.layer),
 );
+
+export const layerResponsibilityToolkit = servedToolkitRegistration(
+  ResponsibilityToolkit,
+  ResponsibilityHandlers.layer,
+).pipe(Layer.provide(TopicProjectStore.layer));
 
 // Reports may name any tool this server advertises, read when a report arrives.
 const layerFeedbackToolkit = servedToolkitRegistration(
@@ -1889,6 +2064,8 @@ export const layerPullRequestsToolkit = servedToolkitRegistration(
 ).pipe(Layer.provide(PullRequestWatchService.layer));
 
 const layerIssuesToolkit = servedToolkitRegistration(IssuesToolkit, IssuesHandlers.layer);
+
+const layerUserHoldToolkit = servedToolkitRegistration(UserHoldToolkit, UserHoldHandlers.layer);
 
 const layerDeviceStandardToolkitRegistration = servedToolkitRegistration(
   DeviceStandardToolkit,
@@ -1964,9 +2141,13 @@ export const layerTools = Layer.mergeAll(
   layerPreviewToolkit,
   layerOrchestratorToolkit,
   layerThreadToolkit,
+  layerAskToolkit,
   layerWorkflowToolkit,
   layerAttachmentToolkit,
   layerProjectRegistration,
+  layerClaudeProjectToolkit,
+  layerGroupToolkit,
+  layerResponsibilityToolkit,
   layerFeedbackToolkit,
   layerEnvironmentToolkit,
   layerThemeToolkit,
@@ -1978,6 +2159,7 @@ export const layerTools = Layer.mergeAll(
   layerDeviceToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,
+  layerUserHoldToolkit,
 );
 
 const enabledWhenFallbackClient = {
@@ -2010,7 +2192,7 @@ const layerToolExposure = Layer.effect(
           name: tool.name,
           description: tool.description ?? "",
           inputSchema: tool.inputSchema,
-          isEnabled: () => isToolRegistrationEnabled(annotations),
+          isEnabled: () => !isHiddenAgentTool(tool.name) && isToolRegistrationEnabled(annotations),
         })),
       () => server.notifications["notifications/tools/list_changed"]({}),
     );
@@ -2182,9 +2364,28 @@ const registerToolCall = Effect.fn("McpHttpServer.registerToolCall")(function* (
   });
 });
 
+const isCaptain = Effect.map(
+  Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+  Option.exists((scope) => scope.capabilities.has("captain")),
+);
+
+/** A thread that became a captain can still name a tool from its earlier turns. */
+const layerCaptainCalls = McpServer.middleware()(
+  (effect, { method, target }) =>
+    method !== "tools/call" || CAPTAIN_TOOLS.has(target)
+      ? effect
+      : Effect.flatMap(isCaptain, (captain) =>
+          captain
+            ? Effect.fail(new McpSchema.InvalidParams({ message: CAPTAIN_TOOL_REFUSAL }))
+            : effect,
+        ),
+  { global: true },
+);
+
 /**
  * A provider session sending `MCP_TOOL_EXPOSURE_HEADER` (`deferred` or `deferred-proxy`)
- * lists only its core set (plus any tools dynamically loaded in `deferred` mode).
+ * lists only its core set (plus any tools dynamically loaded in `deferred` mode). A captain lists
+ * its own short set, however its client loads tools.
  * Calls are never gated, and every other client lists everything except `tool_search`/`tool_call`.
  */
 const layerDeferredListing = McpServer.visibility(
@@ -2193,6 +2394,7 @@ const layerDeferredListing = McpServer.visibility(
     // Untraced: it runs once per tool on every list request.
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
+      if (isHiddenAgentTool(target)) return false;
       const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
       const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
       if (
@@ -2201,6 +2403,9 @@ const layerDeferredListing = McpServer.visibility(
         !CODEX_DIRECT_ONLY_T3_TOOL_SET.has(target)
       ) {
         return false;
+      }
+      if (Option.exists(scope, ({ capabilities }) => capabilities.has("captain"))) {
+        return CAPTAIN_TOOLS.has(target);
       }
       const mode = parseMcpToolExposureMode(headers[MCP_TOOL_EXPOSURE_HEADER]);
       if (mode === undefined || providerSessionId === undefined) {
@@ -2212,11 +2417,45 @@ const layerDeferredListing = McpServer.visibility(
   { global: true },
 );
 
+/**
+ * A Labs switch adds or removes tools at once, but a running session keeps the list it read when it
+ * started. Without this, an agent is told of tools it cannot see until its session ends.
+ */
+const layerToolSwitches = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const shown = ({
+      agentFeedback,
+      agentGroupsEnabled,
+      threadGroupsEnabled,
+      workflowsEnabled,
+    }: ServerSettingsValue) =>
+      [agentFeedback.mode, agentGroupsEnabled, threadGroupsEnabled, workflowsEnabled].join();
+    const changes = yield* settings.subscribeChanges;
+    let before = yield* settings.getSettings.pipe(
+      Effect.map(shown),
+      Effect.orElseSucceed(() => ""),
+    );
+    yield* changes.pipe(
+      Stream.runForEach((current) => {
+        const now = shown(current);
+        if (now === before) return Effect.void;
+        before = now;
+        return server.notifications["notifications/tools/list_changed"]({});
+      }),
+      Effect.forkScoped,
+    );
+  }),
+);
+
 /** Outside layerTools: the clients its budget measures never list `tool_search` or `tool_call`. */
 export const layerToolSearch = Layer.mergeAll(
   servedToolkitRegistration(ToolSearchToolkit, ToolSearchHandlers.layer),
   Layer.effectDiscard(registerToolCall()),
   layerDeferredListing,
+  layerToolSwitches,
+  layerCaptainCalls,
 ).pipe(Layer.provide(layerToolExposure));
 
 /**

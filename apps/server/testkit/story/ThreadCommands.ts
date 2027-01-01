@@ -1,10 +1,12 @@
 import {
+  TurnItemId,
   type CommandId,
   type MessageId,
   type ProjectId,
   type RunId,
   type RunAttemptId,
   type ScheduledTaskId,
+  EnvironmentId,
   IsoDateTime,
   RuntimeRequestId,
   ThreadId,
@@ -111,6 +113,7 @@ const delegatedTask = (
   );
 
 interface SendOptions {
+  readonly messageId?: MessageId;
   readonly attachments?: ReadonlyArray<ChatAttachment>;
   readonly modelSelection?: ModelSelection;
   readonly createdBy?: "user" | "agent";
@@ -140,7 +143,7 @@ const dispatchMessage = (
   type: "message.dispatch",
   commandId: ctx.nextCommandId(prefix),
   threadId,
-  messageId: ctx.nextMessageId(prefix),
+  messageId: options.messageId ?? ctx.nextMessageId(prefix),
   text,
   attachments: [...(options.attachments ?? [])],
   ...(options.modelSelection === undefined ? {} : { modelSelection: options.modelSelection }),
@@ -173,6 +176,8 @@ export const Thread = {
       readonly interactionMode?: ProviderInteractionMode;
       readonly branch?: string;
       readonly worktreePath?: string;
+      readonly captain?: boolean;
+      readonly captainForProject?: boolean;
       readonly importedNativeThread?: Extract<
         OrchestrationV2Command,
         { type: "thread.create" }
@@ -194,6 +199,10 @@ export const Thread = {
         interactionMode: options.interactionMode ?? "default",
         branch: options.branch ?? null,
         worktreePath: options.worktreePath ?? null,
+        ...(options.captain === undefined ? {} : { captain: options.captain }),
+        ...(options.captainForProject === undefined
+          ? {}
+          : { captainForProject: options.captainForProject }),
         ...(options.importedNativeThread === undefined
           ? {}
           : { importedNativeThread: options.importedNativeThread }),
@@ -674,6 +683,9 @@ export const Thread = {
       readonly decision?: ProviderApprovalDecision;
       readonly answers?: ProviderUserInputAnswers;
       readonly feedback?: string;
+      readonly createdBy?: "user" | "agent";
+      /** The thread of the agent that answers. */
+      readonly answeredBy?: { readonly threadId: ThreadId };
     },
   ): CommandBuilder => ({
     _tag: "CommandBuilder",
@@ -745,6 +757,44 @@ export const Thread = {
       }),
   }),
 
+  /** What the pull request watch reactor records after it read the host. */
+  prNews: (
+    threadId: ThreadId,
+    number: number,
+    text: string,
+    options: { readonly outcome: "failed" | "updated"; readonly checksPending: boolean },
+  ): CommandBuilder => ({
+    _tag: "CommandBuilder",
+    label: `prNews (#${number}: ${text})`,
+    threadId,
+    build: (ctx, tid) =>
+      projectionOf(ctx.orchestrator, tid).pipe(
+        Effect.flatMap(({ thread }) => {
+          const watch = thread.pullRequests?.find((link) => link.number === number)?.watch;
+          return orFail(watch, `prNews: #${number} is not watched on ${tid}`);
+        }),
+        Effect.map((watch) => ({
+          type: "thread.pull-request-watch.sync" as const,
+          commandId: ctx.nextCommandId("pr-news"),
+          threadId: tid,
+          host: "github.com",
+          repository: "pingdotgg/t3code",
+          number,
+          startedAt: watch.startedAt,
+          watch: { ...watch, checksPending: options.checksPending },
+          wake: {
+            messageId: ctx.nextMessageId("pr-news"),
+            text,
+            notification: {
+              source: { kind: "monitor" as const },
+              outcome: options.outcome,
+              summary: text,
+            },
+          },
+        })),
+      ),
+  }),
+
   unwatchPr: (threadId: ThreadId, number: number): CommandBuilder => ({
     _tag: "CommandBuilder",
     label: `unwatchPr (#${number})`,
@@ -787,6 +837,27 @@ export const Thread = {
         type: "thread.mark-unread",
         commandId: ctx.nextCommandId("mark-unread"),
         threadId: tid,
+      }),
+  }),
+
+  /** The thread's move to another machine is done, and it goes on there. */
+  movedAway: (threadId: ThreadId): CommandBuilder => ({
+    _tag: "CommandBuilder",
+    label: "thread.handoff.update (departed)",
+    threadId,
+    build: (ctx, tid) =>
+      Effect.succeed({
+        type: "thread.handoff.update",
+        commandId: ctx.nextCommandId("moved-away"),
+        threadId: tid,
+        expected: null,
+        handoff: {
+          state: "departed",
+          handoffId: "move",
+          environmentId: EnvironmentId.make("box"),
+          label: "Box",
+          threadId: tid,
+        },
       }),
   }),
 
@@ -850,6 +921,118 @@ export const Thread = {
         ...(options.sideChat === undefined ? {} : { sideChat: options.sideChat }),
         createdBy: "user",
         creationSource: "web",
+      }),
+  }),
+
+  /** What a thread's `request_secret` call, and then the user's answer to its card, record. */
+  secretCard: (
+    threadId: ThreadId,
+    secretStatus: "pending" | "saved" | "declined" | "cancelled",
+  ): CommandBuilder => ({
+    _tag: "CommandBuilder",
+    label: `secret_request.record ${secretStatus}`,
+    threadId,
+    build: Effect.fnUntraced(function* (ctx, tid) {
+      const run = (yield* projectionOf(ctx.orchestrator, tid)).runs.at(-1);
+      return {
+        type: "secret_request.record" as const,
+        commandId: ctx.nextCommandId("secret-card"),
+        threadId: tid,
+        runId: yield* orFail(run?.id, "a run that asks for a secret"),
+        nodeId: yield* orFail(run?.rootNodeId ?? undefined, "a started run"),
+        turnItemId: TurnItemId.make("turn-item:secret-card"),
+        label: "npm token",
+        reason: "Publishes the release.",
+        secretStatus,
+      };
+    }),
+  }),
+
+  /** What a captain's `user_status_update` call does. */
+  setStatus: (threadId: ThreadId, status: string | null): CommandBuilder => ({
+    _tag: "CommandBuilder",
+    label: `captain_status.record ${status === null ? "(clear)" : quote(status)}`,
+    threadId,
+    build: Effect.fnUntraced(function* (ctx, tid) {
+      const runId = yield* orFail(
+        activeRunId(yield* projectionOf(ctx.orchestrator, tid)),
+        "a captain sets its status from a running turn",
+      );
+      return {
+        type: "captain_status.record" as const,
+        commandId: ctx.nextCommandId("set-status"),
+        threadId: tid,
+        runId,
+        status,
+      };
+    }),
+  }),
+
+  /** Answers the thread's open question. */
+  answer: (threadId: ThreadId, answer: string): CommandBuilder => ({
+    _tag: "CommandBuilder",
+    label: `answer ${quote(answer)}`,
+    threadId,
+    build: Effect.fnUntraced(function* (ctx, tid) {
+      const projection = yield* projectionOf(ctx.orchestrator, tid);
+      const request = yield* orFail(
+        projection.runtimeRequests.find((candidate) => candidate.status === "pending"),
+        "an open question to answer",
+      );
+      return {
+        type: "runtime-request.respond" as const,
+        commandId: ctx.nextCommandId("answer"),
+        threadId: tid,
+        requestId: request.id,
+        answers: { question: answer },
+        createdBy: "user" as const,
+        creationSource: "web" as const,
+      };
+    }),
+  }),
+
+  captain: (threadId: ThreadId, captain: boolean): CommandBuilder => ({
+    _tag: "CommandBuilder",
+    label: `thread.captain.set (${String(captain)})`,
+    threadId,
+    build: (ctx, tid) =>
+      Effect.succeed({
+        type: "thread.captain.set",
+        commandId: ctx.nextCommandId("captain"),
+        threadId: tid,
+        captain,
+      }),
+  }),
+
+  moveToCaptain: (
+    threadId: ThreadId,
+    captainThreadId: ThreadId,
+    from?: ThreadId,
+  ): CommandBuilder => ({
+    _tag: "CommandBuilder",
+    label: `thread.captain.assign (${threadId} → ${captainThreadId})`,
+    threadId,
+    peerId: captainThreadId,
+    build: (ctx, tid, captain) =>
+      Effect.succeed({
+        type: "thread.captain.assign",
+        commandId: ctx.nextCommandId("move-to-captain"),
+        threadId: tid,
+        captainThreadId: captain,
+        ...(from === undefined ? {} : { expectedCaptainThreadId: from }),
+      }),
+  }),
+
+  removeFromCaptain: (threadId: ThreadId): CommandBuilder => ({
+    _tag: "CommandBuilder",
+    label: "thread.captain.assign (none)",
+    threadId,
+    build: (ctx, tid) =>
+      Effect.succeed({
+        type: "thread.captain.assign",
+        commandId: ctx.nextCommandId("remove-from-captain"),
+        threadId: tid,
+        captainThreadId: null,
       }),
   }),
 

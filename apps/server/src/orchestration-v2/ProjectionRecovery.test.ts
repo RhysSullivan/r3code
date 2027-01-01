@@ -19,6 +19,7 @@ import type {
   OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
   OrchestrationV2Run,
+  OrchestrationV2Subagent,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
@@ -31,6 +32,7 @@ import * as Option from "effect/Option";
 import * as Deferred from "effect/Deferred";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -155,7 +157,7 @@ const createRun = Effect.fn(function* (
 });
 
 it.effect.each(["startup", "shutdown"] as const)(
-  "%s cancels queued buffered wakes and holds durable messages",
+  "%s cancels queued buffered wakes and keeps durable messages ready to send",
   (trigger) =>
     Effect.gen(function* () {
       const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -224,9 +226,8 @@ it.effect.each(["startup", "shutdown"] as const)(
       for (const threadId of durableThreads) {
         const projection = yield* projections.getThreadProjection(threadId);
         assert.equal(projection.runs[0]?.status, "queued");
-        assert.isTrue(projection.runs[0]?.queueHeld);
+        assert.isNotTrue(projection.runs[0]?.queueHeld);
       }
-      assert.deepEqual(yield* projections.getRecoveryThreadIds("runtime"), []);
     }).pipe(Effect.provide(layerRecoveryTest)),
 );
 
@@ -924,6 +925,15 @@ it.effect("recovers only recorded follow-up results with SQLite projections", ()
       threadId: parent,
       occurredAt: now,
       payload: task,
+    });
+    assert.deepEqual(yield* projections.getRecoveryThreadIds("subagent-results"), [child]);
+    // One that was stopped has an end, but never got a result.
+    yield* projections.apply({
+      id: EventId.make("event:followup-cancelled"),
+      type: "subagent.updated",
+      threadId: parent,
+      occurredAt: now,
+      payload: { ...task, status: "cancelled", completedAt: now },
     });
     assert.deepEqual(yield* projections.getRecoveryThreadIds("subagent-results"), [child]);
     yield* projections.apply({
@@ -2154,6 +2164,215 @@ it.effect("a delegated result found during startup recovery leaves the parent a 
         "the run says starting, so the effect worker must find its start",
       );
     }).pipe(Effect.provide(makeStartupWakeLayer(sql, { activated, woken })));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+const followUpId = NodeId.make("task:follow-up");
+// What a restart finds: a finished parent, and a finished child with a follow-up that also ran.
+const seedFollowUp = Effect.fnUntraced(function* (
+  parentThreadId: ThreadId,
+  followUp: Partial<OrchestrationV2Subagent>,
+  parentRunChange: Partial<OrchestrationV2Run> = {},
+  others: ReadonlyArray<
+    Partial<OrchestrationV2Subagent> & Pick<OrchestrationV2Subagent, "id">
+  > = [],
+  originalSettled = false,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const now = yield* DateTime.now;
+  yield* startThread(parentThreadId);
+  const childThreadId = yield* delegate(parentThreadId);
+  const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+  const child = yield* orchestrator.getThreadProjection(childThreadId);
+  const original = parent.subagents[0]!;
+  const finish = { status: "completed", startedAt: now, completedAt: now } as const;
+  const runs: ReadonlyArray<OrchestrationV2Run> = [
+    { ...parent.runs[0]!, ...finish, ...parentRunChange },
+    { ...child.runs[0]!, ...finish },
+    {
+      ...child.runs[0]!,
+      ...finish,
+      id: RunId.make("run:follow-up"),
+      ordinal: 2,
+      delegatedTaskId: followUpId,
+    },
+  ];
+  const sink = yield* EventSink.EventSinkV2;
+  const runEvents = runs.map((run) => ({
+    id: EventId.make(`seed:${run.id}`),
+    type: "run.updated" as const,
+    threadId: run.threadId,
+    runId: run.id,
+    occurredAt: now,
+    payload: run,
+  }));
+  if (originalSettled) {
+    yield* sink.write({ events: runEvents.splice(0, 2) });
+    yield* orchestrator.recoverDelegatedTasks;
+    const [settled] = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents;
+    assert.equal(settled?.status, "completed");
+  }
+  yield* sink.write({
+    events: [
+      ...runEvents,
+      ...[{ ...original, ...followUp, id: followUpId }, ...others].map((task) => ({
+        id: EventId.make(`seed:${task.id}`),
+        type: "subagent.updated" as const,
+        threadId: parentThreadId,
+        nodeId: task.id,
+        occurredAt: now,
+        payload: { ...original, ...task },
+      })),
+    ],
+  });
+  return original;
+});
+
+const recoverAfterRestart = <A, E, R, E2>(
+  seed: Effect.Effect<A, E, R>,
+  damage: (seeded: A) => Effect.Effect<void, E2, SqlClient.SqlClient>,
+) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const layer = ProviderReplayHarness.layerWithRegistry(
+      { name: "restart-follow-up" },
+      ProviderAdapterRegistry.layerFromAdapters([adapter]),
+      { runEffectWorker: false, databaseLayer: Layer.succeed(SqlClient.SqlClient, sql) },
+    );
+    const seeded = yield* seed.pipe(Effect.provide(layer));
+    yield* damage(seeded);
+    yield* Effect.gen(function* () {
+      yield* (yield* Orchestrator.OrchestratorV2).recoverDelegatedTasks;
+    }).pipe(Effect.provide(layer));
+    return seeded;
+  });
+
+// Goes on until the parent has the wake that a recovered result owes it.
+const wakeAfterRestart = Effect.fnUntraced(function* (parentThreadId: ThreadId) {
+  const sql = yield* SqlClient.SqlClient;
+  const activated = yield* Deferred.make<void>();
+  const woken = yield* Deferred.make<void>();
+  return yield* Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const wake = yield* orchestrator.streamDomainEventsFrom(0).pipe(
+      Stream.filter(
+        (event) =>
+          event.type === "message.updated" &&
+          event.threadId === parentThreadId &&
+          event.payload.delegatedCompletion !== undefined,
+      ),
+      Stream.runHead,
+      Effect.forkScoped,
+    );
+    yield* orchestrator.recoverDelegatedTasks;
+    yield* Deferred.succeed(activated, undefined);
+    const event = Option.getOrThrow(yield* Fiber.join(wake));
+    assert(event.type === "message.updated");
+    const runs = yield* sql<{ status: string }>`
+      SELECT status FROM orchestration_v2_projection_runs WHERE run_id = ${event.payload.runId}
+    `;
+    assert.equal(runs[0]?.status, "starting");
+    return event.payload;
+  }).pipe(Effect.provide(makeStartupWakeLayer(sql, { activated, woken })));
+});
+
+const storedTask = Effect.fnUntraced(function* (taskId: NodeId) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{ payload: string }>`
+    SELECT payload_json AS payload FROM orchestration_v2_projection_subagents
+    WHERE subagent_id = ${taskId}
+  `;
+  return rows[0]!.payload;
+});
+const damageTask = Effect.fnUntraced(function* (taskId: NodeId, delivered = false) {
+  const sql = yield* SqlClient.SqlClient;
+  if (delivered) {
+    yield* sql`
+      UPDATE orchestration_v2_projection_subagents
+      SET status = 'completed', completion_delivery_state = 'delivered'
+      WHERE subagent_id = ${taskId}
+    `;
+  }
+  yield* sql`
+    UPDATE orchestration_v2_projection_subagents SET payload_json = '{broken'
+    WHERE subagent_id = ${taskId}
+  `;
+});
+
+it.effect("a restart does not turn a cancelled follow-up into a completed one", () =>
+  Effect.gen(function* () {
+    const cancelledAt = DateTime.makeUnsafe("2026-01-02T03:04:05.000Z");
+    yield* recoverAfterRestart(
+      seedFollowUp(
+        ThreadId.make("cancelled-parent"),
+        {
+          status: "cancelled",
+          completedAt: cancelledAt,
+          completionDelivery: { state: "disposed", observedByRunId: null },
+        },
+        {},
+        [],
+        true,
+      ),
+      () => Effect.void,
+    );
+    const task = JSON.parse(yield* storedTask(followUpId));
+    assert.equal(task.status, "cancelled");
+    assert.equal(task.completedAt, DateTime.formatIso(cancelledAt));
+    assert.equal(task.completionDelivery.state, "disposed");
+    // Its result is recorded, so the next restart leaves it alone.
+    assert.isString(task.result);
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("a damaged original task does not hold back its child's follow-up result", () =>
+  Effect.gen(function* () {
+    const original = yield* recoverAfterRestart(
+      seedFollowUp(ThreadId.make("damaged-original-parent"), {}),
+      (task) => damageTask(task.id, true),
+    );
+    const followUp = JSON.parse(yield* storedTask(followUpId));
+    assert.equal(followUp.status, "completed");
+    assert.isString(followUp.result);
+    assert.equal(yield* storedTask(original.id), "{broken");
+    const wake = yield* wakeAfterRestart(ThreadId.make("damaged-original-parent"));
+    assert.deepEqual(wake.delegatedCompletion?.taskIds, [followUpId]);
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("a damaged task in a waiting delivery does not hold back another task's result", () =>
+  Effect.gen(function* () {
+    const damaged = NodeId.make("task:damaged");
+    const parentThreadId = ThreadId.make("damaged-delivery-parent");
+    const original = yield* recoverAfterRestart(
+      seedFollowUp(
+        parentThreadId,
+        {},
+        {
+          delegatedCompletion: {
+            disposition: "open",
+            nextGeneration: 2,
+            delivery: {
+              generation: 1,
+              messageId: MessageId.make("message:waiting-delivery"),
+              taskIds: [damaged],
+            },
+          },
+        },
+        [{ id: damaged, childThreadId: null, status: "completed", result: "Done." }],
+      ),
+      () => damageTask(damaged),
+    );
+    const settled = JSON.parse(yield* storedTask(original.id));
+    assert.equal(settled.status, "completed");
+    assert.equal(settled.completionDelivery.state, "claimed");
+    const sql = yield* SqlClient.SqlClient;
+    const runs = yield* sql<{ taskIds: string }>`
+      SELECT json_extract(payload_json, '$.delegatedCompletion.delivery.taskIds') AS taskIds
+      FROM orchestration_v2_projection_runs WHERE thread_id = ${parentThreadId}
+    `;
+    assert.includeMembers(JSON.parse(runs[0]!.taskIds), [damaged, original.id]);
+    assert.equal(yield* storedTask(damaged), "{broken");
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 

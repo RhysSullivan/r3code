@@ -1,7 +1,18 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- a synchronous digest of ten rows at most.
+import * as NodeCrypto from "node:crypto";
+
 import { OrchestrationV2TurnItemJson } from "@t3tools/contracts/orchestrationV2";
+import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import {
+  commandIndicatesFailure,
+  compactDynamicToolOutput,
+  toolOutputImages,
+} from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
 
@@ -23,12 +34,28 @@ const NODE_PAGE_SIZE = 200;
 const OUTPUT_PAGE_SIZE = 10;
 // Smaller rows save less than the write costs.
 const MIN_EXPIRED_ITEM_BYTES = 4 * 1024;
+// Some tools wrap a picture or a failure in text, where `toolOutputImages` and
+// `compactDynamicToolOutput` do not find it, and some encoders break lines anywhere. Output that
+// only mentions one stays as well.
+const KEPT_IN_TEXT = [
+  // How a PNG, JPEG, GIF or WebP begins in base64.
+  /iVBORw0KGgo|(?:[/_]|%2F|u002F)9j(?:[/_]|%2F|u002F)|R0lGOD|UklGR/i,
+  /data(?::|%3A|u003A)image|"(?:(?:mime|media|content)_?)?type":"(?:input_)?image/i,
+  /"is_?error":true|"_tag":"OrchestratorMcpFailure"|"error":(?!null)/i,
+];
+const holdsPictureOrFailure = (text: string) => {
+  const plain = text.replace(/\s+|\\+[nrt]?/g, "");
+  return KEPT_IN_TEXT.some((pattern) => pattern.test(plain));
+};
 
 const decodeItem = Schema.decodeUnknownOption(Schema.fromJsonString(OrchestrationV2TurnItemJson));
 const encodeItem = Schema.encodeSync(Schema.fromJsonString(OrchestrationV2TurnItemJson));
 
 /** Names the row that holds the newest compaction whose earlier output is already gone. */
 export const expiredOutputMark = (threadId: string) => `expired-output:${threadId}`;
+
+/** Names the row that remembers which state of an idle thread already lost its output. */
+export const idleOutputMark = (threadId: string) => `idle-output:${threadId}`;
 
 /** CTE of threads whose history a live run fork, or a fork of it, still shows, or a pending merge-back reads. */
 export const shownThreads = (sql: SqlClient.SqlClient) => sql`shown(thread_id) AS (
@@ -67,7 +94,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
   const stepTypes = sql.in(DEFERRED_WORK_ITEM_TYPES);
   // Both rules check this again in their write, since a pass runs for hours beside new forks.
   const protectedThread = sql`(
-    -- Restoring files checks a side chat's steps to learn whether it touched them.
+    -- Side chats keep their steps, as the user docs promise.
     -- A damaged row may be a side chat.
     CASE WHEN json_valid(thread.payload_json)
       THEN json_extract(thread.payload_json, '$.lineage.sideChat') IS 1 ELSE 1 END
@@ -117,7 +144,8 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
             AND thread.updated_at <= CASE
               WHEN CASE WHEN json_valid(thread.payload_json)
                 THEN json_extract(thread.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-                  OR json_type(thread.payload_json, '$.delegatedFrom') = 'object' END
+                  OR (json_type(thread.payload_json, '$.delegatedFrom') = 'object'
+                    AND json_extract(thread.payload_json, '$.delegatedFrom.takenOver') IS NOT 1) END
               THEN ${idleSince(SUBAGENT_IDLE_DAYS)} ELSE ${idleSince(THREAD_IDLE_DAYS)}
             END
             AND NOT ${protectedThread} AND NOT ${working}
@@ -281,6 +309,211 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
     return expired;
   });
 
+  // Someone still owes this thread an answer, or it owes one: a question to the user, background
+  // work, a subagent, or its own result.
+  const owed = sql`(
+    subagent.status NOT IN ('completed', 'failed', 'cancelled', 'interrupted', 'rolled_back')
+    OR subagent.completion_delivery_state IN ('pending', 'claimed')
+    -- A child's result is published before its delivery is planned.
+    OR (subagent.origin = 'app_owned' AND subagent.completion_delivery_state IS NULL)
+  )`;
+  const waits = sql`(
+    CASE WHEN json_valid(thread.payload_json)
+      THEN json_extract(thread.payload_json, '$.userNotification.waits') IS 1
+        OR EXISTS (
+          SELECT 1 FROM json_each(thread.payload_json, '$.pullRequests') AS link
+          WHERE json_type(link.value, '$.watch') = 'object'
+        )
+      ELSE 1 END
+    -- A command that outlived its turn, or a link request without an answer.
+    OR EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_turn_items AS item
+        INDEXED BY orchestration_v2_projection_turn_items_active_ordinal_idx
+      WHERE item.thread_id = thread.thread_id AND item.status IN ('pending', 'running', 'waiting')
+    )
+    OR EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_subagents AS subagent
+      WHERE subagent.thread_id = thread.thread_id AND ${owed}
+    )
+    OR EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_subagents AS subagent
+      WHERE subagent.child_thread_id = thread.thread_id AND ${owed}
+    )
+    OR EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_runtime_requests AS request
+      WHERE request.thread_id = thread.thread_id
+        AND request.status NOT IN ('resolved', 'cancelled', 'expired')
+    )
+    OR EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_provider_threads AS conversation
+      WHERE conversation.thread_id = thread.thread_id
+        AND CASE WHEN json_valid(conversation.payload_json)
+          THEN json_array_length(conversation.payload_json, '$.pendingBackgroundTasks') > 0
+          ELSE 1 END
+    )
+  )`;
+
+  /** The step without its long output, or undefined when it has to stay as it is. */
+  const withoutLongOutput = (payload: string): string | undefined => {
+    const item = Option.getOrUndefined(decodeItem(payload));
+    if (item?.type !== "command_execution" && item?.type !== "dynamic_tool") return undefined;
+    if (item.output === undefined) return undefined;
+    if (item.type === "command_execution") {
+      if (
+        item.output.length < MIN_EXPIRED_ITEM_BYTES ||
+        holdsPictureOrFailure(item.output) ||
+        commandIndicatesFailure(item)
+      ) {
+        return undefined;
+      }
+    } else {
+      const output = JSON.stringify(item.output) ?? "";
+      if (
+        output.length < MIN_EXPIRED_ITEM_BYTES ||
+        holdsPictureOrFailure(output) ||
+        Predicate.hasProperty(item.output, MCP_APP_OUTPUT_KEY) ||
+        toolOutputImages(item.output).length > 0 ||
+        compactDynamicToolOutput(item.output, item.toolName)?.isError === true
+      ) {
+        return undefined;
+      }
+    }
+    const expired = expireToolItemOutput(item);
+    return encodeItem(
+      expired.type === "command_execution"
+        ? { ...expired, input: item.input as typeof expired.input }
+        : { ...expired, input: item.input },
+    );
+  };
+
+  /**
+   * This fork's narrower rule: an idle thread keeps every step, its input and how it ended, and
+   * loses only long output that nobody waits for and that reports no failure, and only if the
+   * SHA-256 of the stored step is among `backedUp`. Runs while `keepGoing` holds.
+   */
+  const expireIdleOutput = Effect.fnUntraced(function* (
+    now: DateTime.Utc,
+    betweenPages: Effect.Effect<void>,
+    keepGoing: Effect.Effect<boolean>,
+    backedUp: ReadonlySet<string>,
+  ) {
+    const idleSince = (days: number) => DateTime.formatIso(DateTime.subtract(now, { days }));
+    // A captain can take over one of the user's own threads, which then counts as a subagent.
+    const isAgents = sql`CASE WHEN json_valid(thread.payload_json)
+      THEN json_type(thread.payload_json, '$.takenOver') IS NOT 'object'
+        AND (json_extract(thread.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+          OR (json_type(thread.payload_json, '$.delegatedFrom') = 'object'
+            AND json_extract(thread.payload_json, '$.delegatedFrom.takenOver') IS NOT 1)) END`;
+    let expired = 0;
+    for (let cursor = 0; ;) {
+      const threads = yield* sql<{
+        readonly row_id: number;
+        readonly thread_id: string;
+        readonly updated_at: string;
+        readonly idle: number;
+      }>`
+        SELECT thread.rowid AS row_id, thread.thread_id, thread.updated_at,
+          thread.deleted_at IS NULL
+            AND thread.updated_at <= CASE WHEN ${isAgents}
+              THEN ${idleSince(SUBAGENT_IDLE_DAYS)} ELSE ${idleSince(THREAD_IDLE_DAYS)}
+            END
+            AND NOT ${protectedThread} AND NOT ${working} AND NOT ${waits}
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_metadata
+              WHERE projection_name = ${idleOutputMark("")} || thread.thread_id
+                AND updated_at = thread.updated_at
+            ) AS idle
+        FROM orchestration_v2_projection_threads AS thread
+        WHERE thread.rowid > ${cursor}
+        ORDER BY thread.rowid LIMIT ${THREAD_PAGE_SIZE}
+      `.pipe(NodeSqliteClient.readOnly);
+      yield* betweenPages;
+      for (const thread of threads) {
+        if (thread.idle !== 1) continue;
+        // Without a backup of everything, the thread is looked at again with the next list.
+        let complete = true;
+        // Two steps can share an ordinal.
+        for (let after = { ordinal: -1, turn_item_id: "" }; ;) {
+          if (!(yield* keepGoing)) return expired;
+          const rows = yield* sql<{
+            readonly row_id: number;
+            readonly ordinal: number;
+            readonly turn_item_id: string;
+            readonly payload_json: string;
+          }>`
+            SELECT rowid AS row_id, ordinal, turn_item_id, payload_json
+            FROM orchestration_v2_projection_turn_items
+              INDEXED BY orchestration_v2_projection_turn_items_window_ordinal_idx
+            WHERE thread_id = ${thread.thread_id}
+              AND (ordinal, turn_item_id) > (${after.ordinal}, ${after.turn_item_id})
+              AND inline_work_output >= 0
+              AND type IN ('command_execution', 'dynamic_tool')
+              AND octet_length(payload_json) > ${MIN_EXPIRED_ITEM_BYTES} AND ${unread}
+            ORDER BY ordinal, turn_item_id LIMIT ${OUTPUT_PAGE_SIZE}
+          `.pipe(NodeSqliteClient.readOnly);
+          const shorter = rows.flatMap((row) => {
+            const payload = withoutLongOutput(row.payload_json);
+            if (payload === undefined || payload.length >= row.payload_json.length) return [];
+            if (!backedUp.has(NodeCrypto.hash("sha256", row.payload_json))) {
+              complete = false;
+              return [];
+            }
+            return [{ ...row, payload }];
+          });
+          const done = rows.length < OUTPUT_PAGE_SIZE;
+          after = rows.at(-1) ?? after;
+          if (shorter.length > 0 || (done && complete)) {
+            const written = yield* sql.withTransaction(
+              Effect.gen(function* () {
+                // The thread may have woken, been forked or begun to wait since it was read.
+                const [still] = yield* sql<{ readonly idle: number }>`
+                  SELECT 1 AS idle FROM orchestration_v2_projection_threads AS thread
+                  WHERE thread.thread_id = ${thread.thread_id}
+                    AND thread.updated_at = ${thread.updated_at} AND thread.deleted_at IS NULL
+                    AND NOT ${protectedThread} AND NOT ${working} AND NOT ${waits}
+                `;
+                if (still === undefined) return undefined;
+                let count = 0;
+                for (const row of shorter) {
+                  const changed = yield* sql`
+                    UPDATE orchestration_v2_projection_turn_items
+                    SET payload_json = ${row.payload}
+                    WHERE rowid = ${row.row_id} AND thread_id = ${thread.thread_id}
+                      AND payload_json = ${row.payload_json}
+                    RETURNING 1
+                  `;
+                  count += changed.length;
+                  // The step changed since it was read.
+                  if (changed.length === 0) complete = false;
+                }
+                if (done && complete) {
+                  yield* sql`
+                    INSERT INTO orchestration_v2_projection_metadata (
+                      projection_name, schema_version, last_sequence, updated_at
+                    ) VALUES (
+                      ${idleOutputMark(thread.thread_id)},
+                      ${ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION}, 0, ${thread.updated_at}
+                    )
+                    ON CONFLICT (projection_name) DO UPDATE SET updated_at = excluded.updated_at
+                  `;
+                }
+                return count;
+              }),
+            );
+            if (written === undefined) break;
+            expired += written;
+          }
+          yield* Effect.yieldNow;
+          yield* betweenPages;
+          if (done) break;
+        }
+      }
+      const last = threads.at(-1);
+      if (last === undefined || threads.length < THREAD_PAGE_SIZE) return expired;
+      cursor = last.row_id;
+    }
+  });
+
   /**
    * `withStepNodes` in ProjectionStore rebuilds a run's finished steps as direct children of the
    * last attempt's root. Wait until the run is over because a steer can still start another attempt.
@@ -340,5 +573,5 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
     }
   });
 
-  return { deleteIdleSteps, expireCompactedOutput, deleteStepNodes };
+  return { deleteIdleSteps, expireCompactedOutput, expireIdleOutput, deleteStepNodes };
 };

@@ -11,6 +11,7 @@ import {
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   OrchestrationV2DelegatedFrom,
+  OrchestrationV2ThreadReference,
   OrchestrationV2WorkflowOrigin,
   OrchestrationV2RunStatus,
 } from "@t3tools/contracts/orchestrationV2";
@@ -58,6 +59,7 @@ import * as SourceControlRepositoryService from "../../../sourceControl/SourceCo
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as LaunchNotices from "../../LaunchNotices.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
+import * as TopicProjectStore from "../../../topicProjects/TopicProjectStore.ts";
 
 const shared = {
   success: Project,
@@ -245,6 +247,12 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
           "Wake you once when its first run ends, only to act on its result. Best effort.",
       }),
     ),
+    listUnder: Schema.optional(
+      Schema.NullOr(OrchestrationV2ThreadReference).annotate({
+        description:
+          "The chat that holds it in the sidebar. Default yours. null: by itself, only if the user wants a separate chat.",
+      }),
+    ),
     /** Set by a linked environment launching its agent's delegated task here; ignored otherwise. */
     delegatedFrom: Schema.optional(OrchestrationV2DelegatedFrom).annotateKey({ linkOnly: true }),
     /** Set by a linked environment whose workflow run this thread is a step of; ignored otherwise. */
@@ -271,6 +279,7 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     ProviderRegistry.ProviderRegistry,
     DocumentText.DocumentText,
     Digest.Digest,
+    TopicProjectStore.TopicProjectStore,
   ],
 })
   .annotate(Tool.Destructive, true)

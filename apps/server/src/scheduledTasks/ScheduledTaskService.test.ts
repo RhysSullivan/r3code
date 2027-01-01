@@ -5,6 +5,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  EnvironmentId,
   EventId,
   MessageId,
   ProjectId,
@@ -15,12 +16,14 @@ import {
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import { ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE } from "@t3tools/contracts/orchestrationV2";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   reportedScheduledRunStatus,
   ScheduledTaskError,
   type ScheduledTaskUpsertInput,
 } from "@t3tools/contracts/scheduledTask";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -47,6 +50,7 @@ import {
   makeStubLaunchResult,
 } from "../../testkit/ScheduledTaskHarness.ts";
 import * as ServerConfig from "../config.ts";
+import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -1820,6 +1824,230 @@ it.effect("a fresh-session task launches one thread, then starts each later run 
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect(
+  "a run meant for DeepSeek goes to Sonnet once plan and balance are used up, then back",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const projectId = ProjectId.make("project:test");
+      const openCode = ProviderInstanceId.make("opencode");
+      const claude = ProviderInstanceId.make("claudeAgent");
+      const deepSeek = { instanceId: openCode, model: "opencode-go/deepseek-v4.1-flash-fast" };
+      const normalSpeed = { instanceId: openCode, model: "opencode-go/deepseek-v4.1-flash" };
+      const sonnet = { instanceId: claude, model: "claude-sonnet-5-6" };
+      const refused = yield* Ref.make(false);
+      const claudeEnabled = yield* Ref.make(true);
+      const claudeSignedIn = yield* Ref.make(true);
+      const runs = yield* Ref.make<Array<unknown>>([]);
+      const launched = ThreadId.make("thread:deepseek-task");
+      const provider = (
+        { instanceId, model }: typeof deepSeek,
+        driver: string,
+        signedIn = true,
+      ): ServerProvider => ({
+        instanceId,
+        driver: ProviderDriverKind.make(driver),
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: signedIn ? "authenticated" : "unauthenticated" },
+        checkedAt: "2026-12-31T00:00:00.000Z",
+        models: [model, ...(driver === "opencode" ? [normalSpeed.model] : [])].map((slug) => ({
+          slug,
+          name: slug,
+          isCustom: false,
+          capabilities:
+            driver === "claudeAgent"
+              ? {
+                  optionDescriptors: [
+                    {
+                      id: "effort",
+                      label: "Effort",
+                      type: "select" as const,
+                      options: ["medium", "high"].map((id) => ({ id, label: id })),
+                    },
+                  ],
+                }
+              : null,
+        })),
+        slashCommands: [],
+        skills: [],
+        // The plan is full all along. The balance pays until OpenCode refuses.
+        usageLimits: {
+          checkedAt: "2026-12-31T00:00:00.000Z",
+          windows:
+            driver === "opencode"
+              ? [
+                  {
+                    id: "go_weekly",
+                    kind: "weekly",
+                    label: "Week",
+                    usedPercent: 100,
+                    resetsAt: "2999-01-01T00:00:00.000Z",
+                  },
+                ]
+              : [],
+        },
+      });
+      const layer = makeScheduledTaskServiceLayer({
+        sql,
+        scheduler: { register: () => Effect.void },
+        providers: Effect.map(Ref.get(claudeSignedIn), (signedIn) => [
+          provider(deepSeek, "opencode"),
+          provider(sonnet, "claudeAgent", signedIn),
+        ]),
+        goRefusals: Effect.map(Ref.get(refused), (yes) => new Set(yes ? [openCode] : [])),
+        adapters: [deepSeek, sonnet].map(({ instanceId }) => ({
+          instanceId,
+          driver: ProviderDriverKind.make(instanceId),
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+          openSession: () => Effect.die("No turn runs here"),
+        })),
+        decorateLaunch: (real) => ({
+          ...real,
+          launch: (input) =>
+            Ref.update(runs, (all) => [...all, input.modelSelection]).pipe(
+              Effect.as(makeStubLaunchResult(launched, input)),
+            ),
+        }),
+        decorateThreadManagement: (real) => ({
+          ...real,
+          isProviderInstanceEnabledForProject: () => Ref.get(claudeEnabled),
+          sendToThread: (input) =>
+            Ref.update(runs, (all) => [...all, input.modelSelection]).pipe(
+              Effect.andThen(real.sendToThread(input)),
+            ),
+        }),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const task = (name: string, threadMode: "new_thread" | "fresh_session" | "continue") => ({
+          id: ScheduledTaskId.make(`task:${name}`),
+          title: "Check",
+          prompt: "Check the site",
+          enabled: true,
+          schedule: { type: "interval" as const, everyMs: 60_000 },
+          projectId,
+          workspaceStrategy: { type: "root" as const },
+          modelSelection: deepSeek,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          threadMode,
+          createdBy: "agent" as const,
+          ...(threadMode === "new_thread" ? {} : { threadId: launched }),
+        });
+        const ran = Effect.fnUntraced(function* (input: { readonly id: ScheduledTaskId }) {
+          yield* Ref.set(runs, []);
+          // A run that could not start has no thread.
+          assert.equal((yield* service.runNow({ id: input.id })).threadId, launched);
+          return yield* Ref.get(runs);
+        });
+        yield* seedThread(launched, projectId, {
+          modelSelection: deepSeek,
+          providerInstanceId: openCode,
+        });
+        const own = task("own-thread", "new_thread");
+        const fresh = task("fresh-session", "fresh_session");
+        const chat = task("chat", "continue");
+        const users = { ...task("users", "new_thread"), createdBy: "user" as const };
+        for (const input of [own, fresh, chat, users]) yield* service.upsert(input);
+
+        // Only an agent's run changes speed: a person's keeps the model they picked.
+        assert.deepEqual(yield* ran(users), [deepSeek]);
+
+        assert.deepEqual(yield* ran(own), [normalSpeed]);
+        yield* Ref.set(refused, true);
+        const atMedium = { ...sonnet, options: [{ id: "effort", value: "medium" }] };
+        assert.deepEqual(yield* ran(own), [atMedium]);
+        assert.deepEqual(yield* ran(fresh), [atMedium]);
+        // A run in a chat uses the model that chat has.
+        assert.deepEqual(yield* ran(chat), [undefined]);
+
+        yield* Ref.set(claudeEnabled, false);
+        assert.deepEqual(yield* ran(own), [normalSpeed]);
+        yield* Ref.set(claudeEnabled, true);
+        yield* Ref.set(claudeSignedIn, false);
+        assert.deepEqual(yield* ran(own), [normalSpeed]);
+        yield* Ref.set(claudeSignedIn, true);
+
+        yield* Ref.set(refused, false);
+        assert.deepEqual(yield* ran(own), [normalSpeed]);
+        assert.deepEqual(yield* ran(fresh), [normalSpeed]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("a run in a thread of its own belongs to the chat its schedule was made for", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const projectId = ProjectId.make("project:owners");
+    const launched = ThreadId.make("thread:owners-run");
+    const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+    const starts = yield* Ref.make<ReadonlyArray<unknown>>([]);
+    const layer = makeScheduledTaskServiceLayer({
+      sql,
+      scheduler: { register: () => Effect.void },
+      // The chat's machine is off, and no run may ask for it.
+      callPeer: () => Effect.die("A run that starts asks no other machine"),
+      decorateLaunch: (real) => ({
+        ...real,
+        launch: (input) =>
+          Ref.update(starts, (all) => [...all, input.startedFor]).pipe(
+            Effect.as(makeStubLaunchResult(launched, input)),
+          ),
+      }),
+    });
+    const worker = { threadId: ThreadId.make("thread:unheard-of") };
+    const there = { ...worker, environmentId: EnvironmentId.make("environment:off") };
+    const listedChat = { ...there, threadId: ThreadId.make("thread:chat"), title: "The chat" };
+    const cases = [
+      ["local", worker, worker],
+      ["elsewhere", there, there],
+      ["worker-elsewhere", { ...there, listedChat }, listedChat],
+      ["by-user", undefined, undefined],
+    ] as const;
+    const modes = ["new_thread", "fresh_session"] as const;
+    const idOf = (name: string, mode: string) => ScheduledTaskId.make(`task:${name}:${mode}`);
+    yield* Effect.gen(function* () {
+      yield* seedThread(launched, projectId);
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      for (const [name, createdFrom] of cases) {
+        for (const threadMode of modes) {
+          yield* service.upsert({
+            id: idOf(name, threadMode),
+            title: "Check",
+            prompt: "Check the site",
+            enabled: true,
+            schedule: { type: "interval", everyMs: 60_000 },
+            projectId,
+            workspaceStrategy: { type: "root" },
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            threadMode,
+            createdBy: "agent",
+            ...(createdFrom === undefined ? {} : { createdFrom }),
+          });
+        }
+      }
+    }).pipe(Effect.provide(layer));
+    // As after a restart: the schedule is all that is left to know it by.
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      for (const [name, , expected] of cases) {
+        for (const threadMode of modes) {
+          yield* Ref.set(starts, []);
+          const run = yield* service.runNow({ id: idOf(name, threadMode) });
+          assert.equal(run.threadId, launched);
+          assert.deepEqual(yield* Ref.get(starts), [expected], `${name} ${threadMode}`);
+        }
+      }
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect("a launch that fails because the project is gone records that reason", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -2203,5 +2431,229 @@ it.effect(
           ["worktree"],
         );
       }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+const layerPlainFolder = GitVcsDriver.layer.pipe(
+  Layer.provideMerge(ServerConfig.layerTest("/repo", { prefix: "t3-sched-git-" })),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  Layer.merge(SqlitePersistence.layerMemory),
+);
+
+/** A project folder that is no repository itself and holds `count` of them. */
+const makePlainFolder = Effect.fn(function* (count: number) {
+  const fs = yield* FileSystem.FileSystem;
+  const git = yield* GitVcsDriver.GitVcsDriver;
+  const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "t3-sched-" }));
+  for (let index = 0; index < count; index++) {
+    const cwd = `${root}/repo${index}`;
+    yield* fs.makeDirectory(cwd);
+    for (const args of [
+      ["init", "-b", "main"],
+      ["config", "user.email", "schedule@example.test"],
+      ["config", "user.name", "Schedule"],
+      ["commit", "--allow-empty", "-m", "initial"],
+    ]) {
+      yield* git.execute({ operation: "schedule-test", cwd, args });
+    }
+  }
+  return root;
+});
+
+const plainFolderTask = {
+  id: ScheduledTaskId.make("task:many-repositories"),
+  title: "Nightly check",
+  prompt: "Check the server.",
+  enabled: true,
+  schedule: { type: "interval", everyMs: 60_000 },
+  projectId: ProjectId.make("project:many-repositories"),
+  workspaceStrategy: { type: "worktree", baseRef: "main", startFromOrigin: true },
+  modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+  runtimeMode: "full-access",
+  interactionMode: "default",
+} satisfies ScheduledTaskUpsertInput;
+
+it.effect("a task that names none of a folder's many repositories runs in the folder", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const workspaceRoot = yield* makePlainFolder(9);
+    const launched = yield* Ref.make<ReadonlyArray<object>>([]);
+    const layer = makeScheduledTaskServiceLayer({
+      sql,
+      scheduler: { register: () => Effect.void },
+      decorateLaunch: (real) => ({
+        ...real,
+        launch: (input) =>
+          Ref.update(launched, (all) => [...all, input.workspaceStrategy]).pipe(
+            Effect.as(makeStubLaunchResult(ThreadId.make("thread:many"), input)),
+          ),
+      }),
+    });
+    yield* Effect.gen(function* () {
+      const projects = yield* ProjectService.ProjectService;
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      yield* projects.create({
+        commandId: CommandId.make("command:project"),
+        projectId: plainFolderTask.projectId,
+        title: "Workspace",
+        workspaceRoot,
+      });
+      const { task } = yield* service.upsert(plainFolderTask);
+      assert.deepEqual(task.workspaceStrategy, { type: "root" });
+
+      // A row saved before this fallback is repaired as it fires.
+      yield* sql`UPDATE scheduled_tasks
+        SET workspace_strategy_json = ${JSON.stringify(plainFolderTask.workspaceStrategy)}`;
+      yield* service.runNow({ id: task.id });
+      const named = {
+        ...plainFolderTask.workspaceStrategy,
+        repositories: [{ path: `${workspaceRoot}/repo3` }],
+      };
+      yield* service.upsert({ ...plainFolderTask, workspaceStrategy: named });
+      yield* service.runNow({ id: task.id });
+      assert.deepEqual(yield* Ref.get(launched), [{ type: "root" }, named]);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.scoped, Effect.provide(layerPlainFolder)),
+);
+
+it.effect(
+  "a run whose workspace cannot be prepared is told once to the thread above its owner",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-01T07:00:00.000Z"));
+      const sql = yield* SqlClient.SqlClient;
+      const workspaceRoot = yield* makePlainFolder(1);
+      const parentId = ThreadId.make("thread:captain");
+      const ownerId = ThreadId.make("thread:finished-worker");
+      yield* Effect.gen(function* () {
+        const projects = yield* ProjectService.ProjectService;
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { projectId } = plainFolderTask;
+        yield* projects.create({
+          commandId: CommandId.make("command:project"),
+          projectId,
+          title: "Workspace",
+          workspaceRoot,
+        });
+        yield* seedThread(parentId, projectId);
+        yield* seedThread(ownerId, projectId, {
+          archivedAt: yield* DateTime.now,
+          lineage: {
+            ...makeThread(ownerId, yield* DateTime.now).lineage,
+            parentThreadId: parentId,
+          },
+        });
+        const { task } = yield* service.upsert({
+          ...plainFolderTask,
+          workspaceStrategy: {
+            ...plainFolderTask.workspaceStrategy,
+            repositories: [{ path: `${workspaceRoot}/gone` }],
+          },
+          createdFrom: { threadId: ownerId },
+        });
+        const told = (runCount: number) =>
+          service.subscribeList().pipe(
+            Stream.map(({ tasks }) => tasks.find((candidate) => candidate.id === task.id)),
+            Stream.filter(
+              (current) =>
+                current?.runCount === runCount &&
+                current.lastRunError?.endsWith("made this schedule was told.") === true,
+            ),
+            Stream.runHead,
+          );
+        yield* service.runNow({ id: task.id });
+        yield* told(1);
+        yield* service.runNow({ id: task.id });
+        yield* told(2);
+        const { messages } = yield* threads.getThreadRecords(parentId, ["messages"]);
+        assert.equal(messages.length, 1);
+        assert.include(messages[0]!.text, `The schedule "Nightly check" could not start`);
+        assert.include(messages[0]!.text, "is not a tracked folder of project");
+        assert.equal(messages[0]!.notification?.outcome, "failed");
+      }).pipe(Effect.provide(makeScheduledTaskServiceLayer({ sql })));
+    }).pipe(Effect.scoped, Effect.provide(layerPlainFolder)),
+);
+
+it.effect(
+  "an owner on another machine hears of a failed start once it is back, across a restart",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-01T07:00:00.000Z"));
+      const sql = yield* SqlClient.SqlClient;
+      const environmentId = EnvironmentId.make("env-linked");
+      const ownerId = ThreadId.make("thread:linked-owner");
+      const archivedId = ThreadId.make("thread:linked-worker");
+      const tried = yield* Deferred.make<void>();
+      const sent = yield* Ref.make<ReadonlyArray<object>>([]);
+      const taskIn = (service: ScheduledTaskService.ScheduledTaskService["Service"], end: string) =>
+        service.subscribeList().pipe(
+          Stream.filter(({ tasks }) => tasks[0]?.lastRunError?.endsWith(end) === true),
+          Stream.runHead,
+        );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        yield* service.upsert({
+          ...plainFolderTask,
+          schedule: { type: "once", runAt: "2026-11-01T07:01:00.000Z" },
+          workspaceStrategy: { type: "root" },
+          createdFrom: { environmentId, threadId: archivedId },
+        });
+        yield* TestClock.adjust("2 minutes");
+        yield* Deferred.await(tried);
+        yield* taskIn(service, "has not been told yet.");
+      }).pipe(
+        Effect.provide(
+          makeScheduledTaskServiceLayer({
+            sql,
+            decorateLaunch: (real) => ({ ...real, launch: () => Effect.die("synthetic failure") }),
+            callPeer: () =>
+              Deferred.succeed(tried, undefined).pipe(
+                Effect.andThen(
+                  new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: "The linked environment did not answer.",
+                  }),
+                ),
+              ),
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        yield* taskIn(yield* ScheduledTaskService.ScheduledTaskService, "was told.");
+      }).pipe(
+        Effect.provide(
+          makeScheduledTaskServiceLayer({
+            sql,
+            callPeer: (input) =>
+              input.tool === "t3_thread_read"
+                ? Effect.succeed({
+                    thread:
+                      input.arguments.threadId === archivedId
+                        ? { threadId: archivedId, archived: true, parentThreadId: ownerId }
+                        : { threadId: ownerId, archived: false, parentThreadId: null },
+                  } as never)
+                : Ref.update(sent, (all) => [...all, input]).pipe(
+                    Effect.as({
+                      threadId: ownerId,
+                      messageId: MessageId.make("message:linked"),
+                      runId: RunId.make("run:linked"),
+                      status: "queued",
+                      delivery: "queued",
+                    } as never),
+                  ),
+          }),
+        ),
+      );
+      const calls = (yield* Ref.get(sent)) as ReadonlyArray<{
+        readonly environmentId: string;
+        readonly tool: string;
+        readonly arguments: { readonly threadId: string; readonly message: string };
+      }>;
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0]!.environmentId, environmentId);
+      assert.equal(calls[0]!.tool, "t3_thread_send");
+      assert.equal(calls[0]!.arguments.threadId, ownerId);
+      assert.include(calls[0]!.arguments.message, "on workstation could not start");
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

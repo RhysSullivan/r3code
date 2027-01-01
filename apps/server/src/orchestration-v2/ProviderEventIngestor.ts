@@ -41,6 +41,7 @@ import { countToolNames, toolNameKey } from "../telemetry/toolNames.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { UsageLimitResetFallback } from "../usage/UsageLimitSources.ts";
+import { agentOutOfMemoryMessage } from "./AgentMemoryNotices.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { isDelegatedResultItem, isLaunchNoticeItem } from "./NotificationMailbox.ts";
@@ -646,7 +647,7 @@ export const layer: Layer.Layer<
       const runIds = new Set(runs.map((run) => run.id));
       const events: Array<OrchestrationV2DomainEvent> = [];
       for (const checkpoint of projection.checkpoints) {
-        if (checkpoint.status !== "ready" || checkpoint.runId === null) continue;
+        if (checkpoint.status === "stale" || checkpoint.runId === null) continue;
         if (!runIds.has(checkpoint.runId)) continue;
         events.push({
           id: yield* eventId(),
@@ -706,13 +707,28 @@ export const layer: Layer.Layer<
               )
                 return [];
               const now = yield* DateTime.now;
+              // The adapter knows its thread as the turn started. A captain can have moved it since.
+              const parent =
+                existing === null &&
+                offered.lineage.relationshipToParent === "subagent" &&
+                offered.lineage.parentThreadId !== null
+                  ? yield* projections.findThread(offered.lineage.parentThreadId)
+                  : null;
               return [
                 yield* makeDomainEvent(input, {
                   type: existing === null ? "thread.created" : "thread.metadata-updated",
                   threadId: offered.id,
                   payload:
                     existing === null
-                      ? offered
+                      ? parent === null
+                        ? offered
+                        : {
+                            ...offered,
+                            lineage: {
+                              ...offered.lineage,
+                              rootThreadId: parent.lineage.rootThreadId,
+                            },
+                          }
                       : {
                           ...existing,
                           title: offered.title,
@@ -978,7 +994,11 @@ export const layer: Layer.Layer<
               }
               const occurredAt = yield* DateTime.now;
               const reported = (yield* agentScope.oomKilled(input.threadId))
-                ? { ...input.event.failure, message: "Killed: out of memory.", code: "oom_kill" }
+                ? {
+                    ...input.event.failure,
+                    message: agentOutOfMemoryMessage(yield* agentScope.memoryLimits),
+                    code: "oom_kill",
+                  }
                 : input.event.failure;
               // A proxied CLI can drop the reset time; the hub still knows when its pool refills.
               const endpoint =

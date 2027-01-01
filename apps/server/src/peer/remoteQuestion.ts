@@ -9,7 +9,7 @@ export function remoteQuestionMessagePrefix(taskId: string) {
 }
 
 const answerIt = (environmentId: string, threadId: string, requestId: string) =>
-  `Use t3_pending_request with ${JSON.stringify({ environmentId, threadId, requestId })} for both actions. Read it with action read. If still pending, answer with action respond when the answer follows from the task or the user's instructions. Otherwise ask the user first.`;
+  `Use t3_pending_request with ${JSON.stringify({ environmentId, threadId, requestId })} for both actions. Read it with action read. If still pending, answer with action respond, from the task, the user's instructions, what you know, or what you can find out. Decide what has a sensible default. If just the user can answer (a decision that is theirs, an approval, a sign-in, or a secret), or you are not sure that you may, ask them first.`;
 
 export function remoteQuestionNotice(
   taskId: string,
@@ -17,7 +17,7 @@ export function remoteQuestionNotice(
   threadId: string,
   requestId: string,
 ) {
-  return `Delegated task ${taskId} has an open question. ${answerIt(environmentId, threadId, requestId)}`;
+  return `Delegated task ${taskId} has a question. It asks you, not the user. ${answerIt(environmentId, threadId, requestId)}`;
 }
 
 /** Names the questions linked tasks left open, for completion messages and task results. */

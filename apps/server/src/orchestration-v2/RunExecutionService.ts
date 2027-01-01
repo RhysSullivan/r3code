@@ -52,7 +52,7 @@ import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import * as CheckpointService from "./CheckpointService.ts";
+import { promptDeliveryOf } from "./promptDelivery.ts";
 import { ThreadViewers } from "./ThreadViewers.ts";
 import { makeTurnUsageCheckpoints } from "./turnUsageCheckpoints.ts";
 import { shouldPrepareBackgroundCompaction } from "./BackgroundCompaction.ts";
@@ -917,8 +917,6 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly attempt: OrchestrationV2RunAttempt;
   readonly attemptId: RunAttemptId;
-  /** Waits for a baseline started with `forkBaseline`; without it the run captures one itself. */
-  readonly baseline?: Effect.Effect<void>;
   readonly providerTurnOrdinal: number;
   readonly nativeThreadHasTurns?: boolean;
   readonly resume?: boolean;
@@ -981,20 +979,10 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
 }
 
-type RunBaselineInput = Pick<
-  RunExecutionServiceV2StartRootRunInput,
-  "appThread" | "run" | "checkpointScope"
-> & { readonly sourceOrdinalWithinScope?: number | undefined };
-
 export interface RunExecutionServiceV2Shape {
   readonly startRootRun: (
     input: RunExecutionServiceV2StartRootRunInput,
   ) => Effect.Effect<void, RunExecutionServiceV2Error>;
-  /**
-   * Starts the run's baseline capture on a child fiber so it overlaps provider session startup.
-   * Pass the returned effect to `startRootRun`, which awaits it before prompting the provider.
-   */
-  readonly forkBaseline: (input: RunBaselineInput) => Effect.Effect<Effect.Effect<void>>;
 }
 
 export class RunExecutionServiceV2 extends Context.Service<
@@ -1006,7 +994,6 @@ export const layer: Layer.Layer<
   RunExecutionServiceV2,
   never,
   | DelegateLaunches.DelegateLaunches
-  | CheckpointService.CheckpointServiceV2
   | ThreadViewers
   | EventSink.EventSinkV2
   | IdAllocator.IdAllocatorV2
@@ -1024,7 +1011,6 @@ export const layer: Layer.Layer<
   Effect.gen(function* () {
     const scope = yield* Effect.scope;
     const launches = yield* DelegateLaunches.DelegateLaunches;
-    const checkpointService = yield* CheckpointService.CheckpointServiceV2;
     const viewers = yield* ThreadViewers;
     const eventSink = yield* EventSink.EventSinkV2;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -1093,6 +1079,8 @@ export const layer: Layer.Layer<
         readonly handoffTool?: WorktreeHandoffTool;
         readonly restoredHandoffs?: ReadonlyArray<OrchestrationV2ContextHandoff>;
         readonly terminal: ProviderTerminalEvent;
+        /** Only for a turn that failed to start. */
+        readonly promptDelivery?: OrchestrationV2Run["promptDelivery"];
         readonly completedAt?: DateTime.Utc;
         readonly failureItemPersisted: boolean;
         readonly refreshAfterTurn: Effect.Effect<void>;
@@ -1216,16 +1204,21 @@ export const layer: Layer.Layer<
             : [];
         // The run settles now; turn-end checkpoint capture follows on this thread's effect lane.
         const persistedStatus = input.terminal.status;
-        // Omit delegatedCompletion; the startup snapshot must not overwrite newer acknowledgements, successors, or Stop barriers.
-        const { delegatedCompletion: _delegatedCompletion, ...runWithoutDelegatedCompletion } =
-          input.run;
+        // The startup snapshot must not overwrite newer acknowledgements, successors, or Stop
+        // barriers, nor the task a captain that took over the thread gave this run.
+        const {
+          delegatedCompletion: _delegatedCompletion,
+          delegatedTaskId: _delegatedTaskId,
+          ...runWithoutDelegation
+        } = input.run;
         const finalizedRun: OrchestrationV2Run = {
-          ...runWithoutDelegatedCompletion,
+          ...runWithoutDelegation,
           status: persistedStatus,
           completedAt,
           ...(input.terminal.status === "completed" && input.terminal.permissionDenied === true
             ? { permissionDenied: true as const }
             : {}),
+          ...(input.promptDelivery === undefined ? {} : { promptDelivery: input.promptDelivery }),
         };
         const finalizedRootNode: OrchestrationV2ExecutionNode = {
           ...input.rootNode,
@@ -1515,36 +1508,7 @@ export const layer: Layer.Layer<
       },
     );
 
-    const captureRunBaseline = Effect.fn("RunExecutionService.captureBaseline")(function* (
-      input: RunBaselineInput,
-    ) {
-      // Side chats share the parent's worktree; a snapshot would capture the parent's edits.
-      if (input.appThread.lineage.sideChat === true) return;
-      yield* checkpointService
-        .captureBaseline({
-          scope: input.checkpointScope,
-          ordinalWithinScope: Math.max(0, input.run.ordinal - 1),
-          sourceOrdinalWithinScope: input.sourceOrdinalWithinScope,
-          thread: input.appThread,
-        })
-        .pipe(
-          Effect.catchCause((cause) =>
-            Cause.hasInterruptsOnly(cause)
-              ? Effect.interrupt
-              : Effect.logWarning(
-                  "orchestration V2 checkpoint baseline capture failed; starting provider without a baseline",
-                  { runId: input.run.id, cause },
-                ),
-          ),
-        );
-    });
-
     return RunExecutionServiceV2.of({
-      forkBaseline: (input) =>
-        captureRunBaseline(input).pipe(
-          Effect.forkChild({ startImmediately: true }),
-          Effect.map(Fiber.join),
-        ),
       startRootRun: Effect.fn("RunExecutionService.startRootRun")(function* (input) {
         const rootTurnOrigin: ProviderUsageAnalytics.ProviderTurnOrigin = {
           createdBy: input.message.createdBy,
@@ -1597,7 +1561,6 @@ export const layer: Layer.Layer<
                   .responseStreamingMode,
             ),
           );
-          yield* input.baseline ?? captureRunBaseline(input);
           if (
             input.shouldStartProviderTurn !== undefined &&
             !(yield* input.shouldStartProviderTurn())
@@ -1629,6 +1592,7 @@ export const layer: Layer.Layer<
                   }),
                   input.providerTurnOrdinal * 100 + 1,
                 ),
+                promptDelivery: "not_taken",
                 failureItemPersisted: false,
                 refreshAfterTurn,
                 writeIfRunCurrent: {
@@ -2229,7 +2193,7 @@ export const layer: Layer.Layer<
         // A finished reply records its images' sizes once, so clients reserve their space on
         // first render instead of resizing rows as each asset URL arrives.
         const withMessageMediaSizes = Effect.fnUntraced(function* (
-          event: ProviderAdapter.ProviderAdapterEvent,
+          event: ProviderAdapter.ProviderAdapterStreamEvent,
         ) {
           if (
             event.type === "message.updated" &&
@@ -2803,9 +2767,11 @@ export const layer: Layer.Layer<
             (event) =>
               event.type === "idle_flush"
                 ? flushIdleSnapshots(event.at)
-                : Effect.gen(function* () {
-                    yield* ingestEvent(yield* routeEvent(event));
-                  }),
+                : event.type === "events.fence"
+                  ? Effect.sync(event.reached)
+                  : Effect.gen(function* () {
+                      yield* ingestEvent(yield* routeEvent(event));
+                    }),
             Effect.gen(function* () {
               if (yield* agentTurnsSettled) yield* endPreviewActivity;
               return yield* shouldStopProviderEventIngestion;
@@ -2814,9 +2780,9 @@ export const layer: Layer.Layer<
             // the shared commit. Only a hint: ingestion decides again when the snapshot runs.
             // Untraced: it runs for every snapshot.
             Effect.fnUntraced(function* (
-              event: ProviderAdapter.ProviderAdapterEvent | { readonly type: "idle_flush" },
+              event: ProviderAdapter.ProviderAdapterStreamEvent | { readonly type: "idle_flush" },
             ) {
-              if (event.type === "idle_flush") return false;
+              if (event.type === "idle_flush" || event.type === "events.fence") return false;
               // A write that may be held must not hold the shared commit with it.
               if (yield* rootTurnReportedEnded) return false;
               // Tool lifecycles commit as worker mutations. Waiting on the stream's
@@ -3328,6 +3294,9 @@ export const layer: Layer.Layer<
                             }),
                             latestItemOrdinal + 1,
                           ),
+                          promptDelivery: Exit.isFailure(shouldStart)
+                            ? "not_taken"
+                            : promptDeliveryOf(Cause.squash(cause)),
                           failureItemPersisted: false,
                           refreshAfterTurn,
                         }),

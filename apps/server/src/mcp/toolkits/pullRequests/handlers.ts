@@ -1,3 +1,4 @@
+import { pullRequestTracking } from "@t3tools/shared/personalSwitches";
 import {
   CommandId,
   NonNegativeInt,
@@ -613,6 +614,11 @@ const make = Effect.gen(function* () {
     input: PullRequestTargetInput & { readonly until?: PullRequestWatchUntil | undefined },
     watching: boolean,
   ) {
+    if (watching && !pullRequestTracking) {
+      return yield* new PullRequestWatchService.PullRequestWatchFailedError({
+        cause: new Error("Pull requests are not tracked on this server, so no watch would end."),
+      });
+    }
     const scope = yield* McpInvocationContext.requireMcpCapability("pull-requests");
     const threadId = input.threadId ?? scope.thread?.threadId;
     if (threadId === undefined) {
@@ -1117,6 +1123,7 @@ const make = Effect.gen(function* () {
     thread: OrchestrationV2ThreadShell,
     target: ResolvedTarget,
   ) {
+    if (!pullRequestTracking) return;
     if (
       threadPullRequestsOf(thread).some(
         (link) => link.source !== "stack-dismissed" && threadPullRequestKeysEqual(link, target),

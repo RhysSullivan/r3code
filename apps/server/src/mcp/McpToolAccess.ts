@@ -34,6 +34,7 @@ import {
 } from "./linkOrigin.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { resolveInteractionMode, resolveRuntimeMode } from "./delegatedTaskModes.ts";
+import { admitScript } from "./scriptAccess.ts";
 import {
   assertBroadestAccess,
   assertFullAccess,
@@ -144,11 +145,12 @@ const liveCaller = Effect.fn("McpToolAccess.liveCaller")(function* <E, R>(
   load: Effect.Effect<Caller, E, R>,
 ) {
   const wakes = yield* ProviderContinuationRequests.ProviderContinuationRequests;
-  const { thread } = yield* McpInvocationContext.McpInvocationContext;
+  const { thread, script } = yield* McpInvocationContext.McpInvocationContext;
   const loadActive = Effect.gen(function* () {
     while (true) {
       // Taken before the read, so a run that starts during it is not missed.
-      const nextRun = thread === undefined ? undefined : wakes.settled?.(thread.threadId);
+      const nextRun =
+        thread === undefined || script !== undefined ? undefined : wakes.settled?.(thread.threadId);
       const current = yield* load;
       if (nextRun === undefined || current.caller?.activeRunId !== null) return current;
       yield* nextRun;
@@ -168,6 +170,15 @@ const orchestratingCaller = refuseReadOnlyClient.pipe(Effect.andThen(liveCaller(
 
 const requireThreadCaller = McpInvocationContext.McpInvocationContext.pipe(
   Effect.flatMap((scope) => McpInvocationContext.requireThreadScope(scope, "This tool")),
+);
+
+/** `requireThreadCaller`, also for a linked environment's thread that works for one here. */
+const requireThreadOrLinkedWorker = McpInvocationContext.McpInvocationContext.pipe(
+  Effect.flatMap((scope) =>
+    McpInvocationContext.linkedWorker(scope) === undefined
+      ? Effect.asVoid(McpInvocationContext.requireThreadScope(scope, "This tool"))
+      : Effect.void,
+  ),
 );
 
 export const reads = <P, A, E, R>(handle: (params: P) => Effect.Effect<A, E, R>) =>
@@ -197,6 +208,26 @@ export const actsAsCaller = <P, A, E, R>(
         Effect.flatMap(({ caller }) => handle(params, caller?.activeRunId ?? null)),
       ),
     undefined,
+  );
+
+/** `readsAsCaller` for what a thread shares with the linked environments that work for it. */
+export const readsAsParticipant = <P, A, E, R>(handle: (params: P) => Effect.Effect<A, E, R>) =>
+  declare(
+    (params: P) => requireThreadOrLinkedWorker.pipe(Effect.flatMap(() => handle(params))),
+    () => requireThreadCaller,
+  );
+
+/** `actsAsCaller` for what a thread shares with the linked environments that work for it. */
+export const actsAsParticipant = <P, A, E, R>(
+  handle: (params: P, activeRunId: RunId | null) => Effect.Effect<A, E, R>,
+) =>
+  declare(
+    (params: P) =>
+      requireThreadOrLinkedWorker.pipe(
+        Effect.andThen(writingCaller),
+        Effect.flatMap(({ caller }) => handle(params, caller?.activeRunId ?? null)),
+      ),
+    () => requireThreadCaller.pipe(Effect.andThen(writingCaller)),
   );
 
 /**
@@ -259,11 +290,18 @@ export const writesWithCapability = <P, A, E, R>(handle: (params: P) => Effect.E
 export const writesThreads = <P, A, E, R>(
   threads: (params: P) => ReadonlyArray<ThreadId | undefined>,
   handle: (params: P) => Effect.Effect<A, E, R>,
-) =>
-  declare(
+  options?: {
+    /** What else the caller has to be, checked here also before a call goes to a linked environment. */
+    readonly allow?: (caller: Caller) => Effect.Effect<void, OrchestratorMcpFailure>;
+  },
+) => {
+  const allowed = writingCaller.pipe(
+    Effect.tap((caller) => options?.allow?.(caller) ?? Effect.void),
+  );
+  return declare(
     (params: P) =>
       Effect.gen(function* () {
-        const caller = yield* writingCaller;
+        const caller = yield* allowed;
         for (const threadId of threads(params)) {
           if (threadId === undefined || threadId === caller.scope.thread?.threadId) continue;
           const target = yield* caller.threads
@@ -287,8 +325,9 @@ export const writesThreads = <P, A, E, R>(
           ),
         );
       }),
-    () => writingCaller,
+    () => allowed,
   );
+};
 
 const escalationDenied = (refusal: DispatchModeRefusal) =>
   new OrchestratorMcpFailure({
@@ -475,6 +514,8 @@ const linksUnavailable = new OrchestratorMcpFailure({
 const THREAD_ONLY = new Set<unknown>([
   McpInvocationContext.hiddenFromOutsideClients,
   McpInvocationContext.hiddenWithoutBackgroundWait,
+  McpInvocationContext.captainsOnly,
+  McpInvocationContext.hiddenWhileAgentGroupsOff,
 ]);
 
 /**
@@ -502,7 +543,9 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
       return yield* Effect.die(
         `${name} acts as its calling thread, so outside clients must not be offered it.`,
       );
-    if (!takesLinkedEnvironment(tool)) continue;
+    const takesTarget = takesLinkedEnvironment(tool);
+    const actsAtHome = Context.get(tool.annotations, McpInvocationContext.ActsAtHome);
+    if (!takesTarget && !actsAtHome) continue;
     const forwarded = forwardedOf(declaration) as
       | Forwarded<object, unknown, Tool.Failure<Tools[keyof Tools]>, never>
       | undefined;
@@ -517,7 +560,11 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
     handlers[name] = ({ environmentId, ...params }: { readonly environmentId?: EnvironmentId }) =>
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
-        const target = PeerForwarding.remoteTarget(scope, environmentId);
+        const home =
+          actsAtHome && environmentId === undefined && Option.isSome(forwarding)
+            ? yield* forwarding.value.home(scope)
+            : undefined;
+        const target = PeerForwarding.remoteTarget(scope, environmentId ?? home);
         if (target === undefined) return yield* here(params);
         const failure = yield* ToolFailures.ToolCallFailure;
         if (failure !== undefined) failure.linked = true;
@@ -531,7 +578,7 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
             : Object.fromEntries(Object.entries(params).filter(([key]) => !linkOnly.includes(key)));
         const result = yield* forwarding.value.call(scope, tool, target, {
           ...sent,
-          environmentId,
+          ...(takesTarget ? { environmentId: target } : {}),
         });
         return forwarded === undefined ? result : yield* forwarded(sent, target, result);
       });
@@ -539,9 +586,15 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
   // The MCP result of a declared failure is its message, so its code is noted here for analytics.
   for (const [name, handle] of Object.entries(handlers)) {
     handlers[name] = (params: unknown) =>
-      (handle as (params: unknown) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>)(
-        params,
-      ).pipe(
+      McpInvocationContext.McpInvocationContext.pipe(
+        Effect.flatMap((scope) => admitScript(scope, name, params)),
+        // Every tool a script may name answers with this failure.
+        Effect.mapError((failure) => failure as Tool.Failure<Tools[keyof Tools]>),
+        Effect.andThen(
+          (handle as (params: unknown) => Effect.Effect<unknown, Tool.Failure<Tools[keyof Tools]>>)(
+            params,
+          ),
+        ),
         Effect.tapError(
           Effect.fnUntraced(function* (error) {
             const failure = yield* ToolFailures.ToolCallFailure;

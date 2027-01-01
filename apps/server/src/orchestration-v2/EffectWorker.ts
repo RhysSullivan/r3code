@@ -89,6 +89,18 @@ const cannotSettleRun = (cause: Cause.Cause<unknown>) =>
     ),
   );
 
+// The run is no longer starting, so a retry would find nothing to do and pass for a prompt that was
+// handed over. Recovery tells the two apart by this effect.
+const startedRunFailed = (cause: Cause.Cause<unknown>) =>
+  Cause.findErrorOption(cause).pipe(
+    Option.exists(
+      (error) =>
+        isOrchestrationEffectExecutionError(error) &&
+        ProviderTurnStartService.isProviderTurnStartError(error.cause) &&
+        error.cause.runStarted === true,
+    ),
+  );
+
 export interface OrchestrationEffectExecutorV2Shape {
   readonly execute: (
     effect: EffectOutbox.OrchestrationEffectV2,
@@ -137,38 +149,49 @@ export const layerExecutor: Layer.Layer<
       willRetry: boolean,
       launchSlot?: LaunchSlot,
     ) =>
-      providerTurnStart.start({ threadId: effect.threadId, runId, willRetry, launchSlot }).pipe(
-        Effect.catchCauseIf(
-          (cause) => !willRetry && !Cause.hasInterruptsOnly(cause),
-          (cause) =>
-            Effect.logWarning(
-              "Last run start attempt failed",
-              { effectId: effect.id, effectType: effect.request.type, runId },
-              cause,
-            ).pipe(
-              Effect.andThen(
-                Effect.suspend(() => {
-                  const failure = Option.getOrUndefined(Cause.findErrorOption(cause));
-                  // A failed read cannot identify the attempt. Keep retry ownership
-                  // rather than settling whichever attempt happens to be current.
-                  if (
-                    !ProviderTurnStartService.isProviderTurnStartError(failure) ||
-                    failure.attemptId === undefined ||
-                    failure.rootNodeId === undefined
-                  ) {
-                    return Effect.failCause(cause);
-                  }
-                  return providerTurnStart.failStartingRun({
-                    threadId: effect.threadId,
-                    runId,
-                    attemptId: failure.attemptId,
-                    rootNodeId: failure.rootNodeId,
-                  });
-                }),
+      providerTurnStart
+        .start({
+          threadId: effect.threadId,
+          runId,
+          willRetry,
+          launchSlot,
+          userWaits:
+            (effect.request.type === "provider-turn.start" ||
+              effect.request.type === "provider-turn.restart") &&
+            effect.request.userWaits === true,
+        })
+        .pipe(
+          Effect.catchCauseIf(
+            (cause) => !willRetry && !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              Effect.logWarning(
+                "Last run start attempt failed",
+                { effectId: effect.id, effectType: effect.request.type, runId },
+                cause,
+              ).pipe(
+                Effect.andThen(
+                  Effect.suspend(() => {
+                    const failure = Option.getOrUndefined(Cause.findErrorOption(cause));
+                    // A failed read cannot identify the attempt. Keep retry ownership
+                    // rather than settling whichever attempt happens to be current.
+                    if (
+                      !ProviderTurnStartService.isProviderTurnStartError(failure) ||
+                      failure.attemptId === undefined ||
+                      failure.rootNodeId === undefined
+                    ) {
+                      return Effect.failCause(cause);
+                    }
+                    return providerTurnStart.failStartingRun({
+                      threadId: effect.threadId,
+                      runId,
+                      attemptId: failure.attemptId,
+                      rootNodeId: failure.rootNodeId,
+                    });
+                  }),
+                ),
               ),
-            ),
-        ),
-      );
+          ),
+        );
     const failUnreleasedHandoff = Effect.fn("OrchestrationEffectExecutorV2.failUnreleasedHandoff")(
       function* (
         threadId: ThreadId,
@@ -395,6 +418,7 @@ export const layerExecutor: Layer.Layer<
                 ...(effect.request.modelSelection === undefined
                   ? {}
                   : { modelSelection: effect.request.modelSelection }),
+                ...(effect.request.mayHaveBeenRead === true ? { mayHaveBeenRead: true } : {}),
               })
               .pipe(
                 Effect.tap(() =>
@@ -610,11 +634,6 @@ export const layerExecutor: Layer.Layer<
                 providerThreadId: effect.request.providerThreadId,
                 checkpointId: effect.request.checkpointId,
                 scopeId: effect.request.scopeId,
-                requestId: effect.commandId,
-                requestedAt: DateTime.makeUnsafe(effect.createdAt),
-                ...(effect.request.restoreFiles === undefined
-                  ? {}
-                  : { restoreFiles: effect.request.restoreFiles }),
               })
               .pipe(
                 Effect.tapCause((cause) =>
@@ -775,6 +794,7 @@ export const layerExecutor: Layer.Layer<
               .stopDelegatedTasks({
                 threadId: effect.threadId,
                 commandId: effect.commandId,
+                requestedAt: effect.createdAt,
                 reason: effect.request.reason,
               })
               .pipe(
@@ -1094,8 +1114,9 @@ export const layerWithOptions = (
             ? yield* outbox
                 .succeed({ effectId: effect.id, workerId })
                 .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
-            : effect.attemptCount >= maxAttempts &&
-                (!ownsStartingRun(effect.request) || cannotSettleRun(exit.cause))
+            : startedRunFailed(exit.cause) ||
+                (effect.attemptCount >= maxAttempts &&
+                  (!ownsStartingRun(effect.request) || cannotSettleRun(exit.cause)))
               ? yield* outbox
                   .fail({ effectId: effect.id, workerId, error })
                   .pipe(Effect.onError((cause) => terminalizeClaim(effect, cause)))
@@ -1161,6 +1182,8 @@ export interface OrchestrationEffectLaneOptions {
   readonly concurrency: number;
   readonly hardCap: number;
   readonly slotWait: Duration.Duration;
+  /** How many delegates of one account may be between their start and the provider's answer. */
+  readonly accountLaunches?: number;
 }
 
 export interface OrchestrationEffectDaemonOptions {
@@ -1173,9 +1196,12 @@ export interface OrchestrationEffectDaemonOptions {
 const DEFAULT_EFFECT_LANE_OPTIONS: Record<EffectOutbox.EffectLane, OrchestrationEffectLaneOptions> =
   {
     control: { concurrency: 8, hardCap: 16, slotWait: Duration.seconds(30) },
-    // A provider request can hang indefinitely; release the soft slot sooner while the hard
-    // cap bounds this lane's in-flight executions.
-    turns: { concurrency: 20, hardCap: 64, slotWait: Duration.seconds(10) },
+    first: { concurrency: 4, hardCap: 64, slotWait: Duration.seconds(1) },
+    // A start that waits here for its provider's place (startPlaces.ts) costs next to nothing,
+    // and one provider's slow starts must not keep the others from their places. A provider
+    // request can hang indefinitely; the hard cap bounds this lane's in-flight executions.
+    // startPlaces.ts keeps the machine from overload, DelegateLaunches a provider that pushes back.
+    turns: { concurrency: 20, hardCap: 256, slotWait: Duration.seconds(1), accountLaunches: 40 },
     // Equal caps keep at most three generations running even after their slots time out.
     titles: { concurrency: 3, hardCap: 3, slotWait: Duration.seconds(30) },
     housekeeping: { concurrency: 4, hardCap: 8, slotWait: Duration.seconds(30) },
@@ -1226,9 +1252,15 @@ export const runDaemonWithOptions = (options: OrchestrationEffectDaemonOptions =
                       launchSlot:
                         lane === "turns"
                           ? {
-                              capacity: Math.max(
+                              // All but one, for a foreground turn, so that one provider's slow
+                              // launches do not hold up another's.
+                              capacity: Math.max(1, config.hardCap - 1),
+                              accountCapacity: Math.max(
                                 1,
-                                Math.min(config.concurrency, config.hardCap) - 1,
+                                Math.min(
+                                  config.accountLaunches ?? config.concurrency,
+                                  config.hardCap,
+                                ) - 1,
                               ),
                               release: Deferred.succeed(slot, "worked"),
                             }

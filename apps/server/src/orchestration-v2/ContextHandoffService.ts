@@ -469,7 +469,7 @@ function withContextSources(
 
   const referenced = new Set(
     collectComposerContextReferences(item.text)
-      .filter((ref) => ref.kind === "response" || ref.kind === "thread")
+      .filter((ref) => ref.kind === "response" || ref.kind === "thread" || ref.kind === "project")
       .map((ref) => `${ref.kind}:${ref.contextId}`),
   );
 
@@ -488,9 +488,23 @@ function withContextSources(
       const source = escapeHandoffJson({ threadId, environmentId });
       text += `\n[Thread ${record.contextId}: t3_thread_read(${source})]`;
       emitted.add(key);
+    } else if (record.kind === "project" && "slug" in record) {
+      const { environmentId, slug, mainThreadId } = record;
+      const source = escapeHandoffJson({
+        slug,
+        environmentId,
+        ...(mainThreadId && { mainThreadId }),
+      });
+      text += `\n[Claude Project ${record.contextId}: ${source}]`;
+      emitted.add(key);
     }
   }
   text += pastedTextSources(item, attachmentsDir);
+  for (const attachment of item.attachments) {
+    if (attachment.type !== "image") continue;
+    const path = resolveAttachmentPath({ attachmentsDir, attachment });
+    if (path !== null) text += `\n[Attached image: ${escapeHandoffJson({ path })}]`;
+  }
   return text === item.text ? item : { ...item, text };
 }
 

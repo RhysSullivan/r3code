@@ -30,6 +30,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import type * as HttpClientResponse from "effect/http/HttpClientResponse";
 
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { linkedSnapshotHash } from "./linkedSnapshotHash.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 
@@ -126,6 +127,26 @@ const fromStatus = (status: number, code: string | undefined, label: string) => 
 const make = Effect.gen(function* () {
   const links = yield* PeerLinks.PeerLinks;
   const httpClient = yield* HttpClient.HttpClient;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+  /** `error`, with the report of the task the thread ran, if this environment sent it. */
+  const withReport = (input: PeerLinkThreadInput, error: PeerLinkThreadReadError) =>
+    projections.getRemoteDelegatedTaskReport(input).pipe(
+      Effect.orElseSucceed(() => null),
+      Effect.flatMap((report) =>
+        Effect.fail(
+          report === null
+            ? error
+            : new PeerLinkThreadReadError({
+                reason: error.reason,
+                label: error.label,
+                message: error.message,
+                report,
+                ...(error.cause === undefined ? {} : { cause: error.cause }),
+              }),
+        ),
+      ),
+    );
 
   /**
    * Asks the linked environment for `route` of the thread. The response stays open until the
@@ -274,7 +295,10 @@ const make = Effect.gen(function* () {
           ),
         ),
       ),
-    ).pipe(Stream.withSpan("PeerThreadRelay.subscribe"));
+    ).pipe(
+      Stream.catch((error) => Stream.fromEffect(withReport(input, error))),
+      Stream.withSpan("PeerThreadRelay.subscribe"),
+    );
 
   return PeerThreadRelay.of({
     subscribe,

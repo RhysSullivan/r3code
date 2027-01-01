@@ -37,6 +37,15 @@ const BACKOFF_MS = 2_000;
 // usage-limit recovery worker, where the user can see and cancel the resume.
 const MAX_QUOTA_WAIT_MS = 5 * 60_000;
 
+/**
+ * How many milliseconds a limit holds new work that no usage report confirms. Behind a gateway only
+ * the error names a reset, and the gateway can find room long before it. `Infinity` trusts the error.
+ */
+export const UnconfirmedLimitWait = Context.Reference<number>(
+  "t3/orchestration-v2/DelegateLaunches/UnconfirmedLimitWait",
+  { defaultValue: () => 10 * 60_000 },
+);
+
 class DelegateQuotaExceeded extends Schema.TaggedError<DelegateQuotaExceeded>()(
   "DelegateQuotaExceeded",
   { resetAt: Schema.String },
@@ -56,6 +65,9 @@ type FailureItem = Pick<
   Extract<OrchestrationV2TurnItem, { type: "error" }>,
   "id" | "providerThreadId" | "startedAt" | "status" | "retry" | "failure" | "updatedAt"
 >;
+
+// OpenCode Go runs on a prepaid balance once the plan is full, so only a refusal means it is spent.
+const goSpentCodes = new Set(["provider.quota", "provider.go-limit"]);
 
 const pressureCodes = new Set([
   "serverOverloaded",
@@ -152,7 +164,9 @@ function transition(
 export interface LaunchSlot {
   readonly cwd?: Effect.Effect<string | null>;
   readonly release: Effect.Effect<unknown>;
+  /** How many delegates may launch at once, of all accounts and of one. */
   readonly capacity: number;
+  readonly accountCapacity: number;
   readonly setResendWaiting?: (waiting: boolean) => Effect.Effect<void, EffectOutboxError>;
 }
 
@@ -236,6 +250,7 @@ function reconcileQuota(
   hold: QuotaHold,
   reports: readonly UsageReport[],
   now: number,
+  unconfirmedWait: number,
 ): QuotaHold | undefined {
   const { model } = hold;
   let next: QuotaHold | undefined = hold;
@@ -260,9 +275,11 @@ function reconcileQuota(
     const confirmed =
       !provider.partial &&
       (!usageLimits.unavailable || (workspace && usageLimits.unavailable.reason === "unsupported"));
+    // A prepaid balance pays beyond a full OpenCode Go plan, so the plan alone holds nothing back.
+    const windows = usageLimits.windows.filter(({ id }) => !id.startsWith("go_"));
     const window =
       model === undefined
-        ? exhaustedUsageWindow(provider, now, null)
+        ? exhaustedUsageWindow({ ...provider, usageLimits: { ...usageLimits, windows } }, now, null)
         : usageLimits.windows.find((candidate) =>
             typeof model === "string"
               ? !windowLimitsModel(candidate, null) && windowLimitsModel(candidate, model)
@@ -271,14 +288,18 @@ function reconcileQuota(
     // A workspace lists its Go plan and all budgets. A gateway needs an explicit refill.
     if (model !== undefined && !window && !workspace) continue;
     if (confirmed) confirmedAt = Date.parse(usageLimits.checkedAt);
-    const reset = Date.parse(window?.resetsAt ?? "");
-    if (!window || window.overageAllowed || window.usedPercent < 100 || reset <= now) {
+    const end = Date.parse(window?.resetsAt ?? "");
+    if (!window || window.overageAllowed || window.usedPercent < 100 || end <= now) {
       if (confirmed) next = undefined;
       continue;
     }
-    if (!Number.isFinite(reset) || (!confirmed && reset <= (next?.reset ?? 0))) continue;
+    const known = confirmed || next?.confirmed === true;
+    // The wait counts from the refusal, so later partial reports cannot stretch it.
+    const reset = known ? end : Math.min(end, hold.at + unconfirmedWait);
+    if (!Number.isFinite(reset) || reset <= now || (!confirmed && reset <= (next?.reset ?? 0)))
+      continue;
     next = {
-      confirmed: confirmed || next?.confirmed === true,
+      confirmed: known,
       ...(hold.source && { source: hold.source }),
       at: confirmedAt,
       auth,
@@ -333,15 +354,21 @@ function limit(account: Account, now: number, until = now) {
   });
 }
 
-function modelReset({ modelResets }: Account, model: string | undefined) {
+function modelReset(
+  { modelResets }: Account,
+  model: string | undefined,
+  resetOf = (hold: QuotaHold) => hold.reset,
+) {
   if (!model || !modelResets.size) return 0;
-  let reset = modelResets.get(model)?.reset ?? 0;
-  for (const { model: window, reset: end } of modelResets.values()) {
+  const own = modelResets.get(model);
+  let reset = own ? resetOf(own) : 0;
+  for (const hold of modelResets.values()) {
+    const { model: window } = hold;
     if (
       typeof window === "object" &&
       (window.modelIds?.includes(model) ?? windowLimitsModel(window, model))
     )
-      reset = Math.max(reset, end);
+      reset = Math.max(reset, resetOf(hold));
   }
   return reset;
 }
@@ -372,6 +399,8 @@ export class DelegateLaunches extends Context.Service<
   DelegateLaunches,
   {
     readonly quotaBlocks: Effect.Effect<readonly [ProviderInstanceId, string | null][]>;
+    /** OpenCode instances whose Go plan and balance both refused work, until the plan resets. */
+    readonly goRefusals: Effect.Effect<ReadonlySet<ProviderInstanceId>>;
     readonly acquire: (
       instanceId: ProviderInstanceId,
       parent: ThreadId,
@@ -433,7 +462,13 @@ const make = Effect.gen(function* () {
   const hubs = Option.getOrUndefined(
     yield* Effect.serviceOption(UsageLimitSources.UsageLimitSources),
   );
+  const unconfirmedWait = yield* UnconfirmedLimitWait;
+  // Work held by an unconfirmed limit waits with the other retries until it is tried again. Only a
+  // known reset can be too far away for that.
+  const knownReset = (hold: QuotaHold | undefined) =>
+    hold && (hold.confirmed || !Number.isFinite(unconfirmedWait)) ? hold.reset : 0;
   const accounts = new Map<string, Account>();
+  const goRefusals = new Map<ProviderInstanceId, number>();
   const knownAccounts = new WeakMap<
     ProviderInstance,
     { key: string; credential: string | undefined }
@@ -648,7 +683,7 @@ const make = Effect.gen(function* () {
     const { modelResets } = account;
     for (const [key, hold] of modelResets) {
       since = Math.min(since, hold.at);
-      const next = reconcileQuota(hold, reports, now);
+      const next = reconcileQuota(hold, reports, now, unconfirmedWait);
       if (next) modelResets.set(key, next);
       else {
         modelResets.delete(key);
@@ -684,6 +719,7 @@ const make = Effect.gen(function* () {
           { model: window, auth: undefined, at: since, reset: 0 },
           reports,
           now,
+          unconfirmedWait,
         );
         if (!next?.reset) continue;
         if (budget) {
@@ -711,7 +747,7 @@ const make = Effect.gen(function* () {
             const hold = account.quota;
             reconcileModels(account, reports, now, hold?.at ?? Infinity);
             if (!hold) continue;
-            const quota = reconcileQuota(hold, reports, now);
+            const quota = reconcileQuota(hold, reports, now, unconfirmedWait);
             if (quota === hold) continue;
             if (quota) {
               account.quota = quota;
@@ -792,7 +828,10 @@ const make = Effect.gen(function* () {
       const blockedUntil = quotaDeadline(account.quota);
       if (account.quota?.reset || account.modelResets.size) {
         for (const job of pending) {
-          const reset = Math.max(account.quota?.reset ?? 0, modelReset(account, job.model));
+          const reset = Math.max(
+            knownReset(account.quota),
+            modelReset(account, job.model, knownReset),
+          );
           if (reset > now && reset > job.waitUntil) {
             pending.delete(job);
             yield* Deferred.succeed(job.ready, reset);
@@ -838,7 +877,7 @@ const make = Effect.gen(function* () {
       const job = nextJob(account, waiting);
       if (!job) continue;
       const local = starting.get(account) ?? 0;
-      if (occupied >= job.slot.capacity || local >= job.slot.capacity) continue;
+      if (occupied >= job.slot.capacity || local >= job.slot.accountCapacity) continue;
       pending.delete(job);
       if (job.grantOrder === undefined) {
         job.grantOrder = ++sequence;
@@ -865,11 +904,18 @@ const make = Effect.gen(function* () {
   yield* dispatch.pipe(Effect.forever, Effect.forkScoped);
 
   return DelegateLaunches.of({
+    goRefusals: Effect.map(
+      Clock.currentTimeMillis,
+      (now) => new Set([...goRefusals].filter(([, until]) => until > now).map(([id]) => id)),
+    ),
     quotaBlocks: Effect.gen(function* () {
       if (!accounts.size) return [];
       const now = yield* Clock.currentTimeMillis;
       // Reserve scarce workers only for jobs that would actually park.
-      const parks = (reset: number) => reset > now && reset <= now + MAX_QUOTA_WAIT_MS;
+      const parks = (account: Account, model?: string) =>
+        Math.max(quotaDeadline(account.quota), modelReset(account, model)) > now &&
+        Math.max(knownReset(account.quota), modelReset(account, model, knownReset)) <=
+          now + MAX_QUOTA_WAIT_MS;
       const blocked: [ProviderInstanceId, string | null][] = [];
       for (const instance of yield* instances.listInstances) {
         if (instance.usageLimitKeyForCwd) continue;
@@ -877,7 +923,7 @@ const make = Effect.gen(function* () {
         const { key } = yield* accountKey(instanceId);
         const account = accounts.get(key);
         if (driverKind !== "opencode") {
-          if (parks(quotaDeadline(account?.quota))) {
+          if (account && parks(account)) {
             blocked.push([instanceId, null]);
             continue;
           }
@@ -887,8 +933,7 @@ const make = Effect.gen(function* () {
         for (const { slug, aliases = [] } of (yield* snapshot.getSnapshot).models)
           for (const model of [slug, ...aliases]) {
             const pool = accounts.get(launchKey(key, model));
-            if (pool && parks(Math.max(quotaDeadline(pool.quota), modelReset(pool, model))))
-              blocked.push([instanceId, model]);
+            if (pool && parks(pool, model)) blocked.push([instanceId, model]);
           }
       }
       return blocked;
@@ -986,7 +1031,7 @@ const make = Effect.gen(function* () {
               if (owner === account && other.phase === "starting") local++;
             }
           }
-          if (occupied >= slot.capacity || local >= slot.capacity) return false;
+          if (occupied >= slot.capacity || local >= slot.accountCapacity) return false;
           launch.launchedAt = now;
           launch.phase = "starting";
           launch.checkout = undefined;
@@ -1007,14 +1052,30 @@ const make = Effect.gen(function* () {
       }
     }),
     observe: Effect.fn("DelegateLaunches.observe")(function* (instanceId, item, context) {
+      if (
+        "failure" in item &&
+        item.status === "failed" &&
+        goSpentCodes.has(item.failure.code ?? "") &&
+        context?.model?.startsWith("opencode-go/")
+      ) {
+        const now = yield* Clock.currentTimeMillis;
+        const reports = providers ? yield* providers.getProviders : [];
+        const resets = (
+          reports.find((report) => report.instanceId === instanceId)?.usageLimits?.windows ?? []
+        )
+          .filter(({ id, usedPercent }) => id.startsWith("go_") && usedPercent >= 100)
+          .map(({ resetsAt }) => Date.parse(resetsAt ?? "") || 0);
+        goRefusals.set(instanceId, Math.max(now + unconfirmedWait, ...resets));
+      }
       const timing = retryAt(item, context?.rateLimited === true, context?.timedRetries);
       if (!timing) return;
       const modelCooldown = context?.modelCooldown;
-      const { at, until } = timing;
+      const { at } = timing;
       const reset = modelCooldown
         ? Date.parse(modelCooldown.accountResetAt ?? "") || 0
         : timing.reset;
       const now = yield* Clock.currentTimeMillis;
+      const until = Math.min(timing.until, now + unconfirmedWait);
       const restoring = "resetAt" in item;
       const instance = restoring ? yield* instances.getInstance(instanceId) : undefined;
       // Claude can report a known account limit alongside an undated model limit.
@@ -1072,7 +1133,8 @@ const make = Effect.gen(function* () {
         ...(awaitingProbe && { probeUntil: Math.min(reset || Infinity, now + OBSERVATION_MS) }),
         auth: restoring ? undefined : auth,
         at,
-        reset: restoring ? 0 : reset,
+        // The next usage report that shows the limit extends this to its real reset.
+        reset: restoring ? 0 : Math.min(reset, now + unconfirmedWait),
       };
       const recordModel = (id: string, next: QuotaHold) => {
         const previous = account.modelResets.get(id);
@@ -1090,7 +1152,7 @@ const make = Effect.gen(function* () {
       };
       if (modelCooldown?.resetAt) {
         const { model, resetAt, windowId } = modelCooldown;
-        const end = Date.parse(resetAt);
+        const end = Math.min(Date.parse(resetAt), now + unconfirmedWait);
         const id = windowId ?? model;
         recordModel(id, {
           model: windowId ? { id } : model,
@@ -1102,7 +1164,7 @@ const make = Effect.gen(function* () {
       }
       if (current) reconcileModels(account, current, now, at);
       if (!checkQuota) return yield* signal;
-      const quota = current ? reconcileQuota(hold, current, now) : hold;
+      const quota = current ? reconcileQuota(hold, current, now, unconfirmedWait) : hold;
       // A gateway refusal identifies one route. Other models can use different upstreams.
       if (
         quota?.reset &&

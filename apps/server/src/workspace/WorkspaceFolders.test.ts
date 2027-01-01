@@ -123,6 +123,93 @@ it("keeps a tracked Windows repository once even when discovery uses different c
 });
 
 it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
+  // Every lookup ends in a turn of the event loop of its own: a few at a time, a busy server took
+  // seconds to walk a workspace, and every turn start waits for a walk. What a link leads to can
+  // hang like a protected folder does.
+  it.effect("walks repositories in few rounds of lookups, but links and macOS two at a time", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* makeTempDir;
+      const elsewhere = yield* makeTempDir;
+      const names = Array.from({ length: 40 }, (_, i) => `repo${String(i).padStart(2, "0")}`);
+      for (const name of names) {
+        yield* fs.makeDirectory(path.join(root, name, ".git"), { recursive: true });
+      }
+      const leadsAway = (target: string) =>
+        target.startsWith(path.join(root, "link-")) || isWithin(path, elsewhere, target);
+      const walk = Effect.fnUntraced(function* (platform: NodeJS.Platform) {
+        const inFlight = { all: 0, away: 0 };
+        const peak = { all: 0, away: 0 };
+        let rounds = 0;
+        let round: Deferred.Deferred<void> | undefined;
+        // Answers come together, as they do when the event loop gets to them once per turn.
+        const inRounds = <A, E, R>(target: string, answer: Effect.Effect<A, E, R>) =>
+          Effect.gen(function* () {
+            const away = leadsAway(target) ? 1 : 0;
+            peak.all = Math.max(peak.all, ++inFlight.all);
+            peak.away = Math.max(peak.away, (inFlight.away += away));
+            if (round === undefined) {
+              const current = (round = Deferred.makeUnsafe<void>());
+              rounds++;
+              setImmediate(() => {
+                round = undefined;
+                Deferred.doneUnsafe(current, Effect.void);
+              });
+            }
+            yield* Deferred.await(round);
+            inFlight.all--;
+            inFlight.away -= away;
+            return yield* answer;
+          });
+        const found = yield* WorkspaceFolders.discoverFolders(root).pipe(
+          Effect.provideService(HostProcess.Platform, platform),
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            exists: (target) => inRounds(target, fs.exists(target)),
+            realPath: (target) => inRounds(target, fs.realPath(target)),
+            stat: (target) => inRounds(target, fs.stat(target)),
+          }),
+        );
+        assert.deepEqual(
+          found.map((entry) => entry.name),
+          names,
+        );
+        return { peak, rounds };
+      });
+      const linux = yield* walk("linux");
+      const mac = yield* walk("darwin");
+      assert.strictEqual(mac.peak.all, 2);
+      assert.isAtLeast(linux.peak.all, names.length);
+      assert.isBelow(linux.rounds * 5, mac.rounds);
+
+      // Worktrees whose `.git` file names a repository no link leads to, directly and by a wrapper.
+      const metadata = path.join(elsewhere, "main", ".git", "worktrees");
+      for (const name of names.slice(0, 8)) {
+        yield* fs.makeDirectory(path.join(metadata, name), { recursive: true });
+        yield* fs.writeFileString(path.join(metadata, name, "commondir"), "../..");
+        yield* fs.makeDirectory(path.join(elsewhere, "worktrees", name), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(elsewhere, "worktrees", name, ".git"),
+          `gitdir: ${path.join(metadata, name)}\n`,
+        );
+        yield* fs.symlink(path.join(elsewhere, "worktrees", name), path.join(root, `link-${name}`));
+      }
+      yield* fs.symlink(path.join(elsewhere, "worktrees"), path.join(root, "link-worktrees"));
+      yield* fs.writeFileString(
+        path.join(root, "all.code-workspace"),
+        JSON.stringify({
+          folders: names
+            .slice(0, 8)
+            .map((name) => ({ path: path.join(elsewhere, "worktrees", name) })),
+        }),
+      );
+      const { peak } = yield* walk("linux");
+      assert.isAtLeast(peak.all, names.length);
+      assert.strictEqual(peak.away, 2);
+    }),
+  );
+
   it.effect("keeps sibling repositories when an entry vanishes during a directory listing", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -823,3 +910,52 @@ it.layer(NodeServices.layer)("WorkspaceFolders", (it) => {
     }),
   );
 });
+
+it.effect(
+  "those who ask during a walk share the next one, and it sees what was added meanwhile",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.realPath(
+        yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-shared-walk-" }),
+      );
+      yield* gitRepository(path.join(root, "first"));
+      const reading = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      let walks = 0;
+      const counted = FileSystem.FileSystem.of({
+        ...fileSystem,
+        readDirectoryEntries: (folder) =>
+          fileSystem.readDirectoryEntries(folder).pipe(
+            Effect.tap(() => {
+              if (folder !== root) return Effect.void;
+              walks++;
+              return walks === 1
+                ? Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(release)))
+                : Effect.void;
+            }),
+          ),
+      });
+      const ask = WorkspaceFolders.projectFolders({ workspaceRoot: root, trackedFolders: [] }).pipe(
+        Effect.provideService(FileSystem.FileSystem, counted),
+        Effect.map((folders) => folders.map((folder) => folder.name)),
+      );
+      const early = yield* ask.pipe(Effect.forkChild);
+      yield* Deferred.await(reading);
+      yield* gitRepository(path.join(root, "second"));
+      const late = yield* Effect.forEach([1, 2, 3, 4], () =>
+        ask.pipe(Effect.forkChild({ startImmediately: true })),
+      );
+      // The one that walks next is stopped: the others must not wait for it.
+      yield* Fiber.interrupt(late[0]!);
+      yield* Deferred.succeed(release, undefined);
+      assert.deepEqual(yield* Fiber.join(early), ["first"]);
+      for (const fiber of late.slice(1)) {
+        assert.deepEqual(yield* Fiber.join(fiber), ["first", "second"]);
+      }
+      assert.strictEqual(walks, 2);
+      assert.deepEqual(yield* ask, ["first", "second"]);
+      assert.strictEqual(walks, 3);
+    }).pipe(Effect.scoped, Effect.provide(layerFor().pipe(Layer.provideMerge(NodeServices.layer)))),
+);

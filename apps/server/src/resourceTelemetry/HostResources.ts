@@ -284,7 +284,7 @@ function diskLevel(previous: HostPressureLevel, free: number, total: number): Ho
 }
 
 /**
- * `full` means every task waited. The agents slice is throttled first, so it gets looser
+ * `full` means every task waited. The agents slice hits its limit first, so it gets looser
  * thresholds. Host PSI also rises for a cgroup outside T3 stalled at its own limit, so it counts
  * only while memory is short. An unreadable kind keeps its level.
  */
@@ -337,10 +337,12 @@ const MAC_MEMORY_WARNING_BYTES = 8 * 1024 ** 3;
 // Sampling stops while nobody listens; after a longer gap a problem may have cleared and returned.
 const EPISODE_GAP_MS = 30_000;
 const MAX_UNREAD_PRESSURE_SAMPLES = 6;
-const HEAVIEST_AGENT_COUNT = 3;
+const HEAVIEST_AGENT_COUNT = 5;
 const CPU_SAMPLE_MAX_AGE_MS = 30_000;
 // Below a quarter core is idle noise (keepalives, epoll wakeups), not CPU overload.
 const MIN_REPORTED_CPU_CORES = 0.25;
+// Services that idle in less are not why memory is short.
+const MIN_BACKGROUND_MEMORY_BYTES = 1024 ** 3;
 
 /** Up to about an eighth coarser, so ordinary growth does not push an update every sample. */
 function roundCoarsely(bytes: number): number {
@@ -353,6 +355,40 @@ function roundCoarsely(bytes: number): number {
 function roundCores(cores: number): number {
   if (!Number.isFinite(cores) || cores < MIN_REPORTED_CPU_CORES) return 0;
   return cores < 2 ? Math.round(cores * 2) / 2 : Math.round(cores);
+}
+
+/** What a unit calls itself, for one no thread started. systemd-run names its units at random. */
+const unitDisplayName = (unit: string, command: string) =>
+  /^(?:run-|app-org\.chromium)/.test(unit) && command !== ""
+    ? command
+    : unit.replace(/\.(?:service|scope)$/, "");
+
+/** An agent's detached jobs and browsers have units of their own; they count as the agent's. */
+function withDetachedWork(
+  agents: ReadonlyArray<HostPressureAgent>,
+  detached: ReadonlyArray<HostPressureAgent>,
+): ReadonlyArray<HostPressureAgent> {
+  const byThread = new Map<string, HostPressureAgent>();
+  const rest: Array<HostPressureAgent> = [];
+  for (const usage of [...agents, ...detached]) {
+    if (usage.threadId === null) {
+      rest.push(usage);
+      continue;
+    }
+    const known = byThread.get(usage.threadId);
+    byThread.set(
+      usage.threadId,
+      known === undefined
+        ? usage
+        : {
+            ...known,
+            memoryBytes: known.memoryBytes + usage.memoryBytes,
+            cpuCores:
+              known.cpuCores === null ? usage.cpuCores : known.cpuCores + (usage.cpuCores ?? 0),
+          },
+    );
+  }
+  return [...byThread.values(), ...rest];
 }
 
 /** Ranked by exact size: rounding first would tie close agents and could drop the largest. */
@@ -764,11 +800,11 @@ const make = Effect.fn("makeHostResources")(function* () {
 
   const readServerCpu = Effect.fnUntraced(function* (
     cgroup: string | null,
-    options?: { readonly ancestors: boolean },
+    options?: { readonly ancestors?: boolean; readonly wholeHost?: boolean },
   ) {
     // Affinity (cpuset) pins the server to some CPUs; idle CPUs outside it are of no use.
     const allowedCpus =
-      platform === "linux"
+      platform === "linux" && options?.wholeHost !== true
         ? parseCpuList(
             /^Cpus_allowed_list:\s*(\S+)$/m.exec(yield* readFile("/proc/self/status"))?.[1] ?? "",
           )
@@ -790,7 +826,7 @@ const make = Effect.fn("makeHostResources")(function* () {
     }
     return {
       ...cpu,
-      ...(yield* readCpuLimit(cgroup)),
+      ...(yield* readCpuLimit(options?.wholeHost === true ? null : cgroup)),
       ancestors,
       at: yield* Clock.currentTimeMillis,
     } satisfies CpuReading;
@@ -1083,6 +1119,42 @@ const make = Effect.fn("makeHostResources")(function* () {
   });
 
   // Untraced: it runs every few seconds while a client listens.
+  /** Units beside T3's agents that can use the machine: services, detached jobs and browsers. */
+  const otherUnitPaths = Effect.fnUntraced(function* (
+    root: string,
+    agents: AgentScope.AgentControlGroups,
+  ) {
+    const known = new Set(agents.scopes.map((scope) => scope.path));
+    const appSlice = /^(.*\/app\.slice)\//.exec(agents.slice)?.[1];
+    const owned = agents.scopes[0]?.path.replace(/\/[^/]+$/, "");
+    const slices = new Set([appSlice, agents.slice, owned].filter((slice) => slice !== undefined));
+    return (yield* Effect.forEach(slices, (slice) =>
+      fs.readDirectory(`${root}${slice}`).pipe(
+        Effect.map((entries) =>
+          entries
+            .filter((entry) => /\.(?:service|scope)$/.test(entry))
+            .map((entry) => `${slice}/${entry}`)
+            .filter((path) => !known.has(path)),
+        ),
+        Effect.orElseSucceed((): ReadonlyArray<string> => []),
+      ),
+    )).flat();
+  });
+
+  /** The thread whose agent started a unit, by the variable its processes inherit, or its name. */
+  const unitOwner = Effect.fnUntraced(function* (root: string, path: string) {
+    const pid = /^\d+/.exec(yield* readFile(`${root}${path}/cgroup.procs`))?.[0];
+    const [environment, command] =
+      pid === undefined
+        ? ["", ""]
+        : yield* Effect.all([readFile(`/proc/${pid}/environ`), readFile(`/proc/${pid}/comm`)]);
+    const threadId = /(?:^|\0)T3CODE_THREAD_ID=([^\0]+)/.exec(environment)?.[1];
+    const agent = unitDisplayName(path.slice(path.lastIndexOf("/") + 1), command.trim());
+    return threadId === undefined
+      ? { threadId: null, agent, background: true }
+      : { threadId: ThreadId.make(threadId), agent };
+  });
+
   const samplePressure = Effect.fnUntraced(function* () {
     const linux = platform === "linux";
     const root = linux ? yield* cgroupRoot : CGROUP_ROOT;
@@ -1228,17 +1300,17 @@ const make = Effect.fn("makeHostResources")(function* () {
       ),
     );
 
+    const strained = next.memory !== "none" || next.cpu !== "none";
+    const otherUnits = agents === undefined || !strained ? [] : yield* otherUnitPaths(root, agents);
     // CPU use is a difference of two readings, so it is read every sample while the scopes exist.
     const cpuUsage = new Map(
-      agents === undefined
-        ? []
-        : yield* Effect.forEach(agents.scopes, (scope) =>
-            readFile(`${root}${scope.path}/cpu.stat`).pipe(
-              Effect.map(
-                (stat) => [scope.path, cgroupNumber(stat, /^usage_usec (\d+)$/m)] as const,
-              ),
-            ),
+      yield* Effect.forEach(
+        [...(agents?.scopes.map((scope) => scope.path) ?? []), ...otherUnits],
+        (path) =>
+          readFile(`${root}${path}/cpu.stat`).pipe(
+            Effect.map((stat) => [path, cgroupNumber(stat, /^usage_usec (\d+)$/m)] as const),
           ),
+      ),
     );
     const previousCpu = yield* Ref.getAndSet(lastAgentCpu, {
       at: now,
@@ -1274,32 +1346,51 @@ const make = Effect.fn("makeHostResources")(function* () {
           critical,
         }))
       : null;
+    const unitUsage = (path: string) =>
+      Effect.all([
+        readFile(`${root}${path}/memory.current`),
+        readFile(`${root}${path}/memory.stat`),
+      ]).pipe(
+        Effect.map(([current, stat]) => {
+          const usage = cpuUsage.get(path);
+          const before = previousCpu?.usage.get(path);
+          return {
+            memoryBytes: cgroupHeldMemory(current, stat),
+            cpuCores:
+              elapsedMicros === null ||
+              elapsedMicros <= 0 ||
+              usage === null ||
+              usage === undefined ||
+              before === undefined
+                ? null
+                : Math.max(0, usage - before) / elapsedMicros,
+          };
+        }),
+      );
     const agentUsage =
-      agents === undefined || (next.memory === "none" && next.cpu === "none")
+      agents === undefined || !strained
         ? macAgents
-        : yield* Effect.forEach(agents.scopes, (scope) =>
-            Effect.all([
-              readFile(`${root}${scope.path}/memory.current`),
-              readFile(`${root}${scope.path}/memory.stat`),
-            ]).pipe(
-              Effect.map(([current, stat]): HostPressureAgent => {
-                const usage = cpuUsage.get(scope.path);
-                const before = previousCpu?.usage.get(scope.path);
-                return {
-                  threadId: scope.threadId === undefined ? null : ThreadId.make(scope.threadId),
-                  agent: scope.agent,
-                  memoryBytes: cgroupHeldMemory(current, stat),
-                  cpuCores:
-                    elapsedMicros === null ||
-                    elapsedMicros <= 0 ||
-                    usage === null ||
-                    usage === undefined ||
-                    before === undefined
-                      ? null
-                      : Math.max(0, usage - before) / elapsedMicros,
-                };
-              }),
+        : withDetachedWork(
+            yield* Effect.forEach(agents.scopes, (scope) =>
+              Effect.map(unitUsage(scope.path), (usage): HostPressureAgent => ({
+                threadId: scope.threadId === undefined ? null : ThreadId.make(scope.threadId),
+                agent: scope.agent,
+                ...usage,
+              })),
             ),
+            (yield* Effect.forEach(
+              otherUnits,
+              Effect.fnUntraced(function* (path) {
+                const usage = yield* unitUsage(path);
+                if (
+                  usage.memoryBytes < MIN_BACKGROUND_MEMORY_BYTES &&
+                  (usage.cpuCores ?? 0) < MIN_REPORTED_CPU_CORES
+                ) {
+                  return [];
+                }
+                return [{ ...(yield* unitOwner(root, path)), ...usage }];
+              }),
+            )).flat(),
           );
     const pressure = {
       ...next,
@@ -1327,14 +1418,19 @@ const make = Effect.fn("makeHostResources")(function* () {
 
   const sample = Effect.fn("HostResources.sample")(function* () {
     const cgroup = yield* serverCgroup;
+    // Agents in a slice outside the server's cgroup have the host, not the server's own limits.
+    const agents = cgroup ? yield* agentScope.controlGroups : undefined;
+    const agentsOutsideServer =
+      agents !== undefined && !`${yield* cgroupRoot}${agents.slice}/`.startsWith(`${cgroup}/`);
+    const readCpuForAgents = readServerCpu(cgroup, { wholeHost: agentsOutsideServer });
     const lastCpu = yield* Ref.get(lastSnapshotCpu);
-    let cpu = yield* readServerCpu(cgroup);
+    let cpu = yield* readCpuForAgents;
     let previousCpu = lastCpu ?? cpu;
     // Averaging since the last snapshot counts the bursts a 200 ms look would miss.
     if (lastCpu?.quota !== cpu.quota || cpuIdleBetween(lastCpu, cpu) === null) {
       previousCpu = cpu;
       yield* Effect.sleep("200 millis");
-      cpu = yield* readServerCpu(cgroup);
+      cpu = yield* readCpuForAgents;
     }
     const elapsedMicros = (cpu.at - previousCpu.at) * 1000;
     const totalDelta = cpu.total - previousCpu.total;
@@ -1377,10 +1473,6 @@ const make = Effect.fn("makeHostResources")(function* () {
         );
       availableMemoryBytes = darwinAvailableMemory(output) ?? availableMemoryBytes;
     }
-    // Agents in a slice outside the server's cgroup use host memory, not the server's memory.max.
-    const agents = cgroup ? yield* agentScope.controlGroups : undefined;
-    const agentsOutsideServer =
-      agents !== undefined && !`${yield* cgroupRoot}${agents.slice}/`.startsWith(`${cgroup}/`);
     const memoryMax =
       cgroup && !agentsOutsideServer
         ? cgroupNumber(yield* readFile(`${cgroup}/memory.max`), /^(\d+)$/m)

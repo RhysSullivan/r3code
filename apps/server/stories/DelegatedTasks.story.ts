@@ -141,6 +141,7 @@ describe("Spec: Delegated Completion Delivery", () => {
       Story.emit(Provider.turnCompleted(child)),
       Story.projection(parent, (p) => {
         assert.equal(p.subagents[1]?.result, "CLEARED");
+        assert.isTrue(p.subagents[1]?.completionDelivery?.undecided);
         assert.equal(p.thread.settledOverride, "settled");
         assert.isNotNull(p.thread.settledAt);
         assert.lengthOf(p.runs, 2);
@@ -360,6 +361,122 @@ describe("Spec: Delegated Completion Delivery", () => {
         Story.when(Thread.acknowledgeDelegated(parent, child)),
         Story.projection(parent, (p) => {
           assert.equal(p.subagents[0]?.completionDelivery?.state, "disposed");
+        }),
+      );
+    },
+  );
+
+  it.effect("work another agent started stays dropped when a stopped parent had dropped it", () => {
+    const parent = Thread.ref("dropped-followup-parent");
+    const child = Thread.ref("dropped-followup-child");
+    return story(
+      Story.runningTurn(parent, "delegate a build"),
+      Story.when(Thread.delegate(parent, "build it", { as: child, completionWake: "always" })),
+      Story.turnStarts(child, /build it/),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.emit(Provider.assistantMessage(child, "BUILT")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.turnStarts(parent, /BUILT/),
+      Story.when(
+        Thread.send(child, "clear the old copies", {
+          createdBy: "agent",
+          creationSource: "mcp",
+          senderThreadId: Thread.ref("dropped-followup-peer"),
+        }),
+      ),
+      Story.turnStarts(child, /clear the old copies/),
+      Story.when(Thread.interrupt(parent, { holdQueue: false })),
+      Story.turnInterrupts(parent),
+      Story.projection(parent, (p) => {
+        assert.equal(p.subagents[1]?.completionDelivery?.state, "disposed");
+      }),
+      Story.emit(Provider.assistantMessage(child, "CLEARED")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.projection(parent, (p) => {
+        assert.equal(p.subagents[1]?.result, "CLEARED");
+        assert.isUndefined(p.subagents[1]?.completionDelivery?.undecided);
+      }),
+    );
+  });
+
+  it.effect("a report the ended turn never read goes to the turn that takes its place", () => {
+    const parent = Thread.ref("unread-restarted-parent");
+    const child = Thread.ref("unread-restarted-child");
+    return Story.make({
+      name: "delegated-unread-restart",
+      providers: {
+        codex: {
+          driver: "codex",
+          reportsSteerAcceptance: true,
+          capabilities: { turns: { supportsSteeringByInterruptRestart: false } },
+        },
+      },
+    })(
+      Story.runningTurn(parent, "delegate a build"),
+      Story.when(Thread.delegate(parent, "build it", { as: child, completionWake: "always" })),
+      Story.turnStarts(child, /build it/),
+      Story.emit(Provider.assistantMessage(child, "BUILT")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.call(Provider.steerTurn, { threadId: parent, text: /BUILT/ }),
+      Story.succeed(Provider.steerTurn),
+      Story.when(Thread.restart(parent, "this first")),
+      Story.turnInterrupts(parent),
+      Story.turnStarts(parent, /this first/),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.turnStarts(parent, /BUILT/),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.runs(parent, ["interrupted", "completed", "completed"]),
+    );
+  });
+
+  it.effect.each(["a message that needs its own turn", "a restart for a skill", "an interrupt"])(
+    "a child's report reaches its parent after %s only when work goes on there",
+    (ending) => {
+      const parent = Thread.ref("restarted-parent");
+      const child = Thread.ref("restarted-child");
+      const isInterrupt = ending === "an interrupt";
+      return Story.make({
+        name: "delegated-restarted-parent",
+        providers: {
+          codex: {
+            driver: "codex",
+            capabilities: { turns: { supportsSteeringByInterruptRestart: false } },
+            needsOwnTurn: ({ text }) => Effect.succeed(text.includes("$review")),
+          },
+        },
+      })(
+        Story.runningTurn(parent, "delegate a build"),
+        Story.when(Thread.delegate(parent, "build it", { as: child, completionWake: "always" })),
+        Story.turnStarts(child, /build it/),
+        ...(ending === "a restart for a skill"
+          ? [
+              Story.when(Thread.queue(parent, "$review this first")),
+              Story.when(Thread.promoteQueued(parent, 0, { restartForSkill: "current" })),
+            ]
+          : [
+              Story.when(
+                isInterrupt
+                  ? Thread.interrupt(parent, { holdQueue: false })
+                  : Thread.restart(parent, "$review this first"),
+              ),
+            ]),
+        Story.turnInterrupts(parent),
+        ...(isInterrupt
+          ? []
+          : [
+              Story.turnStarts(parent, /\$review this first/),
+              Story.emit(Provider.turnCompleted(parent)),
+            ]),
+        Story.emit(Provider.assistantMessage(child, "BUILT")),
+        Story.emit(Provider.turnCompleted(child)),
+        ...(isInterrupt
+          ? []
+          : [Story.turnStarts(parent, /BUILT/), Story.emit(Provider.turnCompleted(parent))]),
+        Story.projection(parent, (p) => {
+          assert.equal(
+            p.subagents[0]?.completionDelivery?.state,
+            isInterrupt ? "disposed" : "delivered",
+          );
         }),
       );
     },
@@ -1315,7 +1432,10 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
 
         // First wake run fails before the provider accepts the prompt.
         Story.call(Provider.startTurn, { threadId: parent, text: /CHECKS_PASSED/ }),
-        Story.fail(Provider.startTurn, Provider.startError("transient session busy")),
+        Story.fail(
+          Provider.startTurn,
+          Provider.startError("transient session busy", { refusedBeforePrompt: true }),
+        ),
 
         // Still claimed (not falsely marked delivered) while waiting for backoff.
         Story.runs(parent, ["completed", "failed"]),
@@ -1497,7 +1617,10 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
                   Story.emit(Provider.assistantMessage(sibling, "LINT_PASSED")),
                   Story.emit(Provider.turnCompleted(sibling)),
                   Story.call(Provider.startTurn, { threadId: parent, text: /CHECKS_PASSED/ }),
-                  Story.fail(Provider.startTurn, Provider.startError("transient session busy")),
+                  Story.fail(
+                    Provider.startTurn,
+                    Provider.startError("transient session busy", { refusedBeforePrompt: true }),
+                  ),
                   Story.advance("5 seconds"),
                   Story.turnStarts(parent, /CHECKS_PASSED[^]*LINT_PASSED/),
                 ]
@@ -1555,6 +1678,495 @@ describe("Regressions: Delegated Completion & Restart Recovery", () => {
       );
     },
   );
+
+  const uploading = (child: ThreadId) =>
+    Provider.backgroundTasks(child, [{ taskId: "upload", kind: "command", awaited: true }]);
+  /** The child awaits a command, so the task it was given stays open after its turn. */
+  const heldTask = (parent: ThreadId, child: ThreadId) => [
+    Story.runningTurn(parent, "delegate a backup"),
+    Story.when(Thread.delegate(parent, "back it up", { as: child, completionWake: "always" })),
+    Story.turnStarts(child, /back it up/),
+    Story.emit(Provider.turnCompleted(parent)),
+    Story.emit(uploading(child)),
+    Story.emit(Provider.assistantMessage(child, "UPLOADING")),
+    Story.emit(Provider.turnCompleted(child)),
+    Story.runs(parent, ["completed"]),
+  ];
+  // The provider reports on the command between turns too.
+  const heldStory = Story.make({
+    name: "delegated-held-replies",
+    providers: {
+      codex: {
+        capabilities: { sessions: { supportsMultipleProviderThreadsPerSession: false } },
+        hasPendingBackgroundWork: Effect.succeed(true),
+      },
+    },
+  });
+  const fromAgent = (senderThreadId: ThreadId) =>
+    ({ createdBy: "agent", creationSource: "mcp", senderThreadId }) as const;
+  const commandEnded = (child: ThreadId, text: string) => [
+    Story.when(
+      Thread.queue(child, text, {
+        createdBy: "agent",
+        creationSource: "provider",
+        notification: { source: { kind: "command" }, outcome: "completed", summary: text },
+      }),
+    ),
+    Story.turnStarts(child, new RegExp(text)),
+  ];
+
+  it.effect("the parent hears the answer to its message while the child awaits a command", () => {
+    const parent = Thread.ref("held-reply-parent");
+    const child = Thread.ref("held-reply-child");
+    return heldStory(
+      ...heldTask(parent, child),
+      Story.when(Thread.send(child, "is the drive failing?", fromAgent(parent))),
+      Story.turnStarts(child, /is the drive failing/),
+      Story.emit(Provider.assistantMessage(child, "DRIVE_FAILING")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.turnStarts(parent, /DRIVE_FAILING[\s\S]*its task stays open/),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.projection(parent, (p) => {
+        assert.deepEqual(
+          p.subagents.map(({ status, result }) => [status, result]),
+          [["running", null]],
+        );
+      }),
+
+      // A turn that only waits again keeps quiet, and the task still ends with one result.
+      ...commandEnded(child, "the timer ran out"),
+      Story.emit(Provider.assistantMessage(child, "STILL_UPLOADING")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.runs(parent, ["completed", "completed"]),
+      ...commandEnded(child, "the upload finished"),
+      Story.emit(Provider.backgroundTasks(child, [])),
+      Story.emit(Provider.assistantMessage(child, "BACKED_UP")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.turnStarts(parent, /BACKED_UP/),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.reconcile("startup"),
+      Story.runs(parent, ["completed", "completed", "completed"]),
+    );
+  });
+
+  it.effect.each(["said more after a word ahead", "was stopped"] as const)(
+    "the parent hears a child that %s",
+    (how) => {
+      const id = how.replaceAll(" ", "-");
+      const parent = Thread.ref(`held-${id}-parent`);
+      const child = Thread.ref(`held-${id}-child`);
+      return heldStory(
+        ...heldTask(parent, child),
+        Story.when(Thread.send(child, "is the drive failing?", fromAgent(parent))),
+        Story.turnStarts(child, /is the drive failing/),
+        Story.emit(
+          Provider.turnItem(child, {
+            type: "dynamic_tool",
+            id: "ahead",
+            status: "completed",
+            toolName: "mcp__t3-code__t3_thread_send",
+            input: { threadId: parent, message: "Checking." },
+            output: { threadId: parent },
+          }),
+        ),
+        Story.emit(Provider.assistantMessage(child, "DRIVE_FAILING, so replace it")),
+        ...(how === "was stopped"
+          ? [
+              Story.when(Thread.interrupt(child)),
+              Story.call(Provider.interruptTurn, { threadId: child }),
+              Story.succeed(Provider.interruptTurn),
+              Story.emit(Provider.turnInterrupted(child)),
+              Story.turnStarts(parent, /DRIVE_FAILING[\s\S]*was stopped before it finished/),
+            ]
+          : [
+              Story.emit(Provider.turnCompleted(child)),
+              Story.turnStarts(parent, /DRIVE_FAILING(?![\s\S]*was stopped)/),
+            ]),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.runs(parent, ["completed", "completed"]),
+      );
+    },
+  );
+
+  it.effect("the answer joins the parent's running turn", () => {
+    const parent = Thread.ref("held-steer-parent");
+    const child = Thread.ref("held-steer-child");
+    return heldStory(
+      ...heldTask(parent, child),
+      Story.when(Thread.send(parent, "ask it about the drive")),
+      Story.turnStarts(parent, /ask it about the drive/),
+      Story.when(Thread.send(child, "is the drive failing?", fromAgent(parent))),
+      Story.turnStarts(child, /is the drive failing/),
+      Story.emit(Provider.assistantMessage(child, "DRIVE_FAILING")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.call(Provider.steerTurn, { threadId: parent, text: /DRIVE_FAILING/ }),
+      Story.succeed(Provider.steerTurn),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.runs(parent, ["completed", "completed"]),
+    );
+  });
+
+  it.effect("an answer the parent has is not repeated when the task ends with it", () => {
+    const parent = Thread.ref("held-once-parent");
+    const child = Thread.ref("held-once-child");
+    return heldStory(
+      ...heldTask(parent, child),
+      Story.when(Thread.send(child, "is the drive failing?", fromAgent(parent))),
+      Story.turnStarts(child, /is the drive failing/),
+      Story.emit(uploading(child)),
+      Story.emit(Provider.assistantMessage(child, "DRIVE_FAILING")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.turnStarts(parent, /DRIVE_FAILING/),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.emit(Provider.backgroundTasks(child, [])),
+      Story.projection(parent, (p) => {
+        assert.equal(p.subagents[0]?.result, "DRIVE_FAILING");
+        assert.equal(p.subagents[0]?.completionDelivery?.state, "acknowledged");
+      }),
+      Story.runs(parent, ["completed", "completed"]),
+    );
+  });
+
+  it.effect("an answer the parent waits for with a tool call is not sent as well", () => {
+    const parent = Thread.ref("held-wait-parent");
+    const child = Thread.ref("held-wait-child");
+    let childId = child;
+    return heldStory(
+      ...heldTask(parent, child),
+      Story.projection(child, (p) => {
+        childId = p.thread.id;
+      }),
+      Story.when(Thread.send(parent, "ask it about the drive")),
+      Story.turnStarts(parent, /ask it about the drive/),
+      Story.when(Thread.send(child, "is the drive failing?", fromAgent(parent))),
+      Story.turnStarts(child, /is the drive failing/),
+      Story.emit(
+        Provider.turnItem(parent, {
+          type: "dynamic_tool",
+          id: "wait",
+          status: "running",
+          toolName: "mcp__t3-code__t3_thread_wait",
+          input: {
+            // The delegated thread's own id is known only once it runs.
+            get threadId() {
+              return childId;
+            },
+          },
+        }),
+      ),
+      Story.emit(Provider.assistantMessage(child, "DRIVE_FAILING")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.runs(parent, ["completed", "completed"]),
+    );
+  });
+
+  it.effect.each([
+    { why: "another agent asked", quiet: "peer" },
+    { why: "the child had nothing to say", quiet: "silent" },
+    { why: "the child told it itself", quiet: "told" },
+    { why: "the parent no longer wants its results", quiet: "disposed" },
+  ] as const)("the parent is not woken for a child's turn when $why", ({ quiet }) => {
+    const parent = Thread.ref(`held-${quiet}-parent`);
+    const child = Thread.ref(`held-${quiet}-child`);
+    const sender = quiet === "peer" ? Thread.ref("held-peer") : parent;
+    return heldStory(
+      ...heldTask(parent, child),
+      Story.when(Thread.send(child, "is the drive failing?", fromAgent(sender))),
+      Story.turnStarts(child, /is the drive failing/),
+      ...(quiet === "disposed" ? [Story.when(Thread.disposeDelegated(parent, child))] : []),
+      ...(quiet === "told"
+        ? [
+            Story.emit(
+              Provider.turnItem(child, {
+                type: "dynamic_tool",
+                id: "told",
+                status: "completed",
+                toolName: "mcp__t3-code__t3_thread_send",
+                input: { threadId: parent, message: "It is FAILING." },
+                output: { threadId: parent },
+              }),
+            ),
+          ]
+        : []),
+      ...(quiet === "silent" ? [] : [Story.emit(Provider.assistantMessage(child, "FAILING"))]),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.runs(parent, ["completed"]),
+    );
+  });
+
+  describe("a captain's interim reports", () => {
+    const captain = Thread.ref("report-captain");
+    const reportStory = Story.make({
+      name: "captain-interim-reports",
+      settings: { captainsEnabled: true },
+      providers: {
+        codex: {
+          capabilities: { sessions: { supportsMultipleProviderThreadsPerSession: false } },
+          hasPendingBackgroundWork: Effect.succeed(true),
+        },
+      },
+    });
+    const captainTask = (child: ThreadId) => [
+      Story.when(Thread.send(captain, "back it up")),
+      Story.turnStarts(captain, /back it up/),
+      Story.when(Thread.delegate(captain, "back it up", { as: child, completionWake: "always" })),
+      Story.turnStarts(child, /back it up/),
+      Story.emit(Provider.turnCompleted(captain)),
+      Story.emit(uploading(child)),
+      Story.emit(Provider.assistantMessage(child, "UPLOADING")),
+      Story.emit(Provider.turnCompleted(child)),
+    ];
+    const asked = (child: ThreadId) => [
+      Story.when(Thread.send(child, "how is the drive", fromAgent(captain))),
+      Story.turnStarts(child, /how is the drive/),
+      Story.emit(uploading(child)),
+    ];
+    /** What waits is worked out anew. The children hear of the restart and await their command again. */
+    const restarts = (...children: ReadonlyArray<ThreadId>) => [
+      Story.reconcile("startup"),
+      ...children.flatMap((child) => [
+        Story.turnStarts(child, /./),
+        Story.emit(uploading(child)),
+        Story.emit(Provider.turnCompleted(child)),
+      ]),
+    ];
+    const answers = (child: ThreadId, text: string) => [
+      ...asked(child),
+      Story.emit(Provider.assistantMessage(child, text)),
+      Story.emit(Provider.turnCompleted(child)),
+    ];
+    const arrived = (texts: ReadonlyArray<string>) =>
+      Story.projection(captain, (p) => {
+        const said = p.messages.filter(({ role }) => role === "user").map(({ text }) => text);
+        for (const text of texts)
+          assert.lengthOf(
+            said.filter((message) => message.includes(text)),
+            1,
+            text,
+          );
+        assert.isFalse(p.runs.some(({ status }) => status === "queued"));
+      });
+
+    // regression: each interim report woke its captain, and they piled up faster than it took them
+    it.effect("wait for the next turn that agents start, and arrive once after a restart", () => {
+      const child = Thread.ref("report-child");
+      return reportStory(
+        Story.when(Thread.create(captain, { captain: true })),
+        ...captainTask(child),
+        ...answers(child, "DRIVE_FINE"),
+        Story.runs(captain, ["completed"]),
+        ...restarts(child),
+        Story.runs(captain, ["completed"]),
+
+        // The user's own turn is not held up with it.
+        Story.when(Thread.send(captain, "hello")),
+        Story.turnStarts(captain, /hello/),
+        Story.emit(Provider.turnCompleted(captain)),
+        Story.runs(captain, ["completed", "completed"]),
+
+        Story.when(Thread.send(captain, "the build is green", { createdBy: "agent" })),
+        Story.turnStarts(captain, /the build is green/),
+        Story.call(Provider.steerTurn, { threadId: captain, text: /DRIVE_FINE/ }),
+        Story.succeed(Provider.steerTurn),
+        Story.emit(Provider.steerUpdated(captain, { status: "completed" })),
+        Story.emit(Provider.turnCompleted(captain)),
+        Story.reconcile("startup"),
+        Story.advance("31 minutes"),
+        Story.runs(captain, ["completed", "completed", "completed"]),
+        arrived(["DRIVE_FINE"]),
+      );
+    });
+
+    it.effect("start a turn of their own after 30 minutes, counted across a restart", () => {
+      const child = Thread.ref("report-late-child");
+      return reportStory(
+        Story.when(Thread.create(captain, { captain: true })),
+        ...captainTask(child),
+        ...answers(child, "DRIVE_FINE"),
+        Story.advance("20 minutes"),
+        ...restarts(child),
+        Story.advance("9 minutes"),
+        Story.runs(captain, ["completed"]),
+        Story.advance("2 minutes"),
+        Story.turnStarts(captain, /DRIVE_FINE/),
+        Story.emit(Provider.turnCompleted(captain)),
+        arrived(["DRIVE_FINE"]),
+      );
+    });
+
+    it.effect("are not repeated in the result once the captain has read them with a tool", () => {
+      const child = Thread.ref("report-read-child");
+      let childId = child;
+      return reportStory(
+        Story.when(Thread.create(captain, { captain: true })),
+        ...captainTask(child),
+        Story.projection(child, (p) => {
+          childId = p.thread.id;
+        }),
+        ...answers(child, "DRIVE_FINE"),
+        Story.when(Thread.send(captain, "how is it")),
+        Story.turnStarts(captain, /how is it/),
+        Story.emit(
+          Provider.turnItem(captain, {
+            type: "dynamic_tool",
+            id: "wait",
+            status: "completed",
+            toolName: "mcp__t3-code__t3_thread_wait",
+            input: {
+              // The delegated thread's own id is known only once it runs.
+              get threadId() {
+                return childId;
+              },
+            },
+            output: { text: "DRIVE_FINE" },
+          }),
+        ),
+        Story.emit(Provider.turnCompleted(captain)),
+        ...commandEnded(child, "the upload finished"),
+        Story.emit(Provider.backgroundTasks(child, [])),
+        Story.emit(Provider.assistantMessage(child, "BACKED_UP")),
+        Story.emit(Provider.turnCompleted(child)),
+        Story.turnStarts(captain, /BACKED_UP(?![^]*DRIVE_FINE)/),
+        Story.emit(Provider.turnCompleted(captain)),
+      );
+    });
+
+    it.effect("wait behind the user's own turn when their 30 minutes end in it", () => {
+      const child = Thread.ref("report-due-child");
+      return reportStory(
+        Story.when(Thread.create(captain, { captain: true })),
+        ...captainTask(child),
+        ...answers(child, "DRIVE_FINE"),
+        Story.advance("29 minutes"),
+        Story.when(Thread.send(captain, "hello")),
+        Story.turnStarts(captain, /hello/),
+        Story.advance("2 minutes"),
+        Story.runs(captain, ["completed", "running", "queued"]),
+        Story.emit(Provider.turnCompleted(captain)),
+        Story.turnStarts(captain, /DRIVE_FINE/),
+        Story.emit(Provider.turnCompleted(captain)),
+        arrived(["DRIVE_FINE"]),
+      );
+    });
+
+    it.effect.each(["a question", "a failure", "a stopped turn"] as const)(
+      "do not include %s, which arrives at once",
+      (kind) => {
+        const child = Thread.ref(`report-${kind.replaceAll(" ", "-")}`);
+        return reportStory(
+          Story.when(Thread.create(captain, { captain: true })),
+          ...captainTask(child),
+          ...asked(child),
+          Story.emit(
+            Provider.assistantMessage(
+              child,
+              kind === "a question" ? "Replace it? URGENT" : "URGENT",
+            ),
+          ),
+          ...(kind === "a question"
+            ? [Story.emit(Provider.turnCompleted(child))]
+            : kind === "a failure"
+              ? [Story.emit(Provider.turnFailed(child, { message: "HTTP 502" }))]
+              : [
+                  Story.when(Thread.interrupt(child)),
+                  Story.call(Provider.interruptTurn, { threadId: child }),
+                  Story.succeed(Provider.interruptTurn),
+                  Story.emit(Provider.turnInterrupted(child)),
+                ]),
+          Story.turnStarts(captain, kind === "a failure" ? /./ : /URGENT/),
+          Story.emit(Provider.turnCompleted(captain)),
+        );
+      },
+    );
+
+    it.effect("arrive with the finished task, which wakes the captain at once", () => {
+      const child = Thread.ref("report-finished-child");
+      return reportStory(
+        Story.when(Thread.create(captain, { captain: true })),
+        ...captainTask(child),
+        ...answers(child, "DRIVE_FINE"),
+        ...commandEnded(child, "the upload finished"),
+        Story.emit(Provider.backgroundTasks(child, [])),
+        Story.emit(Provider.assistantMessage(child, "BACKED_UP")),
+        Story.emit(Provider.turnCompleted(child)),
+        Story.turnStarts(captain, /BACKED_UP[^]*DRIVE_FINE/),
+        Story.emit(Provider.turnCompleted(captain)),
+        Story.reconcile("startup"),
+        Story.advance("31 minutes"),
+        Story.runs(captain, ["completed", "completed"]),
+        arrived(["DRIVE_FINE", "BACKED_UP"]),
+      );
+    });
+
+    it.effect("are not lost when another message waits for the thread at a restart", () => {
+      const child = Thread.ref("report-queued-child");
+      return reportStory(
+        Story.when(Thread.create(captain, { captain: true })),
+        ...captainTask(child),
+        ...answers(child, "DRIVE_FINE"),
+        Story.when(Thread.send(child, "look closer")),
+        Story.turnStarts(child, /look closer/),
+        Story.when(Thread.queue(child, "one more thing", { explicitQueue: true })),
+        Story.reconcile("startup"),
+        Story.turnStarts(child, /./),
+        Story.advance("31 minutes"),
+        Story.turnStarts(captain, /DRIVE_FINE/),
+        Story.emit(Provider.turnCompleted(captain)),
+        arrived(["DRIVE_FINE"]),
+      );
+    });
+
+    it.effect("become the result when the work ends without another turn", () => {
+      const child = Thread.ref("report-result-child");
+      return reportStory(
+        Story.when(Thread.create(captain, { captain: true })),
+        ...captainTask(child),
+        ...answers(child, "DRIVE_FINE"),
+        Story.runs(captain, ["completed"]),
+        Story.emit(Provider.backgroundTasks(child, [])),
+        Story.turnStarts(captain, /DRIVE_FINE(?![^]*its task stays open)/),
+        Story.emit(Provider.turnCompleted(captain)),
+        Story.advance("31 minutes"),
+        Story.runs(captain, ["completed", "completed"]),
+      );
+    });
+
+    it.effect("take one turn, however many they are, and leave the user's alone", () => {
+      const children = Array.from({ length: 10 }, (_, index) => Thread.ref(`flood-${index}`));
+      const rounds = (from: number, to: number) =>
+        Array.from({ length: to - from }, (_, offset) =>
+          children.flatMap((child, index) => answers(child, `REPORT_${from + offset}_${index}.`)),
+        ).flat();
+      const all = Array.from({ length: 50 }, (_, n) => `REPORT_${Math.floor(n / 10)}_${n % 10}.`);
+      return reportStory(
+        Story.when(Thread.create(captain, { captain: true })),
+        ...children.flatMap(captainTask),
+        ...rounds(0, 3),
+        Story.when(Thread.send(captain, "how far are we")),
+        Story.turnStarts(captain, /^how far are we(?![^]*REPORT)/),
+        ...rounds(3, 5),
+        Story.emit(Provider.turnCompleted(captain)),
+        Story.runs(captain, [...children.map(() => "completed" as const), "completed"]),
+        ...restarts(...children),
+        Story.when(Thread.send(captain, "the build is green", { createdBy: "agent" })),
+        Story.turnStarts(captain, /the build is green/),
+        ...all.flatMap(() => [
+          Story.call(Provider.steerTurn, { threadId: captain, text: /REPORT/ }),
+          Story.succeed(Provider.steerTurn),
+          Story.emit(Provider.steerUpdated(captain, { status: "completed" })),
+        ]),
+        Story.emit(Provider.turnCompleted(captain)),
+        Story.advance("31 minutes"),
+        Story.runs(captain, [
+          ...children.map(() => "completed" as const),
+          "completed",
+          "completed",
+        ]),
+        arrived(all),
+      );
+    });
+  });
 
   it.effect("keeps a finished delegate's session until its detached command ends", () => {
     let commandRunning = true;

@@ -2,9 +2,11 @@ import * as NodeZlib from "node:zlib";
 
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as Mime from "effect/http/Mime";
+import { ATTACHMENT_UPLOAD_OFFSET_PARAM } from "@t3tools/contracts/assets";
 import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
 import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
 import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
+import { TOPIC_PROJECT_MAX_DOC_BYTES } from "@t3tools/contracts/topicProject";
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
 import {
   injectMcpAppCookieBootstrap,
@@ -29,6 +31,7 @@ import {
 } from "@t3tools/shared/desktopReadinessProof";
 import { decodeOtlpTraceRecords } from "@t3tools/shared/observability";
 import * as HttpObservability from "@t3tools/shared/httpObservability";
+import { resolveInterfaceDirectory } from "@t3tools/shared/liveInterface";
 import * as ByteSize from "effect/ByteSize";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -59,11 +62,13 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as OtlpTracer from "effect/observability/OtlpTracer";
 import * as OtlpSerialization from "effect/observability/OtlpSerialization";
 
+import packageJson from "../package.json" with { type: "json" };
 import * as ServerConfig from "./config.ts";
 import { ASSET_ROUTE_PREFIX, readMcpAppHtml, resolveAsset } from "./assets/AssetAccess.ts";
 import { sourceControlMediaResponse } from "./assets/sourceControlMediaResponse.ts";
 import { statMediaFile, streamMediaFile, type OpenMediaFile } from "./assets/MediaFile.ts";
 import {
+  appendAttachmentUpload,
   ATTACHMENT_UPLOAD_ROUTE_PREFIX,
   storeAttachmentUpload,
   validateAttachmentUploadToken,
@@ -477,8 +482,21 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
 
 // The default body limit for API routes. Routes that take more set their own limit.
 export const API_MAX_BODY_BYTES = 1024 * 1024;
-export const layerApiBodyLimit = HttpRouter.middleware(
-  Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(API_MAX_BODY_BYTES)),
+// Project documents travel as JSON, whose escapes can double them. The store checks their real size.
+const TOPIC_PROJECT_DOC_ROUTE = /^\/api\/topic-projects\/[^/]+\/docs(?:\?|$)/u;
+const TOPIC_PROJECT_DOC_MAX_BODY_BYTES = TOPIC_PROJECT_MAX_DOC_BYTES * 2 + 64 * 1024;
+export const layerApiBodyLimit = HttpRouter.middleware((httpEffect) =>
+  Effect.flatMap(HttpServerRequest.HttpServerRequest, (request) =>
+    Effect.provideService(
+      httpEffect,
+      HttpIncomingMessage.MaxBodySize,
+      ByteSize.bytes(
+        TOPIC_PROJECT_DOC_ROUTE.test(request.url)
+          ? TOPIC_PROJECT_DOC_MAX_BODY_BYTES
+          : API_MAX_BODY_BYTES,
+      ),
+    ),
+  ),
 ).layer;
 
 // Node's async zlib runs on the libuv threadpool, which a pending macOS privacy prompt can
@@ -962,10 +980,21 @@ export const layerAttachmentUploadRoute = HttpRouter.add(
     }
 
     const contentLengthHeader = request.headers["content-length"];
+    const offsetParam = url.value.searchParams.get(ATTACHMENT_UPLOAD_OFFSET_PARAM);
+    const offset = offsetParam === null ? null : Number(offsetParam);
+    if (
+      offset === null
+        ? claims.resumable === true
+        : claims.resumable !== true || !/^\d{1,15}$/.test(offsetParam ?? "")
+    ) {
+      return HttpServerResponse.text("Bad Request", { status: 400 });
+    }
     if (
       contentLengthHeader !== undefined &&
       (!Number.isInteger(Number(contentLengthHeader)) ||
-        Number(contentLengthHeader) !== claims.sizeBytes)
+        (offset === null
+          ? Number(contentLengthHeader) !== claims.sizeBytes
+          : offset + Number(contentLengthHeader) > claims.sizeBytes))
     ) {
       return HttpServerResponse.text("Content-Length must match the upload size.", {
         status: 400,
@@ -974,7 +1003,7 @@ export const layerAttachmentUploadRoute = HttpRouter.add(
 
     const large = claims.sizeBytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES;
     // A relay or tunnel has its own body limit, and the bytes travel on this request.
-    if (large && !isDirectRouteRequest(request)) {
+    if (large && offset === null && !isDirectRouteRequest(request)) {
       return HttpServerResponse.text("This connection accepts files up to 50 MB.", {
         status: 413,
       });
@@ -989,6 +1018,12 @@ export const layerAttachmentUploadRoute = HttpRouter.add(
         return Stream.toPull(request.stream);
       }).pipe(Effect.provideService(Scope.Scope, scope)),
     );
+    if (offset !== null) {
+      const appended = yield* appendAttachmentUpload(claims, offset, body);
+      return appended.ok
+        ? HttpServerResponse.jsonUnsafe({ receivedBytes: appended.receivedBytes })
+        : HttpServerResponse.text(appended.detail, { status: appended.status });
+    }
     const stored = yield* storeAttachmentUpload(claims, body);
     if (stored.ok) return HttpServerResponse.empty({ status: 204 });
     // Closing the connection with much of the body unread can lose the answer, so a full disk is
@@ -1014,11 +1049,7 @@ const decodeBuildManifest = Schema.decodeUnknownEffect(
   ),
 );
 
-const loadImmutableBuildAssets = Effect.gen(function* () {
-  const config = yield* ServerConfig.ServerConfig;
-  const staticDir =
-    config.staticDir ?? (config.devUrl ? yield* ServerConfig.resolveStaticDir() : undefined);
-  if (!staticDir) return new Set<string>();
+const loadImmutableBuildAssets = Effect.fnUntraced(function* (staticDir: string) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   return yield* fileSystem.readFileString(path.join(staticDir, ".vite", "manifest.json")).pipe(
@@ -1073,7 +1104,7 @@ const SPA_FRAME_HEADERS = {
 
 const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
   function* (
-    immutableBuildAssets: ReadonlySet<string>,
+    immutableBuildAssets: Map<string, ReadonlySet<string>>,
     encodedAssets: Map<
       string,
       { readonly etag: string; readonly encodings: ImmutableAsset["encodings"] }
@@ -1114,7 +1145,16 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
     }
 
     const path = yield* Path.Path;
-    const staticRoot = path.resolve(staticDir);
+    const bundledRoot = path.resolve(staticDir);
+    let staticRoot = config.devUrl
+      ? bundledRoot
+      : path.resolve(
+          yield* resolveInterfaceDirectory({
+            baseDir: config.baseDir,
+            bundledDirectory: bundledRoot,
+            bundledVersion: packageJson.version,
+          }),
+        );
     const staticRequestPath = url.value.pathname === "/" ? "/index.html" : url.value.pathname;
     const rawStaticRelativePath = staticRequestPath.replace(/^[/\\]+/, "");
     const hasRawLeadingParentSegment = rawStaticRelativePath.startsWith("..");
@@ -1147,6 +1187,16 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
     }
 
     let opened = yield* openStaticFile(filePath);
+    if (!opened && staticRoot !== bundledRoot) {
+      // A page opened before the interface was replaced still loads its own chunks.
+      const bundledPath = path.join(bundledRoot, path.relative(staticRoot, filePath));
+      const bundled = yield* openStaticFile(bundledPath);
+      if (bundled) {
+        opened = bundled;
+        filePath = bundledPath;
+        staticRoot = bundledRoot;
+      }
+    }
     if (!opened) {
       filePath = path.resolve(staticRoot, "index.html");
       opened = yield* openStaticFile(filePath);
@@ -1163,10 +1213,13 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
 
     // A hash-like name is not enough: custom static files can use the same naming pattern.
     const relativePath = path.relative(staticRoot, filePath).replaceAll("\\", "/");
+    let buildAssets = immutableBuildAssets.get(staticRoot);
+    if (buildAssets === undefined) {
+      buildAssets = yield* loadImmutableBuildAssets(staticRoot);
+      immutableBuildAssets.set(staticRoot, buildAssets);
+    }
     const immutable =
-      !isHtml &&
-      /^assets\/.+-[\w-]{8}\.[^/]+$/.test(relativePath) &&
-      immutableBuildAssets.has(relativePath);
+      !isHtml && /^assets\/.+-[\w-]{8}\.[^/]+$/.test(relativePath) && buildAssets.has(relativePath);
     const cacheControl = immutable ? "public, max-age=31536000, immutable" : "no-cache";
     const validators = (info: FileSystem.File.Info) => {
       // Deployments can preserve HTML size and mtime while changing its bundle URLs.
@@ -1264,10 +1317,8 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
   }),
 );
 
-export const layerStaticAndDevRoute = Layer.unwrap(
-  loadImmutableBuildAssets.pipe(
-    Effect.map((assets) =>
-      HttpRouter.add("GET", "*", handleStaticAndDevRequest(assets, new Map())),
-    ),
-  ),
+export const layerStaticAndDevRoute = HttpRouter.add(
+  "GET",
+  "*",
+  handleStaticAndDevRequest(new Map(), new Map()),
 );

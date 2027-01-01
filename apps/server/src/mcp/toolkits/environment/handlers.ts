@@ -36,6 +36,7 @@ export function preferences(settings: ServerSettings) {
     defaultThreadEnvMode,
     newWorktreesStartFromOrigin,
     enableProviderUpdateChecks,
+    phoneQuietHours,
     backgroundActivity,
     sourceControlWritingStyle,
   } = settings;
@@ -45,6 +46,7 @@ export function preferences(settings: ServerSettings) {
     defaultThreadEnvMode,
     newWorktreesStartFromOrigin,
     enableProviderUpdateChecks,
+    phoneQuietHours,
     backgroundActivity: { profile: backgroundActivity.profile },
     sourceControlWritingStyle: {
       ...sourceControlWritingStyle,
@@ -296,6 +298,7 @@ const machine = Effect.gen(function* () {
       snapshot.cpuUtilization === null ? null : Math.round(snapshot.cpuUtilization * 100),
     memoryAvailableGb: gigabytes(snapshot.availableMemoryBytes),
     memoryTotalGb: gigabytes(snapshot.totalMemoryBytes),
+    wholeHost: true as const,
     diskFreeGb:
       snapshot.diskFreeBytes === undefined || snapshot.diskFreeBytes === null
         ? null

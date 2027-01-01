@@ -285,6 +285,23 @@ const layerGatedToolCallSweepProjectionStore = (sweeps: ToolCallSweepGate) =>
     }),
   ).pipe(Layer.provide(layerTestStores));
 
+const layerUnreadableThreadProjectionStore = (unreadable: Ref.Ref<boolean>) =>
+  Layer.effect(
+    ProjectionStore.ProjectionStoreV2,
+    Effect.gen(function* () {
+      const delegate = yield* ProjectionStore.ProjectionStoreV2;
+      return ProjectionStore.ProjectionStoreV2.of({
+        ...delegate,
+        getThread: (threadId) =>
+          Effect.flatMap(Ref.get(unreadable), (fails) =>
+            fails
+              ? Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }))
+              : delegate.getThread(threadId),
+          ),
+      });
+    }),
+  ).pipe(Layer.provide(layerTestStores));
+
 const layerCountingProjectionStore = (reads: Ref.Ref<number>) =>
   Layer.effect(
     ProjectionStore.ProjectionStoreV2,
@@ -320,7 +337,7 @@ interface TestProviderRuntimeState {
   readonly unloadedNativeThreadIds: ReadonlyArray<string>;
   readonly eventQueues: ReadonlyMap<
     string,
-    Queue.Queue<ProviderAdapter.ProviderAdapterEvent, Cause.Done>
+    Queue.Queue<ProviderAdapter.ProviderAdapterStreamEvent, Cause.Done>
   >;
 }
 
@@ -554,7 +571,10 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           yield* Ref.update(options.mcpConfigs, (configs) => [...configs, mcpConfig]);
         }
         const now = yield* DateTime.now;
-        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent, Cause.Done>();
+        const events = yield* Queue.unbounded<
+          ProviderAdapter.ProviderAdapterStreamEvent,
+          Cause.Done
+        >();
         let session: OrchestrationV2ProviderSession = {
           ...makeProviderSession({
             providerSessionId: input.providerSessionId,
@@ -772,6 +792,7 @@ function layerTest(input: {
   readonly installationGateLayer?: Layer.Layer<ProviderInstallationGate.ProviderInstallationGate>;
   readonly portDiscoveryLayer?: Layer.Layer<PortScanner.PortDiscovery>;
   readonly commandOutputLayer?: Layer.Layer<CommandOutputHub.CommandOutputHub>;
+  readonly threadsUnreadable?: Ref.Ref<boolean>;
   readonly toolCallSweepGate?: ToolCallSweepGate;
   readonly projectionReadCount?: Ref.Ref<number>;
   readonly projectionStoreLayer?: ReturnType<typeof layerCountingProjectionStore>;
@@ -917,6 +938,9 @@ function layerTest(input: {
           ...(input.toolCallSweepGate === undefined
             ? []
             : [layerGatedToolCallSweepProjectionStore(input.toolCallSweepGate)]),
+          ...(input.threadsUnreadable === undefined
+            ? []
+            : [layerUnreadableThreadProjectionStore(input.threadsUnreadable)]),
           ...(input.projectionReadCount === undefined
             ? []
             : [layerCountingProjectionStore(input.projectionReadCount)]),
@@ -1869,6 +1893,110 @@ it.effect("ProviderSessionManagerV2 opens a duplicate session only once", () =>
   }),
 );
 
+it.effect("uses the thread's lineage for worker compaction, including a captain's workers", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const sessions = yield* McpProviderSessions.McpProviderSessions;
+      const now = yield* DateTime.now;
+      const captain = ThreadId.make("thread:delegated-task:project");
+      for (const role of ["project", "user", "worker", "taken-over", "linked"] as const) {
+        const threadId = role === "project" ? captain : ThreadId.make(`thread-${role}`);
+        const created = yield* makeThreadCreatedEvent({
+          idAllocator,
+          threadId,
+          now,
+          ...(role === "worker" || role === "taken-over" ? { delegatedBy: captain } : {}),
+        });
+        const at = DateTime.formatIso(now);
+        yield* eventSink.write({
+          events: [
+            {
+              ...created,
+              payload: {
+                ...created.payload,
+                ...(role === "project" ? { captain: { promotedAt: at } } : {}),
+                ...(role === "taken-over"
+                  ? {
+                      takenOver: {
+                        at,
+                        lineage: {
+                          parentThreadId: null,
+                          relationshipToParent: null,
+                          rootThreadId: threadId,
+                        },
+                      },
+                    }
+                  : {}),
+                ...(role === "linked"
+                  ? {
+                      delegatedFrom: {
+                        environmentId: EnvironmentId.make("linked"),
+                        threadId: captain,
+                        title: "Parent",
+                      },
+                    }
+                  : {}),
+              },
+            },
+          ],
+        });
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        const session = yield* sessions.read(threadId);
+        assert.equal(session?.compactionWorker, role === "worker" || role === "linked", role);
+      }
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
+  }),
+);
+
+it.effect("starts no agent whose role cannot be read", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const threadsUnreadable = yield* Ref.make(false);
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const create = Effect.fnUntraced(function* (name: string) {
+        const threadId = ThreadId.make(`thread-unreadable-role-${name}`);
+        const now = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        return { threadId, providerSessionId, modelSelection, runtimePolicy };
+      });
+      const shared = yield* manager.open(yield* create("shared"));
+      const captain = yield* create("captain");
+
+      yield* Ref.set(threadsUnreadable, true);
+      const opened = yield* manager.open(captain).pipe(Effect.flip);
+      assert.equal(opened._tag, "ProviderSessionOpenError");
+      assert.equal((yield* Ref.get(state)).openCount, 1);
+      const attached = yield* shared
+        .ensureThread({ threadId: captain.threadId, modelSelection, runtimePolicy })
+        .pipe(Effect.flip);
+      assert.equal(attached._tag, "ProviderAdapterEnsureThreadError");
+      assert.isUndefined(yield* mcpSessions.read(captain.threadId));
+
+      yield* Ref.set(threadsUnreadable, false);
+      yield* manager.open(captain);
+      assert.equal((yield* Ref.get(state)).openCount, 2);
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000, threadsUnreadable })));
+  }),
+);
+
 it.effect("ProviderSessionManagerV2 cleans up an open interrupted mid-handshake", () =>
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);
@@ -2435,6 +2563,77 @@ it.effect("ProviderSessionManagerV2 interrupts event subscriptions on server shu
   }),
 );
 
+it.effect("ProviderSessionManagerV2 lets a fence through once every subscriber is past it", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const effect = Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread-provider-session-manager-fence");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      const runtime = yield* manager.open({
+        threadId,
+        providerSessionId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const adapterQueue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+      let passed = 0;
+      const sendFence = Effect.gen(function* () {
+        const reached = yield* Deferred.make<void>();
+        yield* Queue.offer(adapterQueue, {
+          type: "events.fence",
+          reached: () => {
+            passed += 1;
+            Deferred.doneUnsafe(reached, Effect.void);
+          },
+        });
+        return Deferred.await(reached);
+      });
+
+      yield* yield* sendFence;
+      assert.equal(passed, 1, "nobody reads, so there is nothing to wait for");
+
+      // A subscriber's own filter does not hold a fence back.
+      const reading = yield* runtime.subscribeEvents!(() => false);
+      const leaving = yield* runtime.subscribeEvents!();
+      const fence = yield* sendFence;
+      // Taking one event ends the stream while that event is still being processed.
+      const event = Option.getOrThrow(yield* reading.events.pipe(Stream.runHead));
+      if (event.type !== "events.fence") return assert.fail(`expected a fence, got ${event.type}`);
+      event.reached();
+      event.reached();
+      assert.equal(passed, 1, "the other subscriber is not past it yet");
+      yield* leaving.close;
+      yield* fence;
+      assert.equal(passed, 2);
+      yield* reading.close;
+
+      // Closing lets go of a fence that was never read, but not past another subscriber.
+      const first = yield* runtime.subscribeEvents!();
+      const second = yield* runtime.subscribeEvents!();
+      const unread = yield* sendFence;
+      const next = Option.getOrThrow(yield* first.events.pipe(Stream.runHead));
+      assert.equal(next.type, "events.fence");
+      yield* second.close;
+      assert.equal(passed, 2, "the end of a stream does not let its fence through");
+      yield* first.close;
+      yield* unread;
+      assert.equal(passed, 3);
+    });
+
+    yield* effect.pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
+  }),
+);
+
 it.effect("ProviderSessionManagerV2 drains subscribers when the provider stops", () =>
   Effect.gen(function* () {
     const state = yield* Ref.make(emptyState);
@@ -2759,7 +2958,14 @@ it.effect(
         assert.equal(resolved?.thread.threadId, threadId);
         assert.deepEqual(
           resolved?.capabilities,
-          new Set(["preview", "orchestration", "worktree", "pull-requests", "issues"]),
+          new Set([
+            "preview",
+            "orchestration",
+            "worktree",
+            "pull-requests",
+            "issues",
+            "background-wait",
+          ]),
         );
 
         assert.isFalse(yield* captured!.hasPendingWake!);
@@ -2865,7 +3071,7 @@ it.effect(
         const resolved = yield* registry.resolve(token!);
         assert.deepEqual(
           resolved?.capabilities,
-          new Set(["orchestration", "worktree", "pull-requests", "issues"]),
+          new Set(["orchestration", "worktree", "pull-requests", "issues", "background-wait"]),
         );
 
         yield* manager.close(providerSessionId);

@@ -1,18 +1,18 @@
 import type { MessageId } from "@t3tools/contracts/baseSchemas";
-import type {
-  OrchestrationV2ConversationMessage,
-  OrchestrationV2Run,
-  OrchestrationV2ThreadProjection,
+import {
+  isWrittenByUser,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 
 // Stored queue positions only order runs within one of these lanes; nothing keeps them comparable
 // across lanes, so each lane is ordered by itself.
-const LANES = ["completion", "notification", "message"] as const;
+const LANES = ["user", "completion", "notification", "message"] as const;
 
-function queueLane(
-  message: Pick<OrchestrationV2ConversationMessage, "delegatedCompletion" | "notification">,
-): (typeof LANES)[number] {
+function queueLane(message: OrchestrationV2ConversationMessage): (typeof LANES)[number] {
+  if (isWrittenByUser(message)) return "user";
   if (message.delegatedCompletion !== undefined) return "completion";
   return message.notification === undefined ? "message" : "notification";
 }
@@ -23,7 +23,9 @@ export function isAutomaticCompletionRun(
   run: OrchestrationV2Run,
 ): boolean {
   return projection.messages.some(
-    (message) => message.id === run.userMessageId && queueLane(message) !== "message",
+    (message) =>
+      message.id === run.userMessageId &&
+      (message.delegatedCompletion !== undefined || message.notification !== undefined),
   );
 }
 
@@ -68,6 +70,11 @@ export function moveQueuedRun(
   });
 }
 
+/**
+ * A restart continuation goes first: it tells the agent what was cut off, which a message that came
+ * since would otherwise tell it too. Then the user's own messages, whatever agents, schedules and
+ * T3 Code have waiting. The rest keep their order.
+ */
 export function queuedRunsInDeliveryOrder(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
 ): ReadonlyArray<OrchestrationV2Run> {
@@ -81,14 +88,20 @@ export function queuedRunsInDeliveryOrder(
   }
   queued.sort(byQueuePosition);
   const laneOf = (run: OrchestrationV2Run) => laneByMessageId.get(run.userMessageId) ?? "message";
-  if (queued.every((run) => laneOf(run) === "message")) return queued;
-  const lanes = LANES.map((lane) => ({
-    runs: queued.filter((run) => laneOf(run) === lane),
+  const continues = (run: OrchestrationV2Run) => run.restartContinuationOfRunId !== undefined;
+  const ahead = [
+    ...queued.filter(continues),
+    ...queued.filter((run) => !continues(run) && laneOf(run) === "user"),
+  ];
+  const others = queued.filter((run) => !continues(run) && laneOf(run) !== "user");
+  if (others.every((run) => laneOf(run) === "message")) return [...ahead, ...others];
+  const lanes = LANES.slice(1).map((lane) => ({
+    runs: others.filter((run) => laneOf(run) === lane),
     index: 0,
   }));
   // Each lane keeps its queue order and the lanes interleave by request time, so no kind can
   // hold another back while more of it keeps arriving.
-  const ordered: Array<OrchestrationV2Run> = [];
+  const ordered = ahead;
   for (;;) {
     let next:
       | { readonly lane: (typeof lanes)[number]; readonly run: OrchestrationV2Run }

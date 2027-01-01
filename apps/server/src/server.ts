@@ -9,6 +9,8 @@ import * as StorageCleanup from "./storageCleanup.ts";
 import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReactor.ts";
 import * as AgentPullRequestEnds from "./orchestration-v2/AgentPullRequestEnds.ts";
 import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchReactor.ts";
+import * as AgentMemoryNotices from "./orchestration-v2/AgentMemoryNotices.ts";
+import * as CaptainReplyReactor from "./orchestration-v2/CaptainReplyReactor.ts";
 import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
 import * as MilestoneHub from "./milestones/MilestoneHub.ts";
 import * as OrchestrationMilestones from "./milestones/OrchestrationMilestones.ts";
@@ -24,7 +26,9 @@ import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
 import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { pullRequestTracking } from "@t3tools/shared/personalSwitches";
 import * as Cause from "effect/Cause";
+import * as Config from "effect/Config";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -46,6 +50,18 @@ import * as HostTimeZone from "./scheduling/HostTimeZone.ts";
 import { RPC_WEBSOCKET_OPTIONS } from "./rpcFrameSocket.ts";
 import * as ServerConfig from "./config.ts";
 import { withRootRequestSpans, withUntracedRequests } from "./http.ts";
+import * as AgentGroupReactor from "./agentGroups/AgentGroupReactor.ts";
+import * as AgentGroupHttp from "./agentGroups/http.ts";
+import * as AgentGroupStore from "./agentGroups/AgentGroupStore.ts";
+import * as TopicProjectHttp from "./topicProjects/http.ts";
+import * as TopicProjectCoordinator from "./topicProjects/TopicProjectCoordinator.ts";
+import * as ChatNotificationsHttp from "./topicProjects/chatNotificationsHttp.ts";
+import * as ChatNotificationStore from "./topicProjects/ChatNotificationStore.ts";
+import * as DirectPush from "./push/DirectPush.ts";
+import * as NotificationReactor from "./topicProjects/NotificationReactor.ts";
+import * as QuestionReactor from "./topicProjects/QuestionReactor.ts";
+import * as StaleEntryCheck from "./topicProjects/StaleEntryCheck.ts";
+import * as TopicProjectStore from "./topicProjects/TopicProjectStore.ts";
 import * as ServerHttp from "./http.ts";
 import {
   exemptLongUploadsFromRequestTimeout,
@@ -102,10 +118,8 @@ import * as ProviderAutoUpdate from "./provider/ProviderAutoUpdate.ts";
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as AcpRegistrySupport from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
-import * as CheckpointDiffQuery from "./checkpointing/CheckpointDiffQuery.ts";
 import * as NativeChildWorkQuery from "./orchestration-v2/NativeChildWorkQuery.ts";
 import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
-import * as CheckpointStore from "./checkpointing/CheckpointStore.ts";
 import * as SourceControlBuiltInDrivers from "./sourceControl/builtInDrivers.ts";
 import * as SourceControlSignIn from "./sourceControl/SourceControlSignIn.ts";
 import { sourceControlDefinitions } from "./sourceControl/sourceControlDefinitions.ts";
@@ -119,6 +133,9 @@ import * as TerminalManager from "./terminal/Manager.ts";
 import * as LaunchNotices from "./mcp/LaunchNotices.ts";
 import * as McpHttpServer from "./mcp/McpHttpServer.ts";
 import * as PeerForwarding from "./peer/PeerForwarding.ts";
+import * as LinkedMentionCollector from "./peer/LinkedMentionCollector.ts";
+import * as LinkedMentions from "./peer/LinkedMentions.ts";
+import * as LinkedReplyAnswers from "./peer/LinkedReplyAnswers.ts";
 import * as RemoteDelegation from "./peer/RemoteDelegation.ts";
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerClientPairingHttp from "./peer/http.ts";
@@ -128,8 +145,10 @@ import * as HandoffImport from "./peer/handoff/HandoffImport.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
+import * as PeerMessages from "./peer/PeerMessages.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
+import * as ScriptChecks from "./scheduledTasks/ScriptChecks.ts";
 import * as McpClientOAuth from "./mcp/McpClientOAuth.ts";
 import * as CommandRelay from "./mcp/CommandRelay.ts";
 import * as McpGateway from "./mcp/McpGateway.ts";
@@ -147,6 +166,7 @@ import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as PreviewAgentActivity from "./preview/PreviewAgentActivity.ts";
 import * as DesktopBrowserChannel from "./preview/DesktopBrowserChannel.ts";
 import * as ServerBrowserStream from "./preview/ServerBrowserStream.ts";
+import * as UserHeldTabs from "./preview/UserHeldTabs.ts";
 import * as PreviewBrowser from "./preview/PreviewBrowser.ts";
 import * as ProcessRunner from "./processRunner.ts";
 import * as GitManager from "./git/GitManager.ts";
@@ -205,6 +225,7 @@ import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
 import * as HealthTelemetry from "./telemetry/HealthTelemetry.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
+import * as NetworkInterfaces from "./environment/networkInterfaces.ts";
 import * as PrivateNetworkListener from "./environment/PrivateNetworkListener.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as AuthHttp from "./auth/http.ts";
@@ -229,6 +250,7 @@ import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as EnvironmentAuthPolicy from "./auth/EnvironmentAuthPolicy.ts";
 import * as CloudHttp from "./cloud/http.ts";
 import * as GuestHttp from "./guest/http.ts";
+import * as LinkedFiles from "./peer/LinkedFiles.ts";
 import * as LinkThreadHttp from "./peer/linkThreadHttp.ts";
 import * as CloudLink from "./cloud/CloudLink.ts";
 import * as HostEnrollment from "./cloud/HostEnrollment.ts";
@@ -283,6 +305,8 @@ import { OrchestratorV2 } from "./orchestration-v2/Orchestrator.ts";
 import * as BackgroundCompactionService from "./orchestration-v2/BackgroundCompactionService.ts";
 import * as ThreadPullRequestService from "./orchestration-v2/ThreadPullRequestService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
+import * as ReportStandIn from "./orchestration-v2/ReportStandIn.ts";
+import * as SilentReports from "./orchestration-v2/SilentReports.ts";
 import * as RunFinalizationService from "./orchestration-v2/RunFinalizationService.ts";
 import * as ProjectionMaintenance from "./orchestration-v2/ProjectionMaintenance.ts";
 import * as ProjectionStoreV2 from "./orchestration-v2/ProjectionStore.ts";
@@ -308,10 +332,16 @@ const layerApplicationObservability = Observability.layer.pipe(
   Layer.provideMerge(layerResourceAttribution),
 );
 
+// Raw provider events only help when debugging a provider; warnings and errors reach the server log either way.
+const providerEventLogsConfig = Config.Boolean("T3CODE_PROVIDER_EVENT_LOGS").pipe(
+  Config.withDefault(true),
+);
+
 // Share rotation state so driver loggers cannot race.
 const layerProviderEventLoggers = Layer.effect(
   ProviderEventLoggers.ProviderEventLoggers,
   Effect.gen(function* () {
+    if (!(yield* providerEventLogsConfig)) return ProviderEventLoggers.NoOpProviderEventLoggers;
     const { providerEventLogPath } = yield* ServerConfig.ServerConfig;
     const attribution = yield* ResourceAttribution.ResourceAttribution;
     const store = yield* EventNdjsonLogger.makeEventNdjsonLogStore(providerEventLogPath, {
@@ -599,8 +629,6 @@ const layerVcs = Layer.empty.pipe(
   ),
 );
 
-const layerCheckpointStore = CheckpointStore.layer.pipe(Layer.provide(layerVcsDriverRegistry));
-
 const layerPortScanner = PortScanner.layer.pipe(
   Layer.provide(ProcessRunner.layer),
   Layer.provide(layerBackground),
@@ -615,6 +643,7 @@ const layerTerminal = TerminalManager.layer(
 );
 
 const layerPreview = Layer.empty.pipe(
+  Layer.provideMerge(UserHeldTabs.layer),
   Layer.provideMerge(PreviewTunnel.layer),
   Layer.provideMerge(PreviewManager.layer),
   Layer.provideMerge(layerPortScanner),
@@ -712,6 +741,10 @@ const layerTaskFolders = TaskFolders.layer.pipe(
   Layer.provide(layerGitWorkflow),
 );
 
+// The links Settings and agents use too, by layer memoization.
+const layerPeerClients = PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer));
+const layerPeerMessages = PeerMessages.layer.pipe(Layer.provide(layerPeerClients));
+
 const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
   Layer.provide(
     WorkflowForge.layer.pipe(
@@ -723,8 +756,10 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
   Layer.provide(UsageLimitSources.layerResetFallback),
   Layer.provide(layerTaskFolders),
   Layer.provide(layerScheduledTaskWebhookOrigin),
+  // A turn of a linked environment's worker asks there for new posts (`LinkedGroupNotice`).
+  Layer.provide(layerPeerClients),
   Layer.provide(ProviderUsageAnalytics.layer),
-  Layer.provide(layerCheckpointStore),
+  Layer.provide(layerVcsDriverRegistry),
   Layer.provide(layerGitWorkflow),
   Layer.provide(
     RunFinalizationService.layerObserver.pipe(
@@ -735,10 +770,9 @@ const layerOrchestrationV2Runtime = RuntimeLayer.layerProduction.pipe(
   ),
 );
 
-const layerOrchestrationApplication = Layer.merge(
-  CheckpointDiffQuery.layer,
-  NativeChildWorkQuery.layer,
-).pipe(Layer.provideMerge(layerCheckpointStore), Layer.provideMerge(layerOrchestrationV2Runtime));
+const layerOrchestrationApplication = NativeChildWorkQuery.layer.pipe(
+  Layer.provideMerge(layerOrchestrationV2Runtime),
+);
 
 const layerThreadSettlementWorker = Layer.effectDiscard(
   ThreadSettlementService.make.pipe(Effect.flatMap((service) => service.start())),
@@ -757,7 +791,9 @@ const layerBackgroundCompactionWorker = Layer.effectDiscard(
 ).pipe(Layer.provide(ProjectionStoreV2.layer));
 
 const layerThreadPullRequestWorker = Layer.effectDiscard(
-  ThreadPullRequestService.make.pipe(Effect.flatMap((service) => service.start())),
+  pullRequestTracking
+    ? ThreadPullRequestService.make.pipe(Effect.flatMap((service) => service.start()))
+    : Effect.void,
 ).pipe(Layer.provide(layerPullRequestService));
 
 const layerProviderInstallationRefresh = Layer.effectDiscard(
@@ -833,7 +869,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   Layer.effectDiscard(
     Effect.gen(function* () {
       const service = yield* PullRequestSyncReactor.PullRequestSyncReactor;
-      yield* service.start();
+      if (pullRequestTracking) yield* service.start();
     }),
   ).pipe(
     Layer.provideMerge(PullRequestSyncReactor.layer),
@@ -843,7 +879,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   Layer.effectDiscard(
     Effect.gen(function* () {
       const service = yield* PullRequestWatchReactor.PullRequestWatchReactor;
-      yield* service.start();
+      if (pullRequestTracking) yield* service.start();
     }),
   ).pipe(
     Layer.provide(PullRequestWatchReactor.layer),
@@ -856,7 +892,68 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
       const service = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
       yield* service.start();
     }),
-  ).pipe(Layer.provide(DelegatedTaskQuestionReactor.layer), Layer.provide(ProjectionStoreV2.layer)),
+  ).pipe(
+    Layer.provide(DelegatedTaskQuestionReactor.layer),
+    Layer.provide(TopicProjectStore.layer),
+    Layer.provide(ProjectionStoreV2.layer),
+  ),
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      yield* (yield* ReportStandIn.ReportStandIn).start();
+    }),
+  ).pipe(
+    Layer.provide(ReportStandIn.layer),
+    Layer.provide(layerPeerMessages),
+    Layer.provide(TopicProjectStore.layer),
+    Layer.provide(ProjectionStoreV2.layer),
+  ),
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      yield* (yield* SilentReports.SilentReports).start();
+    }),
+  ).pipe(Layer.provide(SilentReports.layer), Layer.provide(ProjectionStoreV2.layer)),
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      yield* (yield* CaptainReplyReactor.CaptainReplyReactor).start();
+    }),
+  ).pipe(
+    Layer.provide(CaptainReplyReactor.layer),
+    Layer.provide(ChatNotificationStore.layer),
+    Layer.provide(TopicProjectStore.layer),
+    Layer.provide(ProjectionStoreV2.layer),
+  ),
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      yield* (yield* StaleEntryCheck.StaleEntryCheck).start();
+    }),
+  ).pipe(
+    Layer.provide(StaleEntryCheck.layer),
+    Layer.provide(TopicProjectStore.layer),
+    Layer.provide(ProjectionStoreV2.layer),
+  ),
+  AgentGroupReactor.layer.pipe(
+    Layer.provide(AgentGroupStore.layer),
+    Layer.provide(layerPeerMessages),
+  ),
+  NotificationReactor.layer.pipe(
+    Layer.provide(layerPeerMessages),
+    Layer.provide(ChatNotificationStore.layer),
+    Layer.provide(AgentGroupStore.layer),
+    Layer.provide(TopicProjectStore.layer),
+  ),
+  QuestionReactor.layer.pipe(
+    Layer.provide(ChatNotificationStore.layer),
+    Layer.provide(AgentGroupStore.layer),
+    Layer.provide(TopicProjectStore.layer),
+    Layer.provide(ProjectionStoreV2.layer),
+  ),
+  DirectPush.layerReactor.pipe(
+    Layer.provide(DirectPush.layer),
+    Layer.provide(ChatNotificationStore.layer),
+    Layer.provide(AgentGroupStore.layer),
+    Layer.provide(TopicProjectStore.layer),
+  ),
+  AgentMemoryNotices.layer,
   OrchestrationMilestones.layer.pipe(Layer.provide(ProjectionStoreV2.layer)),
   ProviderUsageLimitsIngestion.layer,
   layerProviderInstallationRefresh,
@@ -1011,9 +1108,15 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
     ),
   ),
   Layer.provideMerge(layerExternalLauncher),
-  Layer.provideMerge(RemoteOpenTargets.layer.pipe(Layer.provide(ProcessRunner.layer))),
+  Layer.provideMerge(
+    RemoteOpenTargets.layer.pipe(
+      Layer.provide(NetworkInterfaces.layer),
+      Layer.provide(ProcessRunner.layer),
+    ),
+  ),
   Layer.provideMerge(
     DirectEndpoints.layer.pipe(
+      Layer.provide(NetworkInterfaces.layer),
       Layer.provide(layerServerEnvironment),
       Layer.provide(layerCloudManagedEndpointRuntime.pipe(Layer.provide(ManagedPolicy.layer))),
     ),
@@ -1050,6 +1153,21 @@ const layerMakeRoutes = Layer.mergeAll(
       Layer.provide(ProjectHttp.layer),
       Layer.provide(speechHttpApiLayer),
       Layer.provide(ServerHttp.layerServerEnvironmentHttpApi),
+      Layer.provide(
+        Layer.mergeAll(
+          AgentGroupHttp.layer.pipe(Layer.provide(AgentGroupStore.layer)),
+          ChatNotificationsHttp.layer.pipe(
+            Layer.provide(DirectPush.layer),
+            Layer.provide(ChatNotificationStore.layer),
+            Layer.provide(AgentGroupStore.layer),
+            Layer.provide(TopicProjectStore.layer),
+          ),
+          TopicProjectHttp.layer.pipe(
+            Layer.provide(TopicProjectCoordinator.layer),
+            Layer.provide(TopicProjectStore.layer),
+          ),
+        ),
+      ),
       Layer.provide(WebhookRoute.layer.pipe(Layer.provide(RelayDeliveryProof.layer))),
       Layer.provide(AuthHttp.layerAuthenticatedAuth),
       Layer.provide(ServerHttp.layerApiBodyLimit),
@@ -1064,7 +1182,12 @@ const layerMakeRoutes = Layer.mergeAll(
     ServerBrowserStream.routeLayer,
     PreviewTunnel.routeLayer,
     ServerHttp.layerStaticAndDevRoute,
-    Ws.layer,
+    Ws.layer.pipe(
+      Layer.provide(DirectPush.layer),
+      Layer.provide(ChatNotificationStore.layer),
+      Layer.provide(AgentGroupStore.layer),
+      Layer.provide(TopicProjectStore.layer),
+    ),
     speechStreamRouteLayer,
     SpeechSynthesisStreams.speechSynthesisAudioRouteLayer,
   ),
@@ -1089,6 +1212,13 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.effectDiscard(
     RemoteDelegation.RemoteDelegation.pipe(Effect.flatMap((remote) => remote.start())),
   ),
+  // Brings what those tasks have for the user into the Notifications here.
+  LinkedMentionCollector.layer.pipe(
+    Layer.provide(AgentGroupStore.layer),
+    Layer.provide(TopicProjectStore.layer),
+  ),
+  // Sends the user there what an agent here answers them, also when it forgets to.
+  LinkedReplyAnswers.layer.pipe(Layer.provide(LinkedMentions.layer)),
   // Runs moves that waited for a turn to end, and settles any a restart cut short.
   Layer.effectDiscard(
     ThreadHandoff.ThreadHandoff.pipe(Effect.flatMap((handoff) => handoff.start_())),
@@ -1103,7 +1233,10 @@ const layerMakeRoutes = Layer.mergeAll(
   // t3_thread_launch owes its caller when the launch ends.
   Layer.provide(
     Layer.merge(
-      RemoteDelegation.layer.pipe(Layer.provide(ProjectionStoreV2.layer)),
+      RemoteDelegation.layer.pipe(
+        Layer.provide(ProjectionStoreV2.layer),
+        Layer.provide(TopicProjectStore.layer),
+      ),
       LaunchNotices.layer,
     ),
   ),
@@ -1130,10 +1263,13 @@ const layerMakeRoutes = Layer.mergeAll(
   Layer.provide(PreviewBrowser.layer),
   // Links to other environments, shared by clients (WebSocket) and agents (/mcp).
   Layer.provide(
-    Layer.mergeAll(PeerForwarding.layer, PeerThreadRelay.layer, PeerClientPairing.layer).pipe(
-      Layer.provideMerge(PeerMcpClient.layer),
-      Layer.provideMerge(PeerLinks.layer),
-    ),
+    Layer.mergeAll(
+      PeerForwarding.layer,
+      LinkedFiles.layer,
+      layerPeerMessages,
+      PeerThreadRelay.layer,
+      PeerClientPairing.layer,
+    ).pipe(Layer.provideMerge(PeerMcpClient.layer), Layer.provideMerge(PeerLinks.layer)),
   ),
   // Grouped because `.pipe` is only typed up to 20 steps.
   Layer.provide(
@@ -1539,6 +1675,8 @@ export const layerApplication = Layer.unwrap(
       Layer.provideMerge(AgentMcpServers.layer.pipe(Layer.provide(layerServerSettings))),
       Layer.provideMerge(McpServerIcons.layer),
       Layer.provideMerge(McpSessionRegistry.layer.pipe(Layer.provide(layerServerEnvironment))),
+      // The scheduler issues script credentials and /mcp reads them: one instance, by reference.
+      Layer.provideMerge(ScriptChecks.layer),
       Layer.provide(layerActivation),
       Layer.provideMerge(
         RelayTracing.layerServerRelayBroker.pipe(

@@ -10,6 +10,7 @@ import {
   type PeerLinkLinkPairingInput,
   PeerLinkError,
 } from "@t3tools/contracts/peerLink";
+import { withCurrentProductName } from "@t3tools/shared/productName";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -111,9 +112,10 @@ const makeIssuer = Effect.gen(function* () {
         message: "Only a full-access link may pair a client here.",
       });
     }
-    const via = caller.label.startsWith(PeerLinks.LINK_CLIENT_NAME_PREFIX)
-      ? caller.label.slice(PeerLinks.LINK_CLIENT_NAME_PREFIX.length)
-      : caller.label;
+    const callerName = withCurrentProductName(caller.label);
+    const via = callerName.startsWith(PeerLinks.LINK_CLIENT_NAME_PREFIX)
+      ? callerName.slice(PeerLinks.LINK_CLIENT_NAME_PREFIX.length)
+      : callerName;
     const refusedByPolicy = (error: { readonly message: string }) =>
       Effect.fail(new PeerClientPairingRefused({ reason: "policy", message: error.message }));
     if (request.link !== undefined) {

@@ -68,6 +68,7 @@ import {
   realPathWithoutNativeResolver,
   type OpenMediaFile,
 } from "./MediaFile.ts";
+import { scaledImageForChat } from "./ScaledImage.ts";
 import * as WorkspacePreviewRevisions from "./WorkspacePreviewRevisions.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
@@ -338,6 +339,29 @@ const resolveCanonicalFile = Effect.fn("AssetAccess.resolveCanonicalFile")(funct
   if (Option.isNone(info) || info.value.type !== "File") return null;
   const isServerInternalPath = yield* makeIsServerInternalPath;
   return (yield* isServerInternalPath(canonicalFile)) ? null : canonicalFile;
+});
+
+/**
+ * The file a thread means by a path in its text, as this server would serve it to its own apps, or
+ * null. `anywhere` is for a thread whose agent may read the whole machine; any other gets only what
+ * is in its folder.
+ */
+export const resolveThreadFile = Effect.fn("AssetAccess.resolveThreadFile")(function* (input: {
+  readonly path: string;
+  readonly workspaceRoot: string;
+  readonly anywhere: boolean;
+}) {
+  const path = yield* Path.Path;
+  const expanded = expandHomePath(
+    yield* toHostDrivePath(input.path),
+    yield* HostProcess.HomeDirectory,
+  );
+  const requested = path.resolve(input.workspaceRoot, expanded);
+  if (isNetworkPath(requested)) return null;
+  const file = yield* resolveCanonicalFile(requested);
+  if (file === null || input.anywhere) return file;
+  const root = yield* ProjectFaviconResolver.optionOnNotFound(canonicalPath(input.workspaceRoot));
+  return Option.isSome(root) && isWithinRoot(path, file, root.value) ? file : null;
 });
 
 const resolveCanonicalWorkspaceFile = Effect.fn("AssetAccess.resolveCanonicalWorkspaceFile")(
@@ -628,6 +652,8 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
   readonly projectFaviconPath?: string;
   /** Where a cloned project's checkout stands, while the clone tracker still knows it. */
   readonly projectCheckout?: "pending" | "cloned";
+  /** The image a Claude Project keeps as its icon, for `topic-project-icon`. */
+  readonly topicProjectIconPath?: string;
 }) {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -750,6 +776,25 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
         });
       }
       const extension = parseAttachmentFileExtension(input.resource.attachmentId);
+      const scaled =
+        input.resource.scaled === true
+          ? yield* scaledImageForChat({
+              attachmentsDir: config.attachmentsDir,
+              attachmentId: input.resource.attachmentId,
+              source: attachmentPath,
+            })
+          : null;
+      if (scaled !== null) {
+        claims = {
+          version: 1,
+          kind: "attachment",
+          attachmentId: scaled.id,
+          expiresAt,
+        };
+        fileName = path.basename(scaled.path);
+        imageDimensions = scaled.dimensions;
+        break;
+      }
       const isGenericFile = extension !== null;
       const videoMimeType = input.resource.mimeType?.split(";", 1)[0]?.trim() ?? "";
       const isVideo = INLINE_VIDEO_MIME_TYPE_PATTERN.test(videoMimeType);
@@ -958,6 +1003,23 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
         expiresAt,
       };
       fileName = `${input.resource.themeId}-background`;
+      break;
+    }
+    case "topic-project-icon": {
+      const iconPath =
+        input.topicProjectIconPath === undefined
+          ? null
+          : yield* resolveCanonicalFile(input.topicProjectIconPath).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new AssetWorkspaceAssetInspectionError({ resource: input.resource, cause }),
+              ),
+            );
+      if (iconPath === null) {
+        return yield* new AssetWorkspaceAssetNotFoundError({ resource: input.resource });
+      }
+      claims = { version: 1, kind: "project-favicon-external", filePath: iconPath, expiresAt };
+      fileName = `${PROJECT_FAVICON_VERSION_PREFIX}${input.resource.revision}-${path.basename(iconPath)}`;
       break;
     }
     case "native-app-icon": {

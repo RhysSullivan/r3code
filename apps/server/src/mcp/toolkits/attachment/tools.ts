@@ -4,11 +4,13 @@ import {
   AttachmentCreateUploadUrlResult,
   AttachmentDeleteInput,
 } from "@t3tools/contracts/assets";
-import { MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { MessageId, NodeId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { OrchestrationV2RunStatus } from "@t3tools/contracts/orchestrationV2";
 import {
   OrchestratorMcpClientRequestId,
+  OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
+  OrchestratorMcpThreadSendResult,
 } from "@t3tools/contracts/orchestratorMcp";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -56,6 +58,7 @@ const AttachmentSendTool = Tool.make("t3_thread_send_attachments", {
   description:
     "Send attachments within your mode limits. Retry with the same `clientRequestId`. Success: T3 accepted it.",
   parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
     clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
     message: Schema.optional(Schema.String.check(Schema.isMaxLength(120000))),
@@ -69,6 +72,8 @@ const AttachmentSendTool = Tool.make("t3_thread_send_attachments", {
     messageId: MessageId,
     runId: RunId,
     status: OrchestrationV2RunStatus,
+    delivery: Schema.optionalKey(OrchestratorMcpThreadSendResult.fields.delivery),
+    taskId: Schema.optionalKey(NodeId),
   }),
 })
   .annotate(Tool.Destructive, true)

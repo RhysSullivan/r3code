@@ -270,6 +270,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       yield* fs.writeFileString(
         config.settingsPath,
         `{
+          "bots": { "assistant": { "name": "Main", "instructions": "Old profile" } },
+          "botThreadOwners": { "work": "assistant" },
           "responseStreamingMode": "token",
           "enableAgentBrowserAccess": false,
           "projectSettingsOverrides": {
@@ -281,6 +283,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       );
 
       const settings = yield* service.getSettings;
+      assert.notProperty(settings, "bots");
+      assert.notProperty(settings, "botThreadOwners");
       assert.equal(settings.responseStreamingMode, "paragraph");
       assert.isFalse(settings.enableAgentBrowserAccess);
       assert.deepEqual(settings.projectSettingsOverrides, {

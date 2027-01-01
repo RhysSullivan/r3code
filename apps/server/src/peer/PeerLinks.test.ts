@@ -316,22 +316,32 @@ it.effect("never follows a peer's redirect with the pairing code", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("never sends a link's token to an address that stops answering as that peer", () =>
+it.effect("sends no token or tool call to a same-name peer that took the port", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* serveB(box);
-      const a = yield* makeA(laptop);
+      const paths = yield* Ref.make<ReadonlyArray<string>>([]);
+      const a = yield* makeA(
+        laptop,
+        undefined,
+        layerRouteHostToLoopback("127.0.0.1", (path) =>
+          Ref.update(paths, (seen) => [...seen, path]),
+        ),
+      );
       const pairing = yield* b.auth.issuePairingCredential();
       yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
       yield* probe(a);
       expect((yield* Ref.get(b.bearers)).length).toBeGreaterThan(0);
+      expect(yield* Ref.get(paths)).toContain("/mcp");
 
-      // The address now answers as another environment, as a reused LAN address would.
-      yield* Ref.set(b.descriptor, descriptorOf("environment-impostor", "Impostor"));
+      // A different server has taken the port since the MCP session opened.
+      yield* Ref.set(b.descriptor, descriptorOf("environment-other", box.label));
+      yield* Ref.set(paths, []);
       yield* Ref.set(b.bearers, []);
       const failed = yield* probe(a).pipe(Effect.flip);
       expect(failed.message).toContain("Box did not answer");
       expect(yield* Ref.get(b.bearers)).toEqual([]);
+      expect(yield* Ref.get(paths)).toEqual(["/.well-known/t3/environment"]);
       expect((yield* a.links.list).map((link) => link.status)).toEqual(["unreachable"]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
@@ -370,6 +380,27 @@ it.effect("lists a peer asleep at every address as unreachable within one probe 
 const byHostName = (peer: ServedPeer) => peer.url.replace("127.0.0.1", "localhost.");
 
 const LOOPBACK = [{ address: "127.0.0.1", family: 4 }];
+
+/**
+ * `probe` for a peer under `byHostName`. A call's session uses the ordinary HTTP client, whose
+ * system resolver knows `localhost.` only through a DNS server, which not every machine has.
+ */
+const probeByHostName = (a: Effect.Success<ReturnType<typeof makeA>>) =>
+  Effect.gen(function* () {
+    const system = PeerNameLookup.make(
+      {
+        concurrent: 1,
+        lookup: (host) =>
+          host === "localhost." ? Promise.resolve(LOOPBACK) : Promise.reject(new Error(host)),
+      },
+      () => 0,
+    );
+    const { fetch } = yield* Effect.acquireRelease(
+      Effect.sync(() => PeerNameLookup.makeFetch(system.lookup)),
+      (made) => Effect.promise(() => made.close()),
+    );
+    return yield* probe(a).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch));
+  });
 
 /** The served peer's address under another host name, which the test's resolver decides. */
 const underName = (peer: ServedPeer, host: string) => peer.url.replace("127.0.0.1", host);
@@ -417,7 +448,7 @@ it.effect("reaches a peer saved under a host name while other peers' names do no
       const listing = yield* a.links.list.pipe(Effect.forkScoped);
       yield* Deferred.await(allStalled);
       // A call goes through while all eight lookups are still held.
-      expect((yield* probe(a)).caller).toContain("Laptop");
+      expect((yield* probeByHostName(a)).caller).toContain("Laptop");
       // The resolver answers at last, with an address where another environment lives.
       for (const resolve of stalled.values()) resolve(LOOPBACK);
       const listed = yield* Fiber.join(listing);
@@ -465,7 +496,7 @@ it.effect("reaches a peer by host name while unseen slow names are held and more
       const listing = yield* a.links.list.pipe(Effect.forkScoped);
       yield* Deferred.await(stalled);
       // The sleepers hold two of the three slots; the calls to Box queue for the third.
-      expect((yield* probe(a)).caller).toContain("Laptop");
+      expect((yield* probeByHostName(a)).caller).toContain("Laptop");
       expect(lookedUp).toEqual(expect.arrayContaining([...aliases, "localhost."]));
       for (const resolve of release) resolve(LOOPBACK);
       const listed = yield* Fiber.join(listing);

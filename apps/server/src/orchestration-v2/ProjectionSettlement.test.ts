@@ -37,6 +37,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as PendingSettleScripts from "./PendingSettleScripts.ts";
+import { withCheckHandler } from "../scheduledTasks/checkHandler.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadSettlementService from "./ThreadSettlementService.ts";
 
@@ -265,17 +266,30 @@ it.effect(
           pendingBackgroundTasks: [{ taskId: "running-task", kind: "subagent" }],
         },
       });
-      // A scheduled check's blank reply is quiet; a report is not.
+      // A scheduled check's blank reply is quiet; a report is not. What a small model says after
+      // it handled a check for another thread is addressed to nobody.
+      const task = "Report outages only.";
       const checks = new Map<string, ThreadId>();
-      for (const [name, reply] of [
-        ["quiet-check", " \n\t "],
-        ["reported-check", "Host is offline."],
+      for (const [name, reply, prompt] of [
+        ["quiet-check", " \n\t ", task],
+        ["reported-check", "Host is offline.", task],
+        [
+          "handled-check",
+          "Nothing to pass on.",
+          withCheckHandler(task, ThreadId.make("thread:asked")),
+        ],
+        // Quoting the note does not make a check one that is handled for a thread.
+        [
+          "quoting-check",
+          "Host is offline.",
+          `${task} Skip "[This check is handled for T3 thread x]".\nThen report.`,
+        ],
       ] as const) {
         const threadId = yield* createThread(name);
         const runId = yield* createRun(threadId);
         checks.set(name, threadId);
         for (const [id, role, text] of [
-          [`message:${runId}`, "user", "Report outages only."],
+          [`message:${runId}`, "user", prompt],
           [`message:${runId}:reply`, "assistant", reply],
         ] as const) {
           yield* store.apply({
@@ -301,6 +315,89 @@ it.effect(
           });
         }
       }
+      // A captain's closing note is on screen but addressed to nobody; a message it sent is.
+      const captains = new Map<string, ThreadId>();
+      for (const [name, sent] of [
+        ["captain-closing-note", false],
+        ["captain-message", true],
+      ] as const) {
+        const threadId = yield* createThread(name, {
+          captain: { promotedAt: DateTime.formatIso(old) },
+        });
+        const runId = yield* createRun(threadId);
+        captains.set(name, threadId);
+        const base = {
+          threadId,
+          runId,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          status: "completed" as const,
+          title: null,
+          startedAt: old,
+          completedAt: old,
+          updatedAt: old,
+        };
+        const text = "The simulator is shut down.";
+        const messageId = MessageId.make(`message:${runId}:note`);
+        const events = [
+          {
+            type: "message.updated" as const,
+            payload: {
+              createdBy: "agent" as const,
+              creationSource: "provider" as const,
+              id: messageId,
+              threadId,
+              runId,
+              nodeId: null,
+              role: "assistant" as const,
+              text,
+              attachments: [],
+              streaming: false,
+              createdAt: old,
+              updatedAt: old,
+            },
+          },
+          {
+            type: "turn-item.updated" as const,
+            payload: {
+              ...base,
+              id: TurnItemId.make(`item:${runId}:note`),
+              ordinal: 2,
+              type: "assistant_message" as const,
+              messageId,
+              text,
+              streaming: false,
+            },
+          },
+          ...(sent
+            ? [
+                {
+                  type: "turn-item.updated" as const,
+                  payload: {
+                    ...base,
+                    id: TurnItemId.make(`item:${runId}:sent`),
+                    ordinal: 1,
+                    type: "dynamic_tool" as const,
+                    toolName: "mcp__t3-code__message_user",
+                    input: {},
+                    output: { sentMessage: text },
+                  },
+                },
+              ]
+            : []),
+        ];
+        for (const [index, event] of events.entries()) {
+          yield* store.apply({
+            ...event,
+            id: EventId.make(`event:${runId}:${index}`),
+            threadId,
+            occurredAt: old,
+          });
+        }
+      }
       const candidates = yield* store.getSettlementCandidates();
       const shell = yield* store.getShellSnapshot({ location: "active" });
       const eligible = candidates.filter((thread) =>
@@ -318,11 +415,16 @@ it.effect(
           persistent,
           rolledBack,
           ...checks.values(),
+          ...captains.values(),
         ]),
       );
       assert.deepEqual(
-        candidates.filter((thread) => thread.latestRunQuiet).map((thread) => thread.id),
-        [checks.get("quiet-check")],
+        new Set(candidates.filter((thread) => thread.latestRunQuiet).map((thread) => thread.id)),
+        new Set([
+          checks.get("quiet-check"),
+          checks.get("handled-check"),
+          captains.get("captain-closing-note"),
+        ]),
       );
       assert.deepEqual(
         new Set(eligible.map((thread) => thread.id)),
@@ -394,7 +496,13 @@ it.effect("sql: blocked tool calls hold settlement until the user opens the thre
     yield* createRun(answered, "completed", 1, { permissionDenied: true });
     const answer = yield* createRun(answered, "completed", 2);
 
+    const captain = yield* createThread("captain", {
+      captain: { promotedAt: DateTime.formatIso(old) },
+    });
+
     const candidates = yield* store.getSettlementCandidates();
+    // The sweep skips captains, so it has to be able to tell.
+    assert.isDefined(candidates.find((thread) => thread.id === captain)?.captain);
     const settles = (threadId: ThreadId) =>
       ThreadSettlementService.resolveAutoSettlementAt({
         thread: candidates.find((thread) => thread.id === threadId)!,

@@ -196,6 +196,71 @@ export function claudeTranscriptReader(options: ClaudeTranscriptReadOptions = {}
   };
 }
 
+const preservedUuids = (boundary: Entry): ReadonlySet<unknown> | undefined => {
+  const metadata = field(boundary, "compactMetadata");
+  const messages = field(metadata, "preservedMessages");
+  const kept = field(messages, "allUuids") ?? field(messages, "uuids");
+  if (!Array.isArray(kept)) {
+    return messages === undefined && field(metadata, "preservedSegment") === undefined
+      ? new Set()
+      : undefined;
+  }
+  const sends = field(field(metadata, "runningTurnSends"), "uuids");
+  return new Set([...kept, ...(Array.isArray(sends) ? sends : [])]);
+};
+
+/**
+ * Measures the prompts a compacted session still holds: those since its last compaction and those
+ * that one kept. Tool results, nearly all of a transcript's bytes, are skipped unparsed. The result
+ * is undefined when the session never compacted or the transcript cannot be understood.
+ */
+export function claudeHeldPromptsReader<A>(measure: (entry: Entry) => A) {
+  let held = new Map<unknown, A>();
+  let compacted = false;
+  let failed = false;
+  const parse = (bytes: Uint8Array, last: boolean) => {
+    if (failed) return;
+    const line = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const boundary = line.includes('"compact_boundary"');
+    if (
+      !boundary &&
+      (line.includes('"type":"tool_result"') ||
+        !(line.includes('"type":"user"') || line.includes('"type":"queued_command"')))
+    ) {
+      return;
+    }
+    let entry: unknown;
+    try {
+      entry = JSON.parse(line.toString("utf8"));
+    } catch {
+      if (!last) failed = true;
+      return;
+    }
+    if (typeof entry !== "object" || entry === null || field(entry, "isSidechain") === true) return;
+    if (field(entry, "type") === "system" && field(entry, "subtype") === "compact_boundary") {
+      const kept = preservedUuids(entry);
+      if (kept === undefined) {
+        failed = true;
+        return;
+      }
+      compacted = true;
+      held = new Map([...held].filter(([uuid]) => kept.has(uuid)));
+      return;
+    }
+    if (field(entry, "type") === "user" || queuedCommand(entry)) {
+      held.set(uuidOf(entry) ?? entry, measure(entry));
+    }
+  };
+  const lines = claudeTranscriptLines((line) => parse(line, false));
+  return {
+    push: lines.push,
+    end() {
+      parse(lines.end(), true);
+      return failed || !compacted ? undefined : [...held.values()];
+    },
+  };
+}
+
 export type ClaudeTranscript = ReturnType<ReturnType<typeof claudeTranscriptReader>["end"]>;
 
 export function readClaudeTranscriptText(text: string, options?: ClaudeTranscriptReadOptions) {

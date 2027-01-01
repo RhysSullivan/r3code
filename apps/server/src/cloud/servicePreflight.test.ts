@@ -22,7 +22,11 @@ import {
 } from "../persistence/Migrations.ts";
 
 import * as ProcessRunner from "../processRunner.ts";
-import { runServicePreflight, runStagedServicePreflight } from "./servicePreflight.ts";
+import {
+  runningLauncherVersion,
+  runServicePreflight,
+  runStagedServicePreflight,
+} from "./servicePreflight.ts";
 import { SERVICE_LAUNCHER_PROTOCOL } from "./serviceProtocol.ts";
 
 // regression: #13239 a stale CLI shadowing the updated one kept "updating" to itself
@@ -393,5 +397,28 @@ it.layer(NodeServices.layer)("service preflight database", (it) => {
         BUILD_MIGRATION_HEAD,
       );
     }),
+  );
+});
+
+it.effect("finds the launcher behind a server that hides its command line", () => {
+  const program = "/home/user/.t3/runtime/versions/1.2.3/t3";
+  const files: Record<string, string> = {
+    [`/proc/${process.ppid}/cmdline`]: `${program}\0__process-launcher\0`,
+    [`/proc/${process.ppid}/status`]: "Name:\tt3\nPPid:\t20\n",
+    "/proc/20/cmdline": "",
+    "/proc/20/comm": "t3\n",
+    "/proc/20/status": "Name:\tt3\nPPid:\t10\n",
+    "/proc/10/cmdline": `${program}\0__service-launcher\0`,
+  };
+  return runningLauncherVersion.pipe(
+    Effect.tap((version) => Effect.sync(() => expect(version).toBe("1.2.3"))),
+    Effect.provide([
+      NodeServices.layer,
+      Layer.succeed(HostProcess.Platform, "linux"),
+      FileSystem.layerNoop({
+        readFileString: (path) => Effect.sync(() => files[path]!),
+        readLink: (path) => Effect.succeed(path === "/proc/10/exe" ? program : ""),
+      }),
+    ]),
   );
 });

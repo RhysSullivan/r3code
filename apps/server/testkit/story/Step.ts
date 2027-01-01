@@ -77,6 +77,7 @@ export type Step =
       readonly _tag: "Reconcile";
       readonly trigger: "startup" | "shutdown";
       readonly abortInFlightCalls: boolean;
+      readonly beforeEffects?: CommandBuilder;
     }
   | { readonly _tag: "RestartWhileLocked"; readonly events: ReadonlyArray<ProviderEventBuilder> };
 
@@ -184,11 +185,16 @@ export const advance = (by: Duration.Input): Step => ({ _tag: "Advance", by });
 /** `abortInFlightCalls` models a process death: in-flight provider calls never return. */
 export const reconcile = (
   trigger: "startup" | "shutdown" = "startup",
-  options: { readonly abortInFlightCalls?: boolean } = {},
+  options: {
+    readonly abortInFlightCalls?: boolean;
+    /** Arrives before any effect of the recovery runs, such as a continuation. */
+    readonly beforeEffects?: CommandBuilder;
+  } = {},
 ): Step => ({
   _tag: "Reconcile",
   trigger,
   abortInFlightCalls: options.abortInFlightCalls === true,
+  ...(options.beforeEffects === undefined ? {} : { beforeEffects: options.beforeEffects }),
 });
 
 /** Another transaction holds the database while `events` arrive and the server shuts down; then it starts again. */

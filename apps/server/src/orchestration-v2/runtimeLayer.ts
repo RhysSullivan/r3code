@@ -69,7 +69,11 @@ import * as ThreadImportService from "./ThreadImportService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import * as TopicProjectContext from "../topicProjects/TopicProjectContext.ts";
+import * as TopicProjectStore from "../topicProjects/TopicProjectStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as ScriptChecks from "../scheduledTasks/ScriptChecks.ts";
+import * as StartFailureNotices from "../scheduledTasks/StartFailureNotices.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as FeedbackStore from "../feedback/FeedbackStore.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
@@ -142,7 +146,7 @@ const layerProviderEventIngestorProvided = ProviderEventIngestor.layer.pipe(
 );
 
 const layerCheckpointServiceProvided = CheckpointService.layer.pipe(
-  Layer.provide(Layer.merge(IdAllocator.layer, layerWorkspaceFoldersProvided)),
+  Layer.provide(IdAllocator.layer),
 );
 const layerContextHandoffServiceProvided = ContextHandoffService.layer.pipe(
   Layer.provide(IdAllocator.layer),
@@ -173,7 +177,6 @@ const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
       DelegateLaunches.layer,
       McpAppModelContext.layer,
       PreviewAgentActivity.layer,
-      layerCheckpointServiceProvided,
       layerEventSink,
       ThreadViewers.layer,
       IdAllocator.layer,
@@ -197,6 +200,7 @@ const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pip
       layerProviderAuthServiceProvided,
       layerRunExecutionServiceProvided,
       TurnItemPositionStore.layer,
+      TopicProjectContext.layer.pipe(Layer.provide(TopicProjectStore.layer)),
     ),
   ),
 );
@@ -213,7 +217,6 @@ const layerCheckpointRollbackServiceProvided = CheckpointRollbackService.layer.p
   Layer.provide(
     Layer.mergeAll(
       ProjectStore.layer,
-      layerCheckpointServiceProvided,
       layerEventSink,
       IdAllocator.layer,
       layerProviderSessionManagerProvided,
@@ -247,7 +250,6 @@ const layerOrchestratorProvided = Orchestrator.layer.pipe(
       layerContextHandoffServiceProvided,
       IdAllocator.layer,
       ProjectStore.layer,
-      TaskFolderStore.layer,
       layerProviderEventIngestorProvided,
       layerProviderSessionManagerProvided,
       ProviderSwitchService.layer,
@@ -330,11 +332,18 @@ const layerFeedbackStoreProvided = FeedbackStore.layer.pipe(
 const layerScheduledTaskProvided = ScheduledTaskService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
+      DelegateLaunches.layer,
       layerThreadLaunchProvided,
       layerThreadManagementProvided,
       layerManagedProjectFoldersProvided,
       layerSecretRequestsProvided,
+      ProviderInstallationGate.layer,
       ProcessRunner.layer,
+      ScriptChecks.layer,
+      StartFailureNotices.layer.pipe(
+        Layer.provide(layerThreadManagementProvided),
+        Layer.provide(PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer))),
+      ),
     ),
   ),
 );
@@ -460,6 +469,7 @@ export const layerProduction = Layer.mergeAll(
   GuestShareService.layer.pipe(Layer.provide(layerOrchestratorProvided)),
   UsageLimitRecoveryWorker.layer.pipe(
     Layer.provide(Layer.merge(layerThreadManagementProvided, layerOrchestratorProvided)),
+    Layer.provide(TopicProjectStore.layer),
   ),
   layerAgentSessionScannerProvided,
   layerAgentSessionImporterProvided,

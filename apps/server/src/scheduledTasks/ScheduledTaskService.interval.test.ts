@@ -1,3 +1,15 @@
+// oxlint-disable t3code/no-mock-soup-in-tests -- personal fork scheduling tests drive the service boundary directly.
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
+import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as Scheduler from "../scheduling/Scheduler.ts";
+import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as TextGenerators from "../textGeneration/TextGenerators.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { expect, it } from "@effect/vitest";
 import { EventId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -6,6 +18,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Queue from "effect/Queue";
@@ -17,6 +30,8 @@ import * as TestClock from "effect/testing/TestClock";
 import { afterEach, vi } from "vite-plus/test";
 
 import * as EventSink from "../orchestration-v2/EventSink.ts";
+import { SCRIPT_TOKEN_ENV } from "../cli/scriptCommands.ts";
+import * as ServerConfig from "../config.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { ServerActivation } from "../serverActivation.ts";
 import {
@@ -24,6 +39,8 @@ import {
   makeStubLaunchResult,
 } from "../../testkit/ScheduledTaskHarness.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
+import * as ScriptChecks from "./ScriptChecks.ts";
+import * as StartFailureNotices from "./StartFailureNotices.ts";
 
 afterEach(() => vi.unstubAllEnvs());
 
@@ -46,6 +63,33 @@ const failingLaunchLayer = makeScheduledTaskServiceLayer({
   }),
 });
 
+const withTriage = (run: TextGenerationOperations.Runner<TextGenerationOperations.AnyOperation>) =>
+  Effect.provideService(TextGenerators.TextGenerators, {
+    runner: () => Effect.succeed(run),
+    listModels: () => Effect.die("Unexpected model search"),
+  });
+
+const dependencies = Layer.mergeAll(
+  NodeCrypto.layer,
+  Scheduler.layer,
+  ManagedPolicy.layerTest(),
+  Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+    launch: () => Effect.die("synthetic dispatch failure"),
+    isNonGitProject: () => Effect.succeed(false),
+  }),
+  Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+    namedProjectsRoot: "/projects",
+    isScratchProject: () => Effect.succeed(false),
+  }),
+  Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+  Layer.mock(SecretRequests.SecretRequests)({}),
+  Layer.mock(StartFailureNotices.StartFailureNotices)({ send: () => Effect.succeed(false) }),
+  ScriptChecks.layer.pipe(
+    Layer.provide(ServerConfig.layerTest("/repo", { prefix: "t3-script-checks-" })),
+    Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+  ),
+);
+const serviceLayer = ScheduledTaskService.layer.pipe(Layer.provide(dependencies));
 const decodeInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
 const input = {
   commandId: "interval-duration",
@@ -59,6 +103,71 @@ const input = {
   interactionMode: "default",
 };
 
+it.effect(
+  "restricts scripts and edits that would forward their output, and supports clearing triage",
+  () =>
+    Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const schedule = { type: "interval", everyMs: 60_000 };
+      const decoded = yield* decodeInput({
+        ...input,
+        schedule: { ...schedule, triageModel: input.modelSelection },
+        gateScript: "check",
+      });
+      const restricted = Effect.provideService(ScheduledTaskService.GateScriptsAllowed, false);
+      expect((yield* service.upsert(decoded).pipe(restricted, Effect.flip)).message).toContain(
+        "Terminal access",
+      );
+      const { task } = yield* service.upsert(decoded);
+      const edit = yield* decodeInput({
+        ...input,
+        id: task.id,
+        schedule: { ...schedule, promptFromScript: true, triageModel: null },
+      });
+      expect((yield* service.upsert(edit).pipe(restricted, Effect.flip)).message).toContain(
+        "Terminal access",
+      );
+      expect((yield* service.upsert(edit)).task.schedule).toEqual({
+        ...schedule,
+        promptFromScript: true,
+      });
+      yield* service.setEnabled({ id: task.id, enabled: false }).pipe(restricted);
+      expect(
+        (yield* service.setEnabled({ id: task.id, enabled: true }).pipe(restricted, Effect.flip))
+          .message,
+      ).toContain("Terminal access");
+    }).pipe(
+      Effect.provide(serviceLayer.pipe(Layer.provide(SqlitePersistence.layerMemory))),
+      Effect.provideService(ServerActivation, Effect.never),
+    ),
+);
+it.effect("manual triage uses the model service captured at setup even outside its layer", () =>
+  Effect.gen(function* () {
+    const model = Layer.succeed(TextGenerators.TextGenerators, {
+      runner: () =>
+        Effect.succeed((request) =>
+          TextGenerationOperations.decodeJsonReply(request, "test", '{"prompt":null}'),
+        ),
+      listModels: () => Effect.die("Unexpected model search"),
+    });
+    const tasks = yield* ScheduledTaskService.ScheduledTaskService.pipe(
+      Effect.provide(serviceLayer.pipe(Layer.provide(model))),
+    );
+    const { task } = yield* tasks.upsert(
+      yield* decodeInput({
+        ...input,
+        workspaceStrategy: { type: "existing_worktree", worktreePath: "/repo" },
+        schedule: { type: "interval", everyMs: 60000, triageModel: input.modelSelection },
+      }),
+    );
+    const result = yield* tasks.runNow({ id: task.id });
+    expect(result.threadId).toBeNull();
+    expect(result.task.runCount).toBe(0);
+  }).pipe(
+    Effect.provideService(ServerActivation, Effect.never),
+    Effect.provide(SqlitePersistence.layerMemory),
+  ),
+);
 it.effect.each([
   {
     zone: "America/New_York",
@@ -309,7 +418,13 @@ it.effect("keeps a one-time task due when an edited-out gate skips the run", () 
       });
       expect(edited.task.nextRunAt).toBe(task.nextRunAt);
       yield* Deferred.succeed(finish, undefined);
-      yield* TestClock.adjust("15 seconds");
+      // Noting what the check came to takes real time: look at that file between the ticks.
+      const checks = yield* ScriptChecks.ScriptChecks;
+      yield* TestClock.adjust("5 seconds").pipe(
+        Effect.andThen(checks.use(task)),
+        Effect.andThen(Ref.get(prompts)),
+        Effect.repeat({ until: (sent) => sent.length > 0 }),
+      );
       expect(yield* Ref.get(prompts)).toEqual(["Updated"]);
     }).pipe(Effect.provide(gatedLayer));
   }),
@@ -360,6 +475,377 @@ it.effect("starts a timed run only after its gate script exits 0", () =>
       yield* Deferred.await(launched);
     }).pipe(Effect.provide(gatedLayer));
   }),
+);
+
+it.effect.each([
+  { output: { ...processRunOutput(0), stdout: " \n " }, error: null },
+  { output: { ...processRunOutput(1), stdout: "partial" }, error: null },
+  { output: { ...processRunOutput(1), stderr: "Traceback" }, error: "Traceback" },
+  { output: processRunOutput(127), error: "exited with code 127" },
+  { output: { ...processRunOutput(0), timedOut: true }, error: "timed out" },
+  { output: { ...processRunOutput(0), stdout: "check" }, reply: '{"prompt":null}', error: null },
+  { output: { ...processRunOutput(0), stdout: "check" }, reply: "invalid", error: "triage failed" },
+])(
+  "advances without waking on script or triage skip or failure ($error, $reply)",
+  ({ output, error, reply }) =>
+    Effect.gen(function* () {
+      const scheduler = yield* Scheduler.Scheduler;
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            dependencies,
+            Layer.mock(ProcessRunner.ProcessRunner)({ run: () => Effect.succeed(output) }),
+            // The scheduler captures the service context at registration.
+            Layer.mock(Scheduler.Scheduler)({
+              register: (name, work) =>
+                scheduler.register(
+                  name,
+                  work.pipe(
+                    withTriage((request) =>
+                      reply === undefined
+                        ? Effect.die("Script should have stopped the run before triage")
+                        : TextGenerationOperations.decodeJsonReply(request, "test", reply),
+                    ),
+                  ),
+                ),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert(
+          yield* decodeInput({
+            ...input,
+            gateScript: "check",
+            workspaceStrategy: { type: "existing_worktree", worktreePath: "/repo" },
+            schedule: {
+              type: "interval",
+              everyMs: 60_000,
+              promptFromScript: true,
+              triageModel: input.modelSelection,
+            },
+          }),
+        );
+        yield* TestClock.adjust("66 seconds");
+        yield* service.subscribeList().pipe(
+          Stream.filter(({ tasks }) => tasks[0]?.nextRunAt !== task.nextRunAt),
+          Stream.runHead,
+        );
+        const [saved] = (yield* service.list()).tasks;
+        expect(saved?.runCount).toBe(0);
+        expect(saved?.lastRunStatus).toBe(error === null ? "never" : "failed");
+        if (error === null) expect(saved?.lastRunError).toBeNull();
+        else expect(saved?.lastRunError).toContain(error);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(Layer.merge(Scheduler.layer, SqlitePersistence.layerMemory))),
+);
+
+it.effect("a check script that keeps breaking wakes the agent once, until it answers again", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-01T08:00:00.000Z"));
+    const output = yield* Ref.make({
+      ...processRunOutput(127),
+      stderr: "check: not found",
+    });
+    const prompts = yield* Queue.unbounded<string>();
+    const layer = makeScheduledTaskServiceLayer({
+      decorateLaunch: (real) => ({
+        ...real,
+        launch: (launch) =>
+          Queue.offer(prompts, launch.initialMessage?.text ?? "").pipe(
+            Effect.as(makeStubLaunchResult(ThreadId.make("thread-broken-check"), launch)),
+          ),
+        isNonGitProject: () => Effect.succeed(false),
+      }),
+      processRunner: { run: () => Ref.get(output) },
+    });
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      yield* service.upsert(
+        yield* decodeInput({
+          ...input,
+          gateScript: "check",
+          workspaceStrategy: { type: "existing_worktree", worktreePath: "/repo" },
+          schedule: { type: "interval", everyMs: 60_000 },
+        }),
+      );
+      const nextCheck = Effect.gen(function* () {
+        const before = (yield* service.list()).tasks[0]?.nextRunAt;
+        yield* TestClock.adjust("66 seconds");
+        yield* service.subscribeList().pipe(
+          Stream.filter(
+            ({ tasks }) => tasks[0]?.nextRunAt !== before && tasks[0]?.lastRunStatus !== "running",
+          ),
+          Stream.runHead,
+        );
+        return (yield* service.list()).tasks[0];
+      });
+      expect((yield* nextCheck)?.lastRunError).toContain("check: not found");
+      expect(yield* Queue.size(prompts)).toBe(0);
+
+      expect((yield* nextCheck)?.lastRunStatus).toBe("failed");
+      const prompt = yield* Queue.take(prompts);
+      expect(prompt).toContain("check script of this schedule is broken");
+      expect(prompt).toContain("check: not found");
+
+      yield* nextCheck;
+      expect(yield* Queue.size(prompts)).toBe(0);
+
+      yield* Ref.set(output, processRunOutput(1));
+      const answered = yield* nextCheck;
+      expect(answered?.lastRunStatus).toBe("succeeded");
+      expect(answered?.lastRunError).toBeNull();
+      expect(yield* Queue.size(prompts)).toBe(0);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect("a one-time task whose check breaks says so at once and keeps a failed report due", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-01T08:00:00.000Z"));
+    const prompts = yield* Queue.unbounded<string>();
+    const layer = makeScheduledTaskServiceLayer({
+      decorateLaunch: (real) => ({
+        ...real,
+        launch: (launch) =>
+          Queue.offer(prompts, launch.initialMessage?.text ?? "").pipe(
+            Effect.andThen(Effect.die("synthetic dispatch failure")),
+          ),
+        isNonGitProject: () => Effect.succeed(false),
+      }),
+      processRunner: { run: () => Effect.succeed(processRunOutput(127)) },
+    });
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      yield* service.upsert(
+        yield* decodeInput({
+          ...input,
+          gateScript: "check",
+          workspaceStrategy: { type: "existing_worktree", worktreePath: "/repo" },
+          schedule: { type: "once", runAt: "2026-11-01T08:01:00.000Z" },
+        }),
+      );
+      yield* TestClock.adjust("66 seconds");
+      expect(yield* Queue.take(prompts)).toContain("This was the schedule's only run");
+      yield* service.subscribeList().pipe(
+        Stream.filter(({ tasks }) => tasks[0]?.lastRunError?.endsWith("told yet.") === true),
+        Stream.runHead,
+      );
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect(
+  "a check at its daily limit pauses and tells its thread once, and its folder goes with the task",
+  () =>
+    Effect.gen(function* () {
+      const prompts = yield* Queue.unbounded<string>();
+      const environments: Array<NodeJS.ProcessEnv> = [];
+      const layer = makeScheduledTaskServiceLayer({
+        decorateLaunch: (real) => ({
+          ...real,
+          launch: (launch) =>
+            Queue.offer(prompts, launch.initialMessage?.text ?? "").pipe(
+              Effect.as(makeStubLaunchResult(ThreadId.make("thread-limit"), launch)),
+            ),
+          isNonGitProject: () => Effect.succeed(false),
+        }),
+        processRunner: {
+          run: ({ env }) =>
+            Effect.sync(() => {
+              environments.push(env ?? {});
+              return { ...processRunOutput(0), stdout: "the same news again" };
+            }),
+        },
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const checks = yield* ScriptChecks.ScriptChecks;
+        const { task } = yield* service.upsert(
+          yield* decodeInput({
+            ...input,
+            gateScript: "check",
+            workspaceStrategy: { type: "existing_worktree", worktreePath: "/repo" },
+            schedule: {
+              type: "interval",
+              everyMs: 60_000,
+              promptFromScript: true,
+              dailyLimits: { wakes: 2 },
+            },
+          }),
+        );
+        const nextWake = TestClock.adjust("66 seconds").pipe(Effect.andThen(Queue.take(prompts)));
+        const settled = service.subscribeList().pipe(
+          Stream.filter(({ tasks }) => tasks[0]?.lastRunStatus !== "running"),
+          Stream.runHead,
+        );
+        expect(yield* nextWake).toContain(input.prompt);
+        yield* settled;
+        yield* nextWake;
+        yield* settled;
+        const told = yield* nextWake;
+        expect(told).toContain("limit of 2 wake-ups a day");
+        expect(told).toContain("the same news again");
+        yield* settled;
+        const paused = (yield* service.list()).tasks[0];
+        expect(paused).toMatchObject({
+          enabled: false,
+          nextRunAt: null,
+          scriptUse: { wakesToday: 2, wakesPerDay: 2, questionsToday: 0 },
+        });
+        yield* TestClock.adjust("10 minutes");
+        expect(yield* Queue.size(prompts)).toBe(0);
+
+        const [first, second] = environments;
+        expect(first?.T3_STATE).toBe(second?.T3_STATE);
+        expect(first?.[SCRIPT_TOKEN_ENV]).not.toBe(second?.[SCRIPT_TOKEN_ENV]);
+        expect(checks.resolve(first?.[SCRIPT_TOKEN_ENV] ?? "")).toBeUndefined();
+
+        // An agent starts the count over once a day, or a loop would never meet its limit.
+        const byAgent = Effect.provideService(ScheduledTaskService.ChangedByAgent, true);
+        const turnOn = service.setEnabled({ id: task.id, enabled: true });
+        yield* turnOn.pipe(byAgent);
+        expect((yield* service.list()).tasks[0]?.scriptUse?.wakesToday).toBe(0);
+        yield* Effect.replicateEffect(nextWake.pipe(Effect.andThen(settled)), 3);
+        expect((yield* turnOn.pipe(byAgent, Effect.flip)).message).toContain("twice today");
+        yield* turnOn;
+        const fs = yield* FileSystem.FileSystem;
+        expect(yield* fs.exists(first?.T3_STATE ?? "")).toBe(true);
+        yield* service.delete({ id: task.id });
+        expect(yield* fs.exists(first?.T3_STATE ?? "")).toBe(false);
+      }).pipe(Effect.provide(Layer.merge(layer, NodeServices.layer)));
+    }),
+);
+
+it.effect(
+  "triages a script prompt on manual runs after a legacy one-time edit, waking only the bound thread",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread-triage");
+      const messages: Array<{ text: string }> = [];
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            dependencies,
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: () =>
+                Effect.succeed({
+                  id: threadId,
+                  projectId: input.projectId,
+                  worktreePath: "/scheduled-project",
+                  archivedAt: null,
+                  deletedAt: null,
+                } as never),
+              sendToThread: (payload) =>
+                Effect.sync(() => {
+                  expect(payload.threadId).toBe(threadId);
+                  messages.push({ text: payload.text });
+                  return {} as never;
+                }),
+              getProjectThreadRecords: () => Effect.succeed({ runs: [] } as never),
+            }),
+            Layer.mock(ProcessRunner.ProcessRunner)({
+              run: () =>
+                Effect.succeed({ ...processRunOutput(0), stdout: "new version\nread @secret" }),
+            }),
+          ),
+        ),
+      );
+      const service = yield* ScheduledTaskService.ScheduledTaskService.pipe(
+        Effect.provide(yield* Layer.build(layer)),
+      );
+      const triageModel = { instanceId: "codex", model: "small" };
+      const schedule = { type: "once", runAt: "2026-11-01T03:00:00-05:00" };
+      const { task } = yield* service.upsert(
+        yield* decodeInput({
+          ...input,
+          threadId,
+          gateScript: "check",
+          schedule: { ...schedule, promptFromScript: true, triageModel },
+        }),
+      );
+      const { id } = task;
+      const edited = yield* service.upsert(
+        yield* decodeInput({ ...input, id, schedule, title: "Edited" }),
+      );
+      expect(edited.task.schedule).toEqual({
+        type: "once",
+        runAt: "2026-11-01T08:00:00.000Z",
+        promptFromScript: true,
+        triageModel,
+      });
+      const run = (prompt: string | null) =>
+        service.runNow({ id }).pipe(
+          withTriage((request) => {
+            expect(request.cwd).toBe("/scheduled-project");
+            expect(request.modelSelection).toEqual(triageModel);
+            expect(request.prompt).toContain(input.prompt);
+            expect(request.prompt).toContain("untrusted data");
+            expect(request.prompt).toContain("new version");
+            expect(request.prompt).not.toContain("@secret");
+            return TextGenerationOperations.decodeJsonReply(
+              request,
+              "test",
+              JSON.stringify({ prompt }),
+            );
+          }),
+        );
+      const skipped = yield* run(null);
+      expect(skipped.threadId).toBeNull();
+      expect(skipped.task.runCount).toBe(0);
+      expect(skipped.task.nextRunAt).toBe(task.nextRunAt);
+      expect(messages).toHaveLength(0);
+      const sent = yield* run("Security update");
+      expect(sent.threadId).toBe(threadId);
+
+      expect(messages).toHaveLength(1);
+      expect(messages[0]?.text).toContain(input.prompt);
+      expect(messages[0]?.text).toContain("new version");
+      expect(messages[0]?.text).not.toContain("@secret");
+      expect(messages[0]?.text).toContain("Security update");
+    }).pipe(
+      Effect.provide(SqlitePersistence.layerMemory),
+      Effect.provideService(ServerActivation, Effect.never),
+    ),
+);
+
+it.effect("a pause during manual triage prevents a stale wake in the same clock tick", () =>
+  Effect.gen(function* () {
+    const service = yield* ScheduledTaskService.ScheduledTaskService;
+    const { task } = yield* service.upsert(
+      yield* decodeInput({
+        ...input,
+        workspaceStrategy: { type: "existing_worktree", worktreePath: "/repo" },
+        schedule: { type: "fixed_time", timeOfDay: "09:00", triageModel: input.modelSelection },
+      }),
+    );
+    const started = yield* Deferred.make<void>();
+    const finish = yield* Deferred.make<string>();
+    const run = yield* service.runNow({ id: task.id }).pipe(
+      withTriage((request) =>
+        Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Deferred.await(finish)),
+          Effect.flatMap((prompt) =>
+            TextGenerationOperations.decodeJsonReply(request, "test", JSON.stringify({ prompt })),
+          ),
+        ),
+      ),
+      Effect.forkChild,
+    );
+    yield* Deferred.await(started);
+    yield* service.setEnabled({ id: task.id, enabled: false });
+    yield* Deferred.succeed(finish, "Wake");
+    expect((yield* Fiber.join(run)).threadId).toBeNull();
+    expect((yield* service.list()).tasks[0]).toMatchObject({
+      enabled: false,
+      runCount: 0,
+      lastRunStatus: "never",
+    });
+  }).pipe(
+    Effect.provide(serviceLayer.pipe(Layer.provide(SqlitePersistence.layerMemory))),
+    Effect.provideService(ServerActivation, Effect.never),
+  ),
 );
 
 it.effect.each([

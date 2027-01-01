@@ -2,6 +2,7 @@ import { graphemePrefix } from "@t3tools/shared/graphemes";
 import type { MessageId, NodeId, RunId } from "@t3tools/contracts/baseSchemas";
 import {
   isDeliveredProviderTurn,
+  isIdleCompactionRun,
   latestProviderTurnForAttempt,
   ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE,
   type OrchestrationV2AppThread,
@@ -21,6 +22,8 @@ import { subagentHoldsCompletion } from "@t3tools/provider-core/server/subagentP
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 import { latestRootProviderFailure, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
+
+import { originalTaskId } from "./captain.ts";
 
 type Work = OrchestrationV2RestartCancelledBackgroundWork;
 type Attempt = Pick<OrchestrationV2RunAttempt, "id" | "runId">;
@@ -171,6 +174,14 @@ export function withRosterTask(
 
 const MAX_NOTE_ENTRIES = 10;
 
+function workLines(work: ReadonlyArray<Work>): ReadonlyArray<string> {
+  const omitted = work.length - MAX_NOTE_ENTRIES;
+  return [
+    ...work.slice(0, MAX_NOTE_ENTRIES).map((entry) => `- ${entry.kind}: ${entry.label}`),
+    ...(omitted > 0 ? [`- and ${omitted} more`] : []),
+  ];
+}
+
 /** Why background work stopped: a T3 server restart, or the provider process exiting under a live server. */
 export type BackgroundWorkLossCause = "server_restart" | "provider_exit";
 
@@ -179,11 +190,21 @@ export function restartCancelledBackgroundWorkNote(
   work: ReadonlyArray<Work>,
   cause: BackgroundWorkLossCause = "server_restart",
 ): string {
-  const omitted = work.length - MAX_NOTE_ENTRIES;
   return [
     `Note: ${cause === "provider_exit" ? "the agent runtime process exited" : "the T3 server restarted"}, and this background work was cancelled before it finished. It will not report back on its own, so resume or restart what you still need and wait for its result:`,
-    ...work.slice(0, MAX_NOTE_ENTRIES).map((entry) => `- ${entry.kind}: ${entry.label}`),
-    ...(omitted > 0 ? [`- and ${omitted} more`] : []),
+    ...workLines(work),
+  ].join("\n");
+}
+
+/** The one prompt a chat gets for what a restart cut off, whether a turn, background work or both. */
+export function restartContinuationPrompt(
+  work: ReadonlyArray<Work>,
+  cause: BackgroundWorkLossCause = "server_restart",
+): string {
+  return [
+    `${cause === "provider_exit" ? "Your agent process stopped and was started again" : "T3 Code restarted"}. Some of what you were doing may have been cancelled${work.length === 0 ? "." : ", including:"}`,
+    ...workLines(work),
+    `${work.length === 0 ? "" : "\n"}Check what is still needed and resume your work. Before you repeat a command that changes something, make sure it did not already take effect.`,
   ].join("\n");
 }
 
@@ -360,6 +381,34 @@ export function previousTurnInterruptedOnFailure(input: {
 export const SERVER_FAILURE_INTERRUPT_NOTE =
   "Note: T3 Code stopped your previous turn because of a server error, not because of the user. A tool call reported as rejected or interrupted by the user in that turn was cut short by that error; no person asked you to stop.";
 
+/**
+ * The turn before this one, if a restart cut it off and no turn has told the agent yet. A prompt of its
+ * own does that, except when another message starts first: a turn that ran since is never continued.
+ * A continuation the agent never took told it nothing.
+ */
+export function untoldRestartCutRun(input: {
+  readonly run: Pick<OrchestrationV2Run, "id" | "providerThreadId" | "restartContinuationOfRunId">;
+  readonly runs: ReadonlyArray<OrchestrationV2Run>;
+  readonly providerTurns: ReadonlyArray<
+    Pick<OrchestrationV2ProviderTurn, "runAttemptId" | "ordinal" | "status" | "promptDropped">
+  >;
+}): OrchestrationV2Run | undefined {
+  if (input.run.restartContinuationOfRunId !== undefined) return;
+  let previous = latestStartedRun(
+    input.runs.filter((candidate) => candidate.id !== input.run.id),
+    input.run.providerThreadId,
+  );
+  while (previous !== undefined && continuationFailedBeforePrompt(previous, input.providerTurns)) {
+    const continued: RunId | undefined = previous.restartContinuationOfRunId;
+    previous = input.runs.find((candidate) => candidate.id === continued);
+  }
+  return previous?.status === "cancelled" &&
+    latestProviderTurnForAttempt(input.providerTurns, previous.activeAttemptId)?.status ===
+      "cancelled"
+    ? previous
+    : undefined;
+}
+
 type ProviderTurnState = Pick<
   OrchestrationV2ProviderTurn,
   "runAttemptId" | "providerThreadId" | "status" | "promptDropped"
@@ -395,6 +444,18 @@ function isNoteSource(
  */
 export function isAwaitedWork(work: Pick<Work, "kind" | "awaited">): boolean {
   return work.awaited === true || (work.kind !== "shell" && work.kind !== "monitor");
+}
+
+/**
+ * Whether a chat hears at once that a restart cancelled this. A chat of its own hears of every
+ * command, also of one it never said it waits on. A delegated thread has given its result, so only
+ * work it waits on can still matter there.
+ */
+export function wakesAfterRestart(
+  { lineage }: Pick<OrchestrationV2AppThread, "lineage">,
+  work: Pick<Work, "kind" | "awaited">,
+): boolean {
+  return isAwaitedWork(work) || lineage.relationshipToParent !== "subagent";
 }
 
 /**
@@ -447,7 +508,7 @@ export function runOutcome(
 }
 
 /** The run whose continuation carries a provider thread's lost background work. */
-export function latestStartedRun(
+function latestStartedRun(
   runs: ReadonlyArray<OrchestrationV2Run>,
   providerThreadId: OrchestrationV2Run["providerThreadId"],
 ): OrchestrationV2Run | undefined {
@@ -461,6 +522,42 @@ export function latestStartedRun(
         ? run
         : latest,
     undefined,
+  );
+}
+
+/**
+ * The run that carries lost background work. T3 Code may have summarized the idle thread since that
+ * work began; a summary waits for nothing, so the work stays with the turn before it.
+ */
+export function lostWorkRun(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  providerThreadId: OrchestrationV2Run["providerThreadId"],
+): OrchestrationV2Run | undefined {
+  return (
+    latestStartedRun(
+      runs.filter((run) => !isIdleCompactionRun(run)),
+      providerThreadId,
+    ) ?? latestStartedRun(runs, providerThreadId)
+  );
+}
+
+/** Its continuation only reports lost background work, so it never retries a compaction. */
+export function isSettledRun(run: Pick<OrchestrationV2Run, "status">): boolean {
+  return run.status === "completed" || run.status === "waiting";
+}
+
+/** Whether a later turn replaced a cut one. A summary of the idle thread replaces nothing. */
+export function turnRanSince(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  source: OrchestrationV2Run,
+): boolean {
+  return runs.some(
+    (run) =>
+      run.id !== source.id &&
+      run.status !== "queued" &&
+      !cancelledBeforeStart(run) &&
+      !isIdleCompactionRun(run) &&
+      runRanAfter(run, source),
   );
 }
 
@@ -485,12 +582,12 @@ export function cancelledBeforeStart(
  */
 export function isQuietFollowup(
   task: Pick<OrchestrationV2Subagent, "id" | "completionWake">,
-  child: Pick<OrchestrationV2AppThread, "forkedFrom">,
+  child: Pick<OrchestrationV2AppThread, "forkedFrom" | "takenOver">,
 ): boolean {
   return (
     task.completionWake === undefined &&
-    child.forkedFrom?.type === "node" &&
-    task.id !== child.forkedFrom.nodeId
+    (child.takenOver != null || child.forkedFrom?.type === "node") &&
+    task.id !== originalTaskId(child)
   );
 }
 
@@ -605,18 +702,28 @@ export function delegatedTaskResultRun(
   return executing ?? awaited.find((run) => run.status === "queued") ?? awaited[0] ?? taskRuns[0];
 }
 
-/** The provider never accepted this continuation's prompt, so starting it again repeats nothing. */
-export function continuationFailedBeforePrompt(
-  run: Pick<OrchestrationV2Run, "status" | "activeAttemptId" | "restartContinuationOfRunId">,
+/**
+ * The agent certainly never took this failed run's prompt, so sending it again repeats nothing. No
+ * stored turn is not enough: a request that nobody answered may have arrived.
+ */
+export function failedBeforePrompt(
+  run: Pick<OrchestrationV2Run, "status" | "activeAttemptId" | "startedAt" | "promptDelivery">,
   providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId" | "promptDropped">>,
 ): boolean {
-  return (
-    run.status === "failed" &&
-    run.restartContinuationOfRunId !== undefined &&
-    !providerTurns.some(
-      (turn) => turn.runAttemptId === run.activeAttemptId && isDeliveredProviderTurn(turn),
-    )
-  );
+  if (run.status !== "failed") return false;
+  const turns = providerTurns.filter((turn) => turn.runAttemptId === run.activeAttemptId);
+  return turns.length > 0
+    ? !turns.some(isDeliveredProviderTurn)
+    : run.startedAt === null || run.promptDelivery === "not_taken";
+}
+
+/** The provider never took this continuation's prompt, so starting it again repeats nothing. */
+export function continuationFailedBeforePrompt(
+  run: Parameters<typeof failedBeforePrompt>[0] &
+    Pick<OrchestrationV2Run, "restartContinuationOfRunId">,
+  providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId" | "promptDropped">>,
+): boolean {
+  return run.restartContinuationOfRunId !== undefined && failedBeforePrompt(run, providerTurns);
 }
 
 const CONTINUATION_START_RETRY_DELAYS_MS = [60_000, 180_000];
@@ -661,16 +768,12 @@ export interface DelegatedDeliveryStartRetryPlan {
   readonly delayMs?: number;
 }
 
-/** The provider never accepted this delegated completion wake's prompt, so retrying repeats nothing. */
+/** The provider never took this delegated completion wake's prompt, so retrying repeats nothing. */
 export function delegatedDeliveryFailedBeforePrompt(
-  run: Pick<OrchestrationV2Run, "status" | "activeAttemptId">,
+  run: Parameters<typeof failedBeforePrompt>[0],
   providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId" | "promptDropped">>,
 ): boolean {
-  if (run.status === "failed") {
-    return !providerTurns.some(
-      (turn) => turn.runAttemptId === run.activeAttemptId && isDeliveredProviderTurn(turn),
-    );
-  }
+  if (run.status === "failed") return failedBeforePrompt(run, providerTurns);
   return (
     run.status === "interrupted" &&
     providerTurns.some(
@@ -834,11 +937,12 @@ export function restartContinuationBlockReason(
 }
 
 export function isRestartContinuationSource(
+  thread: Pick<OrchestrationV2AppThread, "lineage">,
   source: Pick<OrchestrationV2Run, "status" | "activeAttemptId" | "restartCancelledBackgroundWork">,
   providerTurns: ReadonlyArray<Pick<ProviderTurnState, "runAttemptId" | "status">>,
 ): boolean {
   return isRestartNoteSource(source, providerTurns)
-    ? (source.restartCancelledBackgroundWork ?? []).some(isAwaitedWork)
+    ? (source.restartCancelledBackgroundWork ?? []).some((work) => wakesAfterRestart(thread, work))
     : source.status === "cancelled";
 }
 

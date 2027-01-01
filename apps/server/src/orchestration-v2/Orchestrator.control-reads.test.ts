@@ -1,3 +1,4 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqlite from "node:sqlite";
 
 import { assert, it } from "@effect/vitest";
@@ -45,6 +46,8 @@ import * as Quiescence from "@t3tools/shared/Quiescence";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import { withTurnStartLease } from "../workspace/workspaceLease.ts";
+import * as ServerConfig from "../config.ts";
+import * as TopicProjectStore from "../topicProjects/TopicProjectStore.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -123,6 +126,11 @@ const liveSessionAdapter: typeof adapter = {
     ),
 };
 const layerLiveSessionTest = makeTestLayer(undefined, liveSessionAdapter);
+const layerQuestions = DelegatedTaskQuestionReactor.layer.pipe(
+  Layer.provide(TopicProjectStore.layer),
+  Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-control-reads-" })),
+  Layer.provide(NodeServices.layer),
+);
 
 it.effect.each(
   (["provider.switch", "thread.model-selection.set"] as const).flatMap((type) =>
@@ -427,6 +435,20 @@ it.effect(
         assert.isTrue(Result.isFailure(rejected));
         assert.deepEqual(yield* outbox.listByCommandId(rejectedId), []);
       }
+      const byAgent = CommandId.make("respond:approve-by-agent");
+      const approval = yield* orchestrator
+        .dispatch({
+          type: "runtime-request.respond",
+          commandId: byAgent,
+          threadId,
+          requestId: RuntimeRequestId.make("child"),
+          decision: "accept",
+          createdBy: "agent",
+          creationSource: "mcp",
+        })
+        .pipe(Effect.result);
+      assert.isTrue(Result.isFailure(approval));
+      assert.deepEqual(yield* outbox.listByCommandId(byAgent), []);
       const unauthorized = CommandId.make("respond:remember-without-settings-scope");
       const rememberResult = yield* orchestrator
         .dispatch({
@@ -1807,8 +1829,8 @@ it.effect("wakes the parent once when its delegated task asks a question", () =>
       text: "Check the sources again",
       attachments: [],
       dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
+      createdBy: "agent",
+      creationSource: "mcp",
     });
     const followup = (yield* projections.getThreadRecords(task.childThreadId!, ["runs"])).runs.find(
       (run) => run.userMessageId === "message:question-followup",
@@ -1834,7 +1856,7 @@ it.effect("wakes the parent once when its delegated task asks a question", () =>
       taskIds: [followup.delegatedTaskId],
       childThreadId: task.childThreadId!,
     });
-  }).pipe(Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provideMerge(layerTest)))),
+  }).pipe(Effect.provide(layerQuestions.pipe(Layer.provideMerge(layerTest)))),
 );
 
 it.effect("an interrupted task dismisses only its own question, without reading old records", () =>
@@ -2080,8 +2102,8 @@ it.effect("drops a stale question wake", () =>
       text: "Capture another proof",
       attachments: [],
       dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
+      createdBy: "agent",
+      creationSource: "mcp",
     });
     const followup = (yield* projections.getThreadRecords(task.childThreadId!, ["runs"])).runs.find(
       (run) => run.userMessageId === "message:stale-question-followup",
@@ -2129,7 +2151,7 @@ it.effect("drops a stale question wake", () =>
       )?.status,
       "starting",
     );
-  }).pipe(Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provideMerge(layerTest)))),
+  }).pipe(Effect.provide(layerQuestions.pipe(Layer.provideMerge(layerTest)))),
 );
 
 it.effect("a peer follow-up's question wakes the parent only once the parent joined it", () =>
@@ -2285,7 +2307,7 @@ it.effect("a peer follow-up's question wakes the parent only once the parent joi
     )!;
     assert.equal(nextStep.delegatedTaskId, followup.delegatedTaskId);
     assert.isTrue(yield* wakesFor("joined-question", nextStep));
-  }).pipe(Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provideMerge(layerTest)))),
+  }).pipe(Effect.provide(layerQuestions.pipe(Layer.provideMerge(layerTest)))),
 );
 
 it.effect("a delegated question reads neither the parent's nor the task's old records", () => {
@@ -2428,7 +2450,7 @@ it.effect("a delegated question reads neither the parent's nor the task's old re
     yield* eventSink.write({ events: [settled] });
     yield* reactor.handle(settled);
     assert.equal(yield* wakeStatus, "cancelled");
-  }).pipe(Effect.provide(DelegatedTaskQuestionReactor.layer.pipe(Layer.provideMerge(layer))));
+  }).pipe(Effect.provide(layerQuestions.pipe(Layer.provideMerge(layer))));
 });
 
 it.effect("ending a wait on or stopping a subagent does not read old records", () =>
@@ -2574,16 +2596,12 @@ it.effect("ending a wait on or stopping a subagent does not read old records", (
     yield* addOldRun(parentThreadId);
     yield* addOldRun(childThreadId);
     assert.deepEqual(yield* stop("stop-follow-up", followUp.delegatedTaskId!), []);
-    const { delegatedTaskId, ...unboundRun } = followUp;
+    const { delegatedTaskId } = followUp;
     const event = { threadId: parentThreadId, runId: parentRun.id, occurredAt: now };
-    yield* projections.apply({
-      ...event,
-      id: EventId.make("event:ended-wait-unbound"),
-      type: "run.updated",
-      threadId: childThreadId,
-      runId: followUp.id,
-      payload: unboundRun,
-    });
+    // Run updates keep the binding, so only the stored row can lose it.
+    yield* sql`UPDATE orchestration_v2_projection_runs
+      SET payload_json = json_remove(payload_json, '$.delegatedTaskId')
+      WHERE run_id = ${followUp.id}`;
     assert.deepEqual(yield* stop("stop-orphaned-follow-up", delegatedTaskId!), ["cancelled"]);
 
     // A native stop goes to the latest turn of the provider thread its run used.
@@ -3019,7 +3037,8 @@ it.effect("records a new thread and delegates work without reading the parent's 
         column === key || renamed.includes(column)
           ? `CASE WHEN ${column} = '${parentThreadId}' THEN ${column} ELSE ${column} || ':history:' || history.n END`
           : column === "ordinal"
-            ? "ordinal + history.n"
+            ? // Apart, because the parent can have a second run by now: the finished task's wake.
+              "ordinal + history.n * 1000"
             : column,
       );
       copy.exec(`WITH RECURSIVE history(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM history WHERE n < 300)
@@ -4017,6 +4036,11 @@ it.effect("refuses a live question answer keyed by an unknown question id", () =
     const nodeId = NodeId.make("node:unknown-answer-key");
     const questionId = "To test the fix live, I need to restart Helium. Should I restart Helium?";
     const now = yield* DateTime.now;
+    const asker = {
+      environmentId: EnvironmentId.make("environment:laptop"),
+      threadId: ThreadId.make("thread:asker"),
+      title: "Asker",
+    };
     yield* orchestrator.dispatch({
       type: "thread.create",
       commandId: CommandId.make("create-unknown-answer-key"),
@@ -4028,6 +4052,8 @@ it.effect("refuses a live question answer keyed by an unknown question id", () =
       interactionMode: "default",
       branch: null,
       worktreePath: null,
+      linkOrigin: { sessionId: "laptop", label: "Laptop" },
+      delegatedFrom: asker,
       createdBy: "user",
       creationSource: "web",
     });
@@ -4138,6 +4164,31 @@ it.effect("refuses a live question answer keyed by an unknown question id", () =
     assert.isTrue(Result.isFailure(result));
     assert.equal((yield* projections.getRuntimeRequest(threadId, requestId))?.status, "pending");
     assert.deepEqual(yield* outbox.listByCommandId(commandId), []);
+
+    // The provider hands an answer to the agent as the user's, so an agent's says whose it is.
+    const agentAnswer = CommandId.make("respond-live-by-agent");
+    yield* orchestrator.dispatch({
+      type: "runtime-request.respond",
+      commandId: agentAnswer,
+      threadId,
+      requestId,
+      answers: { [questionId]: "Continue" },
+      createdBy: "agent",
+      creationSource: "mcp",
+      answeredBy: asker,
+    });
+    const [delivery] = yield* outbox.listByCommandId(agentAnswer);
+    assert.deepEqual(
+      delivery?.request.type === "runtime-request.respond" ? delivery.request.answers : undefined,
+      {
+        [questionId]:
+          'Continue\n[T3 Code: the agent in T3 thread "thread:asker" gave this answer, not the user.]',
+      },
+    );
+    // The question itself keeps the plain choice.
+    assert.deepEqual((yield* projections.getRuntimeRequest(threadId, requestId))?.answers, {
+      [questionId]: "Continue",
+    });
   }).pipe(Effect.provide(layerTest)),
 );
 
@@ -5024,7 +5075,10 @@ it.effect(
         Logger.layer(
           [
             Logger.make(({ logLevel, message }) => {
-              if (logLevel === "Warn") warnings.push(message);
+              // The test clock itself warns once a slow machine takes longer than a second.
+              if (logLevel === "Warn" && !String(message).startsWith("A test is using time")) {
+                warnings.push(message);
+              }
             }),
           ],
           { mergeWithExisting: false },

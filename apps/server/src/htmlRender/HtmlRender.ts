@@ -33,7 +33,11 @@ import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { openMediaFile } from "../assets/MediaFile.ts";
 import { extractedTextPath, resolveAttachmentRelativePath } from "../attachmentPaths.ts";
-import { createAttachmentId, removeAttachmentFiles } from "../attachmentStore.ts";
+import {
+  createAttachmentId,
+  removeAttachmentFiles,
+  resolveAttachmentPathById,
+} from "../attachmentStore.ts";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import { resolveRootCliCommand } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
@@ -244,6 +248,11 @@ export class HtmlRender extends Context.Service<
       | HtmlRenderPrepareError
       | HtmlRenderStoreError
     >;
+    /** Copies a published page to another thread, so it outlives the thread that made it. */
+    readonly republish: (
+      reference: HtmlRenderReference,
+      threadId: ThreadId,
+    ) => Effect.Effect<HtmlRenderReference, HtmlRenderStoreError>;
     readonly preview: (
       input: HtmlRenderSource & {
         readonly threadId?: ThreadId | undefined;
@@ -790,6 +799,40 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const republish = Effect.fn("HtmlRender.republish")(
+    function* (reference: HtmlRenderReference, threadId: ThreadId) {
+      const attachmentId = createAttachmentId(threadId, "html");
+      const source = resolveAttachmentPathById({
+        attachmentsDir: config.attachmentsDir,
+        attachmentId: reference.attachmentId,
+      });
+      const target =
+        attachmentId === null
+          ? null
+          : resolveAttachmentRelativePath({
+              attachmentsDir: config.attachmentsDir,
+              relativePath: `${attachmentId}.html`,
+            });
+      if (attachmentId === null || target === null || !source?.endsWith(".html")) {
+        return yield* new HtmlRenderStoreError({ cause: new Error("The page is gone.") });
+      }
+      yield* Effect.gen(function* () {
+        yield* fileSystem.copyFile(source, target);
+        // A page published without the headless browser has no text for Find.
+        yield* fileSystem
+          .copyFile(extractedTextPath(source), extractedTextPath(target))
+          .pipe(Effect.ignore);
+      }).pipe(
+        Effect.uninterruptible,
+        Effect.onError(() => removeAttachmentFiles(fileSystem, target).pipe(Effect.ignore)),
+      );
+      return { ...reference, attachmentId };
+    },
+    Effect.catchTags({
+      PlatformError: (cause) => Effect.fail(new HtmlRenderStoreError({ cause })),
+    }),
+  );
+
   const preview = Effect.fn("HtmlRender.preview")(function* (
     input: HtmlRenderSource & {
       readonly threadId?: ThreadId | undefined;
@@ -845,7 +888,7 @@ const make = Effect.gen(function* () {
     } satisfies HtmlPreview;
   });
 
-  return HtmlRender.of({ prepare, publish, preview });
+  return HtmlRender.of({ prepare, publish, republish, preview });
 });
 
 export const layer = Layer.effect(HtmlRender, make);

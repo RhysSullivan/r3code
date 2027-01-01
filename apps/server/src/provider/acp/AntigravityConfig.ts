@@ -93,6 +93,13 @@ export function antigravityThinkingConfig(
 }
 
 /**
+ * Thinking level for a model whose thread picked none. agy already starts Neon at high; pinning it
+ * keeps an agy update from lowering it unnoticed.
+ */
+export const antigravityDefaultThinkingLevel = (model: string | undefined): string | undefined =>
+  model === "gemini-4-neon" ? "high" : undefined;
+
+/**
  * The listed model a runtime 1.3 ID belongs to: 1.4 lists `gemini-3.8-flash` where 1.3 listed
  * `gemini-3.8-flash-high`. The agent still accepts a saved old ID, so pass it through; the
  * current model may have no thinking option.

@@ -32,11 +32,22 @@ import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as PreviewManager from "./Manager.ts";
 import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
 import { routeLayer } from "./ServerBrowserStream.ts";
+import * as UserHeldTabs from "./UserHeldTabs.ts";
 
-const platformLayer = NodeHttpPlatform.layer.pipe(Layer.provideMerge(NodeServices.layer));
+// Holds no tab for the user, so every viewer here gets the server's browser.
+const layerUserHeldTabs = UserHeldTabs.layer.pipe(
+  Layer.provide(PreviewManager.layer),
+  Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
+
+const platformLayer = NodeHttpPlatform.layer.pipe(
+  Layer.provideMerge(NodeServices.layer),
+  Layer.merge(layerUserHeldTabs),
+);
 
 const makeRealAuthLayer = () => {
   const layerNode = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);

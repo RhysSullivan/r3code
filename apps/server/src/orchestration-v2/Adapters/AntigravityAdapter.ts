@@ -4,19 +4,23 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/provi
 import type { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import type { ServerProviderModel } from "@t3tools/contracts/server";
 import type { SelfInvocation } from "@t3tools/shared/nodeRuntime";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
+import { attachmentRoots } from "../../attachmentPaths.ts";
 import type { AntigravityAuth } from "../../provider/AntigravityAuth.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
 import {
@@ -83,9 +87,246 @@ import {
   type AcpAdapterRuntimeInput,
 } from "@t3tools/provider-acp/server/adapter";
 
-import { AntigravityProviderCapabilities } from "../../provider/acp/AntigravityConfig.ts";
+import type { AcpToolCallState } from "@t3tools/provider-acp/server/runtimeModel";
+
+import {
+  antigravityDefaultThinkingLevel,
+  AntigravityProviderCapabilities,
+} from "../../provider/acp/AntigravityConfig.ts";
 
 const ANTIGRAVITY_IDLE_TIMEOUT_MS = 30 * 60_000;
+const ANTIGRAVITY_COMMAND_HOLD = "30 minutes";
+const ANTIGRAVITY_COMMAND_MAX_HOLD = "2 hours";
+const ANTIGRAVITY_COMMAND_PROCESS_POLL = "1 minute";
+
+type LinuxProcessStat = {
+  readonly ppid: number;
+  readonly startTime: string;
+};
+type LinuxProcessRow = LinuxProcessStat & {
+  readonly command: string;
+};
+type AntigravityCommandProcessState = {
+  readonly toolCallId: string;
+  readonly fullCommands: ReadonlySet<string>;
+  readonly fallbackCommand: string;
+  readonly baseline: ReadonlySet<string>;
+  readonly matched: Set<string>;
+};
+const antigravityProcessClaims = new Map<string, Set<string>>();
+
+function canonicalCommand(command: string) {
+  return command
+    .replace(/["'`\\]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function commandParts(command: string) {
+  const canonical = canonicalCommand(command);
+  const shell = /^(?:\S+\/)?(?:bash|sh)\s+-c\s+(.+)$/u.exec(canonical);
+  return new Set([canonical, ...(shell === null ? [] : [canonicalCommand(shell[1]!)])]);
+}
+
+function fallbackCommand(command: string) {
+  return canonicalCommand(
+    command
+      .split(/&&|;/u)
+      .at(-1)!
+      .trim()
+      .replace(/^[A-Za-z_][A-Za-z0-9_]*=\S+\s+/u, ""),
+  );
+}
+
+// Reading about a process waits while it starts another program: seconds on a full machine, and
+// minutes over all processes. So only the agent's own are read, on at most two of the threads that
+// serve all file access (Node has 4 by default) and never on the main thread. A read that is given
+// up keeps its place until it ends, so waiting ones cannot take all threads.
+const linuxProcessReads = Semaphore.makeUnsafe(2);
+const LINUX_PROCESS_READS_TIMEOUT = "5 seconds";
+
+function parseLinuxProcessStat(stat: string): LinuxProcessStat | undefined {
+  const end = stat.lastIndexOf(")");
+  if (end < 0) return undefined;
+  const fields = stat
+    .slice(end + 2)
+    .trim()
+    .split(/\s+/);
+  const ppid = Number(fields[1]);
+  const startTime = fields[19];
+  return Number.isSafeInteger(ppid) && startTime !== undefined ? { ppid, startTime } : undefined;
+}
+
+/**
+ * The processes below `rootPid` and the `known` ones. They are looked for in the root's control
+ * group, where all an agent starts stay.
+ */
+const readLinuxProcessRows = Effect.fn("AntigravityAdapter.readLinuxProcessRows")(function* (
+  rootPid: number,
+  known: ReadonlyArray<number>,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const guarded = <A>(effect: Effect.Effect<A, PlatformError.PlatformError>) =>
+    linuxProcessReads.withPermits(1)(Effect.uninterruptible(effect));
+  const read = (path: string) => guarded(fileSystem.readFileString(path));
+  const reading = yield* Effect.gen(function* () {
+    const group = (yield* read(`/proc/${rootPid}/cgroup`))
+      .split("\n")
+      .find((line) => line.startsWith("0::"));
+    const members =
+      group === undefined
+        ? yield* guarded(fileSystem.readDirectory("/proc"))
+        : (yield* read(`/sys/fs/cgroup${group.slice(3)}/cgroup.procs`)).split("\n");
+    const stats = new Map<number, LinuxProcessStat>();
+    const rows = new Map<number, LinuxProcessRow>();
+    const forEachLiving = (
+      pids: Iterable<number>,
+      step: (pid: number) => Effect.Effect<unknown, PlatformError.PlatformError>,
+    ) =>
+      Effect.forEach(new Set(pids), (pid) => Effect.ignore(step(pid)), {
+        concurrency: 2,
+        discard: true,
+      });
+    yield* forEachLiving(
+      [...members.filter((entry) => /^\d+$/.test(entry)).map(Number), ...known],
+      (pid) =>
+        read(`/proc/${pid}/stat`).pipe(
+          Effect.map(parseLinuxProcessStat),
+          Effect.map((stat) => stat && stats.set(pid, stat)),
+        ),
+    );
+    yield* forEachLiving([...descendantsOf(stats, rootPid), ...known], (pid) =>
+      read(`/proc/${pid}/cmdline`).pipe(
+        Effect.map((text) => {
+          const stat = stats.get(pid);
+          const command = text.replaceAll("\0", " ").trim();
+          if (stat !== undefined && command !== "") rows.set(pid, { ...stat, command });
+        }),
+      ),
+    );
+    return rows as ReadonlyMap<number, LinuxProcessRow>;
+  }).pipe(
+    Effect.orElseSucceed(() => undefined),
+    Effect.forkDetach,
+  );
+  return yield* Fiber.join(reading).pipe(
+    Effect.timeoutOption(LINUX_PROCESS_READS_TIMEOUT),
+    Effect.map(Option.getOrUndefined),
+    // Not waiting for reads that are under way.
+    Effect.ensuring(Effect.sync(() => reading.interruptUnsafe())),
+  );
+});
+
+function processIdentity(pid: number, row: LinuxProcessRow) {
+  return `${pid}:${row.startTime}`;
+}
+
+function matchingProcesses(
+  rows: ReadonlyMap<number, LinuxProcessRow>,
+  rootPid: number,
+  state: AntigravityCommandProcessState,
+) {
+  const descendants = descendantsOf(rows, rootPid);
+  for (const pid of descendants) {
+    const row = rows.get(pid)!;
+    const identity = processIdentity(pid, row);
+    const command = canonicalCommand(row.command);
+    if (state.fullCommands.has(command)) state.matched.add(identity);
+    if (
+      !state.baseline.has(identity) &&
+      canonicalCommand(fallbackCommand(row.command)) === state.fallbackCommand
+    ) {
+      const claims = antigravityProcessClaims.get(identity) ?? new Set<string>();
+      claims.add(state.toolCallId);
+      antigravityProcessClaims.set(identity, claims);
+      if (claims.size === 1) state.matched.add(identity);
+    }
+  }
+}
+
+function antigravityCommandLine(tool: AcpToolCallState): string | undefined {
+  const raw = tool.data.rawInput;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw))
+    return tool.command ?? tool.title;
+  const input = raw as Record<string, unknown>;
+  for (const key of ["CommandLine", "command", "cmd"]) {
+    const value = input[key];
+    if (typeof value === "string" && value.trim() !== "") return value.trim();
+  }
+  return tool.command ?? tool.title;
+}
+
+function descendantsOf(rows: ReadonlyMap<number, LinuxProcessStat>, rootPid: number) {
+  const descendants = new Set<number>();
+  const visit = (parent: number) => {
+    for (const [pid, row] of rows) {
+      if (row.ppid !== parent || descendants.has(pid)) continue;
+      descendants.add(pid);
+      visit(pid);
+    }
+  };
+  visit(rootPid);
+  return descendants;
+}
+
+/** Matches a command under the Antigravity ACP process. Other platforms use the 30-minute fallback. */
+export const antigravityCommandProcessPrepare = Effect.fn(
+  "AntigravityAdapter.antigravityCommandProcessPrepare",
+)(function* (
+  runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+  tool: AcpToolCallState,
+): Effect.fn.Return<AntigravityCommandProcessState | undefined, never, FileSystem.FileSystem> {
+  if ((yield* HostProcess.Platform) !== "linux") return undefined;
+  const command = antigravityCommandLine(tool);
+  if (command === undefined || runtime.processPid <= 0) return undefined;
+  const rows = yield* readLinuxProcessRows(runtime.processPid, []);
+  if (rows === undefined) return undefined;
+  const baseline = new Set(
+    [...descendantsOf(rows, runtime.processPid)].map((pid) => processIdentity(pid, rows.get(pid)!)),
+  );
+  const state: AntigravityCommandProcessState = {
+    toolCallId: tool.toolCallId,
+    fullCommands: commandParts(command),
+    fallbackCommand: fallbackCommand(command),
+    baseline,
+    matched: new Set(),
+  };
+  matchingProcesses(rows, runtime.processPid, state);
+  return state;
+});
+
+export const antigravityCommandProcessAlive = Effect.fn(
+  "AntigravityAdapter.antigravityCommandProcessAlive",
+)(function* (
+  runtime: AcpSessionRuntime.AcpSessionRuntime["Service"],
+  tool: AcpToolCallState,
+  state: unknown,
+): Effect.fn.Return<boolean | undefined, never, FileSystem.FileSystem> {
+  if ((yield* HostProcess.Platform) !== "linux") return undefined;
+  const command = antigravityCommandLine(tool);
+  if (command === undefined || runtime.processPid <= 0) return undefined;
+  const tracker = state as AntigravityCommandProcessState | undefined;
+  if (tracker === undefined) return undefined;
+  const known = [...tracker.matched].map((identity) => Number(identity.split(":")[0]));
+  const rows = yield* readLinuxProcessRows(runtime.processPid, known);
+  if (rows === undefined) return undefined;
+  matchingProcesses(rows, runtime.processPid, tracker);
+  if (tracker.matched.size === 0) return undefined;
+  const alive = [...tracker.matched].some((identity) => {
+    const [pidText, startTime] = identity.split(":");
+    const row = rows.get(Number(pidText));
+    return row?.startTime === startTime;
+  });
+  if (alive) return true;
+  return [...tracker.matched].every((identity) => {
+    const [pidText, startTime] = identity.split(":");
+    const row = rows.get(Number(pidText));
+    return row?.startTime !== startTime;
+  })
+    ? false
+    : undefined;
+});
+
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
 // Updates agy sends only once it works on a prompt, unlike session metadata.
 const ANTIGRAVITY_PROMPT_ACTIVITY: ReadonlySet<string> = new Set([
@@ -215,7 +456,7 @@ export function makeAntigravityAcpAdapterFlavor(
   const antigravityClientFileRoots = (cwd: string | null, extraRoots: ReadonlyArray<string>) => [
     ...(cwd === null ? [] : [cwd]),
     ...extraRoots,
-    options.host.paths.attachmentsDir,
+    ...attachmentRoots(options.host.paths.attachmentsDir),
   ];
   const makeRuntime = Effect.fn("AntigravityAdapter.makeRuntime")(
     function* (input: AcpAdapterRuntimeInput) {
@@ -481,8 +722,18 @@ export function makeAntigravityAcpAdapterFlavor(
     // agy sometimes loses the terminal update or wake for a background command, which would
     // hold the turn in Working forever. 30 minutes still leaves long commands room.
     postSettleCommandHold: {
-      timeout: "30 minutes",
+      timeout: ANTIGRAVITY_COMMAND_HOLD,
+      maxTimeout: ANTIGRAVITY_COMMAND_MAX_HOLD,
+      processPollInterval: ANTIGRAVITY_COMMAND_PROCESS_POLL,
       isCommand: antigravityCommandOutlivesPrompt,
+      prepareCommand: (runtime, tool) =>
+        antigravityCommandProcessPrepare(runtime, tool).pipe(
+          Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+        ),
+      isCommandAlive: (runtime, tool, state) =>
+        antigravityCommandProcessAlive(runtime, tool, state).pipe(
+          Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+        ),
     },
     // session/cancel ends the agent's running commands, so only Stop sends it once the prompt
     // has ended. A message sent while a command runs leaves the command alone.
@@ -513,6 +764,15 @@ export function makeAntigravityAcpAdapterFlavor(
       });
       return appliedModel;
     }),
+    unsetOptionDefaults: (model) =>
+      options.defaultModel.pipe(
+        Effect.map((defaultModel) => {
+          const level = antigravityDefaultThinkingLevel(
+            model === ANTIGRAVITY_DEFAULT_MODEL ? defaultModel : model,
+          );
+          return level === undefined ? [] : [{ id: "thought_level", value: level }];
+        }),
+      ),
     sessionModeForPolicy: (policy) => antigravityPermissionMode(policy.runtimeMode),
     runtimeModeForSessionMode: antigravityRuntimeModeForSessionMode,
     clientFileSystem: {

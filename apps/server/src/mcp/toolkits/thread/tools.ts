@@ -14,6 +14,7 @@ import {
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   OrchestrationV2ThreadForkSourcePoint,
+  OrchestrationV2ThreadReference,
   OrchestrationV2ContextTransfer,
   OrchestrationV2DispatchCommandResult,
   OrchestrationV2RunStatus,
@@ -52,7 +53,7 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
   description:
-    "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread, `snoozedUntil` to never wake. This thread settles or archives at turn end; a failed turn or queued message cancels it.",
+    "Pin, snooze, settle, archive, or mark a thread unread. Omit `threadId` for this thread, `snoozedUntil` to never wake. This thread settles or archives at turn end; a failed turn or queued message cancels it. Settling keeps the thread's schedules on, and the next run brings it back; archiving stops them. `list_under` shows a thread in the sidebar under the chat `under`, `list_alone` by itself; neither wakes anyone.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
@@ -66,8 +67,11 @@ const ThreadOrganizeTool = Tool.make("t3_thread_organize", {
       "archive",
       "unarchive",
       "mark_unread",
+      "list_under",
+      "list_alone",
     ]),
     snoozedUntil: Schema.optional(IsoDateTime),
+    under: Schema.optional(OrchestrationV2ThreadReference),
   }),
   success: Schema.Union([
     OrchestrationV2DispatchCommandResult,
@@ -112,6 +116,21 @@ const ThreadGroupTool = Tool.make("t3_thread_group", {
   .annotate(Tool.Strict, true)
   .annotate(Tool.Destructive, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenWhileThreadGroupsOff);
+
+const CaptainThreadTool = Tool.make("t3_captain_thread", {
+  ...commandTool,
+  description:
+    "Take over a user thread, or one another captain runs, or give back one you run. Use only when the user asks. `take_over`: move it under you with its history and its own threads; no turn starts, any active work keeps running and wakes you when it finishes, and a captain that ran it stops hearing from it. With `environmentId`, a user thread on a linked machine: it stays there and shows under you. Its answer to what you send it wakes you; what it does by itself does not. `give_back`: return it to the user; it keeps running and stops reporting to you.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    threadId: ThreadId,
+    action: Schema.Literals(["take_over", "give_back"]),
+  }),
+})
+  .annotate(Tool.Title, "Take over a thread")
+  .annotate(Tool.Strict, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.captainsAndLinkedCallers);
 
 const queueEntry = Schema.Struct({
   queuedRunId: RunId,
@@ -176,7 +195,7 @@ const question = Schema.Struct({
 const PendingRequestTool = Tool.make("t3_pending_request", {
   ...commandTool,
   description:
-    "Pending user questions in a thread. Omit `threadId` for this thread. list: their ids; approvals are not listed. read: one by `requestId`. respond: answer one with `answers`; this cannot approve a permission request.",
+    "Pending user questions in a thread. Omit `threadId` for this thread. list: their ids; approvals are not listed. read: one by `requestId`. respond: answer one a thread you run asked, with `answers`, when it follows from the user's instructions. It shows as yours, not the user's, and approves nothing.",
   parameters: Schema.Struct({
     action: Schema.Literals(["list", "read", "respond"]),
     environmentId: OrchestratorMcpEnvironmentTarget,
@@ -334,6 +353,7 @@ export const ThreadToolkit = Toolkit.make(
   ThreadConfigureTool,
   ThreadTransferTool,
   ThreadOrganizeTool,
+  CaptainThreadTool,
   ThreadGroupTool,
   PendingRequestTool,
   QueueTool,

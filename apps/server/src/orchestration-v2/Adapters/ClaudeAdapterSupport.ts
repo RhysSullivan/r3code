@@ -179,6 +179,8 @@ export type ClaudeAgentSdkQueryOptions = Omit<
 export interface ClaudeAgentSdkQueryOpenInput {
   readonly forgetMcpTimeouts?: () => void;
   readonly retryMcpInBackground?: (name: string) => boolean;
+  /** This CLI can read servers from the first message on its stdin. An older one exits over it. */
+  readonly takesServersAtLaunch?: boolean;
   readonly mcpSession?: McpProviderSessionConfig | undefined;
   readonly resume?: true;
   /** A helper process beside the thread's agent: Force stop and OOM reports keep the agent's. */

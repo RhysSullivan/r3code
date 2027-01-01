@@ -109,3 +109,13 @@ export function attachConsoleStdin(overrides?: Partial<ConsoleStdinIo>): number 
 let consoleStdinFd: number | undefined;
 
 export const interactiveStdin = (): number | "inherit" => consoleStdinFd ?? "inherit";
+
+/** Whether stdin is a pipe or a file, not a terminal, a missing stream or /dev/null. */
+export const hasPipedStdin = (): boolean => {
+  try {
+    const stat = NodeFS.fstatSync(0);
+    return stat.isFIFO() || stat.isFile() || stat.isSocket();
+  } catch {
+    return false;
+  }
+};

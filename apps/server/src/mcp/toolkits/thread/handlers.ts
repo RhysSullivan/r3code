@@ -7,11 +7,16 @@ import {
   type RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
-import type {
-  OrchestrationV2ThreadProjection,
-  OrchestrationV2Command,
+import {
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2Command,
+  isUserAuthoredMessage,
+  liveQuestionRequestIds,
 } from "@t3tools/contracts/orchestrationV2";
-import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import {
+  OrchestratorMcpFailure,
+  orchestratorMcpQuestionBlocksSend,
+} from "@t3tools/contracts/orchestratorMcp";
 import type { ProviderUserInputAnswers } from "@t3tools/contracts/providerPolicy";
 import { INDEFINITE_SNOOZE_UNTIL } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
@@ -271,7 +276,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       (input) =>
         Effect.gen(function* () {
           const sourcePoint = input.sourcePoint ?? { type: "latest_stable" as const };
-          const { threads, projection } = yield* readThread(input.threadId);
+          const { threads, projection, scope } = yield* readThread(input.threadId);
           const commandId = yield* newCommandId();
           if (input.action === "merge_back") {
             const targetThreadId = yield* required(input.targetThreadId, "targetThreadId");
@@ -291,6 +296,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           }
           const targetThreadId = ThreadId.make(`${commandId}:fork`);
           const title = firstLineTitle(input.title);
+          const startedFor = McpInvocationContext.startsFor(scope);
           const result = yield* threads
             .dispatch({
               type: "thread.fork",
@@ -299,6 +305,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
               targetThreadId,
               sourcePoint,
               ...(title === undefined ? {} : { title }),
+              ...(startedFor === undefined ? {} : { startedFor }),
               createdBy: "agent",
               creationSource: "mcp",
             })
@@ -533,7 +540,24 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         switch (input.action) {
           case "edit": {
             const text = yield* required(input.text, "text");
-            const { threads, projection } = yield* readThread(input.threadId);
+            const { threads, projection } = yield* readThread(input.threadId, ["runs"], {
+              runIds: [runId],
+            });
+            const messageId = projection.runs.find((run) => run.id === runId)?.userMessageId;
+            const message =
+              messageId === undefined
+                ? undefined
+                : (yield* threads
+                    .getMessagesById(projection.thread.id, [messageId])
+                    .pipe(Effect.mapError(unavailable))).get(messageId);
+            // The agent would read the new text as the user's own words.
+            if (message !== undefined && isUserAuthoredMessage(message)) {
+              return yield* new OrchestratorMcpFailure({
+                code: "invalid_request",
+                message:
+                  "The user wrote this queued message, so only they can edit it. Send your own message instead.",
+              });
+            }
             // An agent must not turn a person's queued message into a provider sign-out.
             const command = yield* ThreadMessageIntake.withQueuedAttachmentsOnSignOutText({
               type: "queued-run.edit",
@@ -587,6 +611,19 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
                   "The thread has no running turn that can take this message now, so it stays queued.",
               });
             }
+            const { projection } = yield* readThread(
+              input.threadId,
+              ["runtimeRequests", "providerTurns"],
+              { runtimeRequestStatuses: ["pending"], runningProviderTurnsOnly: true },
+            );
+            // Some providers restart the turn for it, which would close what the turn asks the user.
+            const requestIds = liveQuestionRequestIds(projection);
+            if (requestIds.length > 0) {
+              return yield* new OrchestratorMcpFailure({
+                code: "thread_not_sendable",
+                message: orchestratorMcpQuestionBlocksSend(projection.thread.id, requestIds),
+              });
+            }
             return yield* dispatch(input.threadId, (common) => ({
               ...common,
               type: "queued-message.promote-to-steer",
@@ -607,10 +644,10 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
   ),
   t3_thread_organize: writesThread((input) =>
     Effect.gen(function* () {
-      const { threads, projection, caller } = yield* readThread(input.threadId);
+      const { threads, projection, caller, scope } = yield* readThread(input.threadId);
       const common = { commandId: yield* newCommandId(), threadId: projection.thread.id };
       const byOwnAgent = caller?.id === projection.thread.id;
-      if (input.action === "settle" || (input.action === "archive" && byOwnAgent)) {
+      if (input.action === "settle" || input.action === "archive") {
         return yield* threads
           .closeThread({ ...common, action: input.action, byOwnAgent })
           .pipe(Effect.mapError(dispatchFailure));
@@ -631,6 +668,25 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         case "mark_unread":
           command = { ...common, type: "thread.mark-unread" };
           break;
+        case "list_under":
+        case "list_alone": {
+          if (input.action === "list_under" && input.under === undefined) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "list_under requires `under`, the chat to show the thread under.",
+            });
+          }
+          command = {
+            ...common,
+            type: "thread.captain.assign",
+            captainThreadId: null,
+            listUnder:
+              input.action === "list_under" && input.under !== undefined
+                ? McpInvocationContext.referenceFrom(scope, input.under)
+                : null,
+          };
+          break;
+        }
         case "pin": {
           // Always send a key, as the client does: the reducer ignores it for a
           // thread that is already pinned, and a projection read before this
@@ -645,6 +701,69 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       const result = yield* threads.dispatch(command).pipe(Effect.mapError(dispatchFailure));
       return { sequence: result.sequence };
     }),
+  ),
+  t3_captain_thread: McpToolAccess.writesThreads(
+    (input) => [input.threadId],
+    (input) =>
+      Effect.gen(function* () {
+        const { threads, projection, caller, scope } = yield* readThread(input.threadId);
+        const { id, lineage, delegatedFrom } = projection.thread;
+        const captain = McpInvocationContext.callerThread(scope);
+        const runsIt =
+          caller === undefined
+            ? delegatedFrom?.takenOver === true &&
+              delegatedFrom.threadId === captain?.threadId &&
+              delegatedFrom.environmentId === captain.environmentId
+            : lineage.parentThreadId === caller.id;
+        if (captain === undefined || (input.action === "give_back" && !runsIt)) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "You do not run this thread, so you cannot give it back.",
+          });
+        }
+        const result = yield* threads
+          .dispatch({
+            type: "thread.captain.assign",
+            commandId: yield* newCommandId(),
+            threadId: id,
+            byCaptain: true,
+            ...(input.action === "take_over"
+              ? {
+                  captainThreadId: captain.threadId,
+                  ...(captain.environmentId === undefined
+                    ? {}
+                    : {
+                        linkedCaptain: {
+                          environmentId: captain.environmentId,
+                          title: captain.title ?? "",
+                        },
+                      }),
+                  // The one that runs it now, if any, so a move that came first is not undone.
+                  ...(lineage.relationshipToParent === "subagent" && lineage.parentThreadId !== null
+                    ? { expectedCaptainThreadId: lineage.parentThreadId }
+                    : {}),
+                }
+              : { captainThreadId: null, expectedCaptainThreadId: captain.threadId }),
+          })
+          .pipe(Effect.mapError(dispatchFailure));
+        return { sequence: result.sequence };
+      }),
+    {
+      // Its own environment vouches that a linked caller is a captain, as it does for who is calling.
+      allow: ({ caller, scope: { client } }) => {
+        const refuse = (message: string) =>
+          Effect.fail(new OrchestratorMcpFailure({ code: "capability_denied", message }));
+        if (caller?.captain != null) return Effect.void;
+        if (client?.linked !== true || client.senderThread === undefined) {
+          return refuse("Only a captain can take over or give back threads.");
+        }
+        return client.access === "full-access"
+          ? Effect.void
+          : refuse(
+              `A captain can take over threads here only over a link with full access, and this one has ${client.access}. The user can link the machines again with full access.`,
+            );
+      },
+    },
   ),
   t3_thread_group: writesThread((input) =>
     Effect.gen(function* () {

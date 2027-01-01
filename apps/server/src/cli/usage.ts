@@ -17,6 +17,7 @@ import {
   remainingPercent,
 } from "@t3tools/shared/usageLimits";
 import { CacheSavings } from "@t3tools/shared/usageMerge";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Console from "effect/Console";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -38,6 +39,7 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { baseDirFlag, resolveCliAuthConfig, type CliAuthLocationFlags } from "./config.ts";
+import { SCRIPT_TOKEN_ENV } from "./scriptCommands.ts";
 
 class UsageCommandError extends Schema.TaggedError<UsageCommandError>()("UsageCommandError", {
   message: Schema.String,
@@ -237,7 +239,14 @@ const runUsage = Effect.fn("cli.usage")(
                   return yield* new UsageCommandError({
                     message: "The server did not return a limits snapshot.",
                   });
-                return limitsReport(snapshot, DateTime.formatIso(yield* DateTime.now));
+                const report = limitsReport(snapshot, DateTime.formatIso(yield* DateTime.now));
+                if (((yield* HostProcess.Environment)[SCRIPT_TOKEN_ENV] ?? "") === "")
+                  return report;
+                // A scheduled script learns how full the plans are, not whose they are.
+                return {
+                  readAt: report.readAt,
+                  accounts: report.accounts.map(({ driver, limits }) => ({ driver, limits })),
+                };
               }
               const summary = yield* client[WS_METHODS.serverGetUsageSummary]({
                 sinceDay,

@@ -1167,26 +1167,29 @@ describe("Regressions: Run Execution", () => {
     },
   );
 
-  it.effect("[PR #35710] captures a fork's baseline before prompting the provider", () => {
-    const forkStory = Story.make({ name: "run-execution-fork-baseline" });
-    const parent = Thread.ref("baseline-parent");
-    const fork = Thread.ref("baseline-fork");
-    return forkStory(
-      Story.runningTurn(parent, "explore"),
-      Story.emit(Provider.turnCompleted(parent)),
-      Story.when(Thread.fork(parent, fork)),
-      Story.when(Thread.send(fork, "try another approach")),
-      Story.call(Provider.forkThread, { threadId: fork }),
-      Story.succeed(Provider.forkThread),
-      Story.turnStarts(fork),
-      Story.emit(Provider.turnCompleted(fork)),
-      // The baseline the fork captured before its first prompt is a usable checkpoint.
-      Story.projection(fork, (p) => {
-        const baseline = p.checkpoints.find((checkpoint) => checkpoint.ordinalWithinScope === 0);
-        assert.equal(baseline?.status, "ready");
-      }),
-    );
-  });
+  it.effect(
+    "[PR #35710] records a fork's baseline, which a rewind of its first message needs",
+    () => {
+      const forkStory = Story.make({ name: "run-execution-fork-baseline" });
+      const parent = Thread.ref("baseline-parent");
+      const fork = Thread.ref("baseline-fork");
+      return forkStory(
+        Story.runningTurn(parent, "explore"),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.when(Thread.fork(parent, fork)),
+        Story.when(Thread.send(fork, "try another approach")),
+        Story.call(Provider.forkThread, { threadId: fork }),
+        Story.succeed(Provider.forkThread),
+        Story.turnStarts(fork),
+        Story.emit(Provider.turnCompleted(fork)),
+        // The web offers the rewind of a first message only when this baseline exists.
+        Story.projection(fork, (p) => {
+          const baseline = p.checkpoints.find((checkpoint) => checkpoint.ordinalWithinScope === 0);
+          assert.equal(baseline?.status, "missing");
+        }),
+      );
+    },
+  );
 
   it.effect(
     "[#17154] Stop settles a run's native children and a late child completion cannot reopen them",

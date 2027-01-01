@@ -8,6 +8,7 @@ import {
   ProjectId,
   RunAttemptId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
@@ -41,6 +42,10 @@ import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import {
+  projectTurnItemForDetail,
+  projectTurnItemForWire,
+} from "../orchestration-v2/WireProjection.ts";
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import type * as McpInvocationContext from "./McpInvocationContext.ts";
@@ -672,7 +677,7 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
             sourceItemId: TurnItemId.make(`turn-item-mcp-${index}`),
             runId: activeRunId,
             title: null,
-            content: "x".repeat(600),
+            content: "x".repeat(9_000),
           }),
         ),
         makeDynamicToolTimelineRow({
@@ -777,11 +782,11 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
           view: "activity",
         });
         expect(first.items[1]).toMatchObject({
-          text: "x".repeat(500),
+          text: "x".repeat(8_000),
           textTruncated: true,
-          nextTextOffset: 500,
+          nextTextOffset: 8_000,
         });
-        expect(first.items).toHaveLength(10);
+        expect(first.items).toHaveLength(3);
         expect(first).toMatchObject({ nextPosition: 9, hasMore: true });
         const { items: _firstItems, ...firstEnvelope } = first;
         const firstHint = JSON.stringify(firstEnvelope);
@@ -797,8 +802,8 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
         expect("pinned" in first.thread).toBe(false);
         expect("blockedOnThreadWait" in first.thread).toBe(false);
         expect("pendingBackgroundTasks" in first.thread).toBe(false);
-        expect("earlierPosition" in first).toBe(false);
-        expect("nextTextOffset" in first.items[0]!).toBe(false);
+        expect("earlierPosition" in first).toBe(true);
+        expect("nextTextOffset" in first.items[0]!).toBe(true);
 
         const paged = yield* service.readThread(makeScope(), {
           threadId: parentThreadId,
@@ -828,6 +833,15 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
           expandAssistantCitationsForProvider(reply),
         );
 
+        const gone = { ...read, itemId: TurnItemId.make(`${replyId}-gone`) };
+        const continued = yield* service.readThread(makeScope(), { ...gone, textOffset: 1 });
+        expect(continued.items).toEqual([]);
+        const mistyped = yield* service.readThread(makeScope(), gone).pipe(Effect.flip);
+        expect(mistyped).toMatchObject({
+          code: "invalid_request",
+          message: expect.stringContaining("no item with that itemId"),
+        });
+
         const webhookTool = yield* service.readThread(makeScope(), {
           threadId: parentThreadId,
           view: "activity",
@@ -844,6 +858,97 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
         expect(webhookToolText).not.toContain('\n  "');
         expect(webhookTool.recentRuns).toEqual([]);
         expect(webhookTool.earlierPosition).toBeUndefined();
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("no client can read a secret, approval or instruction out of a thread read", () =>
+    Effect.gen(function* () {
+      const shell = makeShell({ threadId: parentThreadId, title: "Parent" });
+      const projection = makeProjection(shell, {
+        runs: [makeRun({ id: activeRunId, ordinal: 1, status: "running" })],
+      });
+      const message = makeTimelineRow({
+        position: 0,
+        visibility: "local",
+        sourceThreadId: parentThreadId,
+        sourceItemId: TurnItemId.make("message"),
+        runId: activeRunId,
+        title: null,
+        content: { messageId: MessageId.make("message"), text: "Ship it after the review." },
+      });
+      const approval = {
+        ...message.item,
+        id: TurnItemId.make("approval"),
+        type: "approval_request",
+        requestId: RuntimeRequestId.make("approval"),
+        requestKind: "command",
+        title: "LEAK-title",
+        prompt: "Run `deploy --token LEAK-prompt`?",
+        reason: "LEAK-reason",
+      } as unknown as OrchestrationV2TurnItem;
+      const call = (position: number, toolName: string, toolInput: unknown, toolOutput: unknown) =>
+        makeDynamicToolTimelineRow({
+          position,
+          sourceThreadId: parentThreadId,
+          sourceItemId: TurnItemId.make(`call-${position}`),
+          runId: activeRunId,
+          toolName,
+          toolInput,
+          toolOutput,
+        });
+      const rows = [
+        message,
+        { ...message, position: 1, sourceItemId: approval.id, item: approval },
+        call(2, "mcp__t3-code__request_secret", { value: "LEAK-value" }, { file: "/LEAK-file" }),
+        call(3, "mcp__t3-code__t3_pending_request", { answers: { q: "LEAK-answer" } }, null),
+        // A captain that read a thread, read by another: the quote is one level down.
+        call(
+          4,
+          "mcp__t3-code__t3_thread_read",
+          { threadId: "other" },
+          {
+            items: [{ itemId: "a", type: "approval_request", text: "LEAK-nested" }],
+          },
+        ),
+        call(5, "Read", { path: "notes.md" }, { text: "Plain notes." }),
+      ];
+      const layer = layerService({
+        getTimelinePage: () =>
+          Effect.succeed({
+            items: rows,
+            totalItems: rows.length,
+            hasMore: false,
+            hasEarlier: false,
+          }),
+        getThreadRecords: () => Effect.succeed(projection),
+        getProjectThreadRecords: () => Effect.succeed(projection),
+        getRunCount: () => Effect.succeed(1),
+        getThreadShell: () => Effect.succeed(shell),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        // The second page size cuts every call's JSON short.
+        for (const maxCharsPerItem of [2_000, 70]) {
+          const read = yield* service.readThread(makeScope(), {
+            threadId: parentThreadId,
+            view: "activity",
+            maxCharsPerItem,
+          });
+          const output = {
+            content: [{ type: "text", text: JSON.stringify(read) }],
+            structuredContent: read,
+          };
+          // The agent itself still reads all of it.
+          expect(JSON.stringify(output)).toContain("LEAK");
+          const { item } = call(9, "mcp__t3-code__t3_thread_read", {}, output);
+          for (const project of [projectTurnItemForWire, projectTurnItemForDetail]) {
+            expect(JSON.stringify(project(item))).not.toContain("LEAK");
+          }
+          const detail = JSON.stringify(projectTurnItemForDetail(item));
+          expect(detail).toContain("Ship it after the review.");
+          expect(detail).toContain("notes.md");
+        }
       }).pipe(Effect.provide(layer));
     }),
   );

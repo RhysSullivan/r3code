@@ -29,6 +29,36 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
     },
   );
 
+  it.effect("tells a message that starts before the continuation what the restart cut off", () => {
+    const t1 = Thread.ref("restart-overtaken");
+    return autoContinueStory(
+      Story.runningTurn(t1, "refactor parser"),
+      // A worker's report is delivered at startup, and its turn takes the place of the continuation.
+      Story.reconcile("startup", { beforeEffects: Thread.send(t1, "the review is done") }),
+      Story.turnStarts(
+        t1,
+        /^T3 Code restarted\. [^]*Check what is still needed[^]*the review is done$/,
+      ),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.runs(t1, ["cancelled", "completed"]),
+
+      Story.when(Thread.send(t1, "thanks")),
+      Story.turnStarts(t1, "thanks"),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.runs(t1, ["cancelled", "completed", "completed"]),
+    );
+  });
+
+  it.effect("does not mention a cut turn while continuation is disabled", () => {
+    const t1 = Thread.ref("restart-overtaken-disabled");
+    return noContinueStory(
+      Story.runningTurn(t1, "refactor parser"),
+      Story.reconcile("startup", { beforeEffects: Thread.send(t1, "do something else") }),
+      Story.turnStarts(t1, "do something else"),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.runs(t1, ["cancelled", "completed"]),
+    );
+  });
   it.effect.each([true, false])(
     "retains restart reminders when the interrupted request was kept=%s",
     (kept) => {
@@ -198,28 +228,133 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
     },
   );
 
-  it.effect(
-    "continues a cut run ahead of queued follow-ups, leaving queued follow-ups held",
-    () => {
-      const t1 = Thread.ref("restart-queued");
-      return autoContinueStory(
-        Story.runningTurn(t1, "first task"),
-        Story.when(Thread.queue(t1, "queued follow-up")),
-        Story.runs(t1, ["running", "queued"]),
+  // regression: a message queued right before an update never reached its agent
+  it.effect("sends queued messages in order once the continuation has completed", () => {
+    const t1 = Thread.ref("restart-queued");
+    return autoContinueStory(
+      Story.runningTurn(t1, "first task"),
+      Story.when(Thread.queue(t1, "second")),
+      Story.when(Thread.queue(t1, "third")),
+      Story.reconcile("startup"),
+      Story.turnStarts(t1, /^T3 Code restarted\./),
+      Story.projection(t1, (p) => {
+        assert.isTrue(p.runs.every((run) => run.queueHeld !== true));
+      }),
+      // Another restart right after changes nothing.
+      Story.advance("1 second"),
+      Story.reconcile("startup"),
+      Story.turnStarts(t1, /^T3 Code restarted\./),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, "second"),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, "third"),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.runs(t1, ["cancelled", "cancelled", "completed", "completed", "completed"]),
+    );
+  });
 
-        // Restart cancels run 1 and runs continuation FIRST while keeping the queued follow-up held.
-        Story.reconcile("startup"),
-        Story.turnStarts(t1),
-        Story.emit(Provider.turnCompleted(t1)),
+  it.effect("sends a queued message although no turn continues", () => {
+    const t1 = Thread.ref("restart-queued-alone");
+    return autoContinueStory(
+      Story.runningTurn(t1, "first task"),
+      Story.when(Thread.queue(t1, "second")),
+      // Three losses are the limit; after the next one nothing continues the first task.
+      Story.reconcile("startup"),
+      Story.turnStarts(t1),
+      Story.advance("1 second"),
+      Story.reconcile("startup"),
+      Story.turnStarts(t1),
+      Story.advance("1 second"),
+      Story.reconcile("startup"),
+      Story.turnStarts(t1),
+      Story.advance("1 second"),
+      Story.reconcile("startup"),
+      Story.turnStarts(t1, /second$/),
+      Story.emit(Provider.turnCompleted(t1)),
+    );
+  });
 
-        Story.projection(t1, (p) => {
-          const queued = p.runs.find((r) => r.status === "queued");
-          assert.isDefined(queued);
-          assert.isTrue(queued.queueHeld);
-        }),
-      );
-    },
-  );
+  it.effect("sends a message whose turn had not reached the provider", () => {
+    const t1 = Thread.ref("restart-starting");
+    return autoContinueStory(
+      Story.runningTurn(t1, "first task"),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.when(Thread.send(t1, "second")),
+      Story.call(Provider.startTurn, { threadId: t1, text: "second" }),
+      Story.reconcile("startup", { abortInFlightCalls: true }),
+      Story.turnStarts(t1, /^second/),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.runs(t1, ["completed", "completed"]),
+    );
+  });
+
+  it.effect("sends a steer the agent had not confirmed after the continuation, saying so", () => {
+    const t1 = Thread.ref("restart-steered");
+    return autoContinueStory(
+      Story.runningTurn(t1, "first task"),
+      Story.when(Thread.steer(t1, "also this")),
+      Story.call(Provider.steerTurn, { threadId: t1 }),
+      Story.succeed(Provider.steerTurn),
+      Story.emit(Provider.noWait(Provider.steerUpdated(t1, { status: "pending" }))),
+      Story.reconcile("startup"),
+      Story.turnStarts(t1, /^T3 Code restarted\./),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, /^also this\n[^]*you may already have it/),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.runs(t1, ["cancelled", "completed", "completed"]),
+    );
+  });
+
+  it.effect("never sends a queued message that was removed, before or after the restart", () => {
+    const t1 = Thread.ref("restart-removed");
+    return autoContinueStory(
+      Story.runningTurn(t1, "first task"),
+      Story.when(Thread.queue(t1, "second")),
+      Story.when(Thread.queue(t1, "third")),
+      Story.when(Thread.cancelQueued(t1)),
+      Story.reconcile("startup"),
+      Story.turnStarts(t1, /^T3 Code restarted\./),
+      Story.when(Thread.cancelQueued(t1)),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.reconcile("startup"),
+      Story.runs(t1, ["cancelled", "cancelled", "cancelled", "completed"]),
+    );
+  });
+
+  it.effect("keeps a queue the user stopped, and one a day old, for them to send", () => {
+    const stopped = Thread.ref("restart-stopped-queue");
+    const old = Thread.ref("restart-old-queue");
+    const held = (p: {
+      readonly runs: ReadonlyArray<{ readonly queueHeld?: boolean | undefined }>;
+    }) => assert.equal(p.runs.filter((run) => run.queueHeld === true).length, 1);
+    return autoContinueStory(
+      Story.runningTurn(stopped, "first task"),
+      Story.when(Thread.queue(stopped, "second")),
+      Story.when(Thread.stop(stopped)),
+      Story.call(Provider.interruptTurn, { threadId: stopped }),
+      Story.reconcile("startup", { abortInFlightCalls: true }),
+      Story.projection(stopped, held),
+
+      Story.runningTurn(old, "first task"),
+      Story.when(Thread.queue(old, "second")),
+      Story.advance("25 hours"),
+      Story.reconcile("startup"),
+      Story.turnStarts(old, /^T3 Code restarted\./),
+      Story.projection(old, held),
+    );
+  });
+
+  it.effect("holds queued messages when threads do not continue after a restart", () => {
+    const t1 = Thread.ref("restart-queued-disabled");
+    return noContinueStory(
+      Story.runningTurn(t1, "first task"),
+      Story.when(Thread.queue(t1, "second")),
+      Story.reconcile("startup"),
+      Story.projection(t1, (p) => {
+        assert.isTrue(p.runs.find((run) => run.status === "queued")?.queueHeld);
+      }),
+    );
+  });
 
   it.effect.each([
     { sentBy: "the user", options: {} },
@@ -247,7 +382,7 @@ describe("Spec: Server Restart Continuation & Recovery", () => {
         compaction,
         Story.projection(thread, (p) => {
           assert.lengthOf(
-            p.runs.filter((run) => run.status === "queued" && run.queueHeld),
+            p.runs.filter((run) => run.status === "queued"),
             2,
           );
         }),

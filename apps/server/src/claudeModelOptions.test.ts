@@ -31,6 +31,15 @@ describe("compileClaudeModelSelection", () => {
     });
   });
 
+  it("runs Opus at high when the selection names no effort", () => {
+    for (const model of ["claude-opus-5-6", "claude-opus-5-5"]) {
+      expect(compileClaudeModelSelection(selection(model, [])).effort).toBe("high");
+      expect(
+        compileClaudeModelSelection(selection(model, [{ id: "effort", value: "medium" }])).effort,
+      ).toBe("medium");
+    }
+  });
+
   it("runs Ultracode at the chosen effort and reads the old Ultracode effort as xhigh", () => {
     expect(
       compileClaudeModelSelection(

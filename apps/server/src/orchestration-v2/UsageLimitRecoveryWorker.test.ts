@@ -30,6 +30,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ClaudeProviderCapabilities } from "./Adapters/ClaudeAdapter.ts";
+import * as DelegateLaunches from "./DelegateLaunches.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -206,6 +207,14 @@ describe("limitRecoveryCommand arming", () => {
     assert.isNull(limitRecoveryCommand(thread, true, nowMs, true));
   });
 
+  it("resumes a captain or main chat after its limit even with the setting off", () => {
+    const thread = failedThread(HOUR_MS, -HOUR_MS);
+    assert.isNull(limitRecoveryCommand(thread, false, nowMs));
+    const arm = limitRecoveryCommand({ ...thread, alwaysResumes: true }, false, nowMs);
+    assert(arm?.type === "thread.metadata.update");
+    assert.isTrue(arm.limitRecovery?.autoResume);
+  });
+
   it("still arms a failure whose reset only just passed", () => {
     const thread = failedThread(6 * HOUR_MS, HOUR_MS);
     const arm = limitRecoveryCommand(thread, true, nowMs);
@@ -267,7 +276,13 @@ describe("limitRecoveryCommand arming", () => {
               }),
             ),
           ),
-        ).pipe(Layer.provideMerge(base));
+        ).pipe(
+          Layer.provideMerge(base),
+          // Without a gateway, the reset that an error names holds as long as it says.
+          Layer.provide(
+            Layer.succeed(DelegateLaunches.UnconfirmedLimitWait, Number.POSITIVE_INFINITY),
+          ),
+        );
 
         yield* Effect.gen(function* () {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
@@ -603,7 +618,7 @@ describe("limitRecoveryCommand arming", () => {
               parentThreadId,
             )).subagents.find((item) => item.id !== task.id)!;
             yield* worker.runOnce({
-              launchSlot: { capacity: 1, release: Effect.void },
+              launchSlot: { capacity: 1, accountCapacity: 1, release: Effect.void },
             });
             const blocked = yield* orchestrator.getThreadProjection(sibling.childThreadId!);
             if (successfulRetry) {
@@ -636,7 +651,11 @@ describe("limitRecoveryCommand arming", () => {
             const parked = yield* Deferred.make<void>();
             const start = yield* worker
               .runOnce({
-                launchSlot: { capacity: 1, release: Deferred.succeed(parked, undefined) },
+                launchSlot: {
+                  capacity: 1,
+                  accountCapacity: 1,
+                  release: Deferred.succeed(parked, undefined),
+                },
               })
               .pipe(Effect.forkScoped);
             yield* Deferred.await(parked);

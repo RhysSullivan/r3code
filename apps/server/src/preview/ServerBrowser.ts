@@ -13,7 +13,6 @@ import {
   isBuiltInBrowserProfileId,
   resolveBrowserProfiles,
 } from "@t3tools/contracts/browserProfile";
-import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
 import {
   DEFAULT_BROWSER_RECORDING_FRAME_RATE,
   FILL_PREVIEW_VIEWPORT,
@@ -57,6 +56,7 @@ import {
   type PreviewAutomationTypeInput,
   type PreviewAutomationUploadInput,
   type PreviewAutomationWaitForInput,
+  PREVIEW_RECORDING_MAX_BYTES,
 } from "@t3tools/contracts/previewAutomation";
 import { AgentScope, agentScopeLauncherScript } from "@t3tools/shared/AgentScope";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
@@ -92,7 +92,8 @@ import type {
   Page,
 } from "playwright-core";
 
-import { PENDING_ATTACHMENT_THREAD_SEGMENT } from "../attachmentStore.ts";
+import { withRoomForCopy } from "../assets/AttachmentUpload.ts";
+import { attachmentFolderFor, PENDING_ATTACHMENT_THREAD_SEGMENT } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { resolveRootCliCommand } from "../cli/invocation.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -2060,6 +2061,9 @@ const make = Effect.gen(function* () {
   };
 
   const ensureTab = (snapshot: PreviewSessionSnapshot): Promise<ServerTab> => {
+    // UserHeldTabs shows these. Nothing here, agents' tools and recordings included, may know them.
+    if (snapshot.userHold !== undefined)
+      return Promise.reject(new ServerBrowserTabNotFoundError(snapshot));
     const key = tabKey(snapshot.threadId, snapshot.tabId);
     const pending = pendingTabs.get(key);
     if (pending?.promise) return pending.promise;
@@ -2901,10 +2905,10 @@ const make = Effect.gen(function* () {
           screencastStopped,
         )) ?? { mimeType: null, count: 0, bytes: 0 };
         // Checked before the transfer so an oversized video never lands in this process.
-        if (bytes > PROVIDER_SEND_TURN_MAX_FILE_BYTES) {
+        if (bytes > PREVIEW_RECORDING_MAX_BYTES) {
           throw new ServerBrowserPage.ServerBrowserOperationError({
             tag: "PreviewAutomationRecordingTooLargeError",
-            message: "The recording is larger than the attachment limit.",
+            message: "The recording is larger than the recording limit.",
           });
         }
         if (!mimeType || bytes === 0) {
@@ -2917,9 +2921,10 @@ const make = Effect.gen(function* () {
         }
         const extension = mimeType.startsWith("video/mp4") ? "mp4" : "webm";
         const pendingId = `${PENDING_ATTACHMENT_THREAD_SEGMENT}-${NodeCrypto.randomUUID()}-${extension}`;
-        const path = NodePath.join(config.attachmentsDir, `${pendingId}.${extension}`);
-        await NodeFSP.mkdir(config.attachmentsDir, { recursive: true });
-        if (bytes >= RECORDING_BINARY_EXPORT_MIN_BYTES) {
+        const folder = attachmentFolderFor(config.attachmentsDir, bytes);
+        const path = NodePath.join(folder, `${pendingId}.${extension}`);
+        await NodeFSP.mkdir(folder, { recursive: true });
+        const saveDownload = async () => {
           const stagedPath = `${path}.partial`;
           try {
             const [download] = await Promise.all([
@@ -2938,6 +2943,19 @@ const make = Effect.gen(function* () {
           } finally {
             await NodeFSP.rm(stagedPath, { force: true }).catch(Function.constVoid);
           }
+        };
+        if (folder !== config.attachmentsDir) {
+          const saved = await runPromise(
+            withRoomForCopy(config.attachmentsDir, pendingId, bytes, Effect.promise(saveDownload)),
+          );
+          if (Option.isNone(saved)) {
+            throw new ServerBrowserPage.ServerBrowserOperationError({
+              tag: "PreviewAutomationExecutionError",
+              message: "There is not enough disk space for the recording.",
+            });
+          }
+        } else if (bytes >= RECORDING_BINARY_EXPORT_MIN_BYTES) {
+          await saveDownload();
         } else {
           const chunks: Array<Buffer> = [];
           for (let index = 0; index < count; index += 1) {

@@ -1,7 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date, effecttsgo/global-timers -- Playwright callbacks run outside the Effect runtime.
 
-import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
 import type { BrowserRecordingFrameRate } from "@t3tools/contracts/preview";
+import { PREVIEW_RECORDING_MAX_BYTES } from "@t3tools/contracts/previewAutomation";
 import type {
   PreviewAutomationClickInput,
   PreviewAutomationConsoleEntry,
@@ -1905,6 +1905,6 @@ export const recordingEncoderScript = (frameRate: BrowserRecordingFrameRate) =>
     JSON.stringify({
       frameRate,
       glideMs: RECORDING_CURSOR_GLIDE_MS,
-      maxBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES,
+      maxBytes: PREVIEW_RECORDING_MAX_BYTES,
     }),
   );

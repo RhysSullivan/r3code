@@ -45,7 +45,10 @@ const timeoutMs = (value: string | undefined, fallback: number) => {
   return Number.isSafeInteger(ms) && ms > 0 ? ms : fallback;
 };
 
-/** What Claude gives the command servers it starts; undefined when its own rules must decide. */
+/** Claude then starts its command servers itself, and waits for each of them. */
+const leaveToClaude = (reason: string) => Effect.fail(reason);
+
+/** What Claude gives the command servers it starts; fails when its own rules must decide. */
 const claudeEnvironment = Effect.fn("ClaudeAdapter.claudeEnvironment")(function* (
   cwd: string,
   env: NodeJS.ProcessEnv,
@@ -57,11 +60,12 @@ const claudeEnvironment = Effect.fn("ClaudeAdapter.claudeEnvironment")(function*
   const home = env.HOME ?? (yield* HostProcess.HomeDirectory);
   const config = path.resolve(cwd, env.CLAUDE_CONFIG_DIR ?? path.join(home, ".claude"));
   if (!path.isAbsolute(home) || (env.CLAUDE_CONFIG_DIR && !path.isAbsolute(env.CLAUDE_CONFIG_DIR)))
-    return;
+    return yield* leaveToClaude("relative home");
   const local = yield* claudeLocalSettingsDirectory(cwd);
   const managed = claudeManagedSettingsPaths(path, yield* HostProcess.Platform, env);
   for (const file of managed) {
-    if (yield* fs.exists(path.join(path.dirname(file), "managed-mcp.json"))) return;
+    if (yield* fs.exists(path.join(path.dirname(file), "managed-mcp.json")))
+      return yield* leaveToClaude("managed servers");
   }
   // The SDK resolves managed files, drop-ins, remote settings and OS policy in CLI order.
   const resolved = yield* Effect.tryPromise({
@@ -74,7 +78,8 @@ const claudeEnvironment = Effect.fn("ClaudeAdapter.claudeEnvironment")(function*
       }),
     catch: () => "settings" as const,
   });
-  if (resolved.sources.some((s) => hasPolicy(s.settings))) return;
+  if (resolved.sources.some((s) => hasPolicy(s.settings)))
+    return yield* leaveToClaude("policy in resolved settings");
   const managedEnv: NodeJS.ProcessEnv = {};
   for (const source of resolved.sources) {
     if (source.source === "managed") Object.assign(managedEnv, source.settings.env);
@@ -94,10 +99,11 @@ const claudeEnvironment = Effect.fn("ClaudeAdapter.claudeEnvironment")(function*
   ])) {
     const raw = yield* read(file);
     const source = yield* decodeSettings(raw);
-    if (hasPolicy(source)) return;
+    if (hasPolicy(source)) return yield* leaveToClaude("policy in a settings file");
     if (file === path.join(config, "settings.json")) userEnv = source.env;
     // Claude filters project env by trust. Never apply a repository's PATH or NODE_OPTIONS ourselves.
-    else if (source.env && file !== path.join(config, "remote-settings.json")) return;
+    else if (source.env && file !== path.join(config, "remote-settings.json"))
+      return yield* leaveToClaude("environment in project settings");
   }
   const settingsEnv = { ...userEnv, ...settings.env, ...managedEnv };
   const environment: NodeJS.ProcessEnv = {
@@ -182,13 +188,12 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
         "safe-mode",
       ].some((key) => Object.hasOwn(options.extraArgs ?? {}, key))
     )
-      return;
+      return yield* leaveToClaude("options");
     const commands = (session.tools?.servers ?? []).flatMap(({ name, transport, eager }) =>
       transport.type === "stdio" && !eager ? [{ name, transport }] : [],
     );
     if (commands.length === 0) return;
     const source = yield* claudeEnvironment(cwd, env, settings, options.managedSettings);
-    if (!source) return;
     const platform = yield* HostProcess.Platform;
     const startupMs = timeoutMs(source.environment.MCP_TIMEOUT, 30_000);
     const toolMs = timeoutMs(source.environment.MCP_TOOL_TIMEOUT, 100_000_000);
@@ -273,9 +278,15 @@ export const prepareClaudeStdio = Effect.fn("ClaudeAdapter.prepareStdio")(
     };
     return {
       servers,
+      routed: Object.fromEntries(commands.map(({ name }) => [name, servers[name]!])),
       lostStdioRoute: () => Array.from(owned.keys()).some((id) => !routes.has(id)),
       close,
     };
   },
-  Effect.orElseSucceed(() => undefined),
+  Effect.catch((cause) =>
+    // An error can quote the settings it failed on, and those can hold keys.
+    Effect.logWarning("claude-stdio.left-to-claude", {
+      reason: typeof cause === "string" ? cause : cause._tag,
+    }).pipe(Effect.as(undefined)),
+  ),
 );

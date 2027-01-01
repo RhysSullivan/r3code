@@ -707,9 +707,9 @@ describe("orchestrator MCP toolkit", () => {
         expect(read.isError).not.toBe(true);
         expect(transferReads.length).toBeGreaterThan(0);
         const firstPage = yield* decodeThreadRead(read.structuredContent);
-        const finalItem = firstPage.items.find((item) => item.text === result.slice(0, 500));
+        const finalItem = firstPage.items.find((item) => item.text === result.slice(0, 8_000));
         expect(finalItem).toBeDefined();
-        if (result.length > 500) {
+        if (result.length > 8_000) {
           yield* invoke("t3_thread_read", {
             threadId: delegated.childThreadId,
             itemId: finalItem!.itemId,

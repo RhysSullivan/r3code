@@ -1,8 +1,9 @@
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2LinkedSender } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { PeerLinkError } from "@t3tools/contracts/peerLink";
 import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -11,6 +12,8 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as Struct from "effect/Struct";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
@@ -22,9 +25,24 @@ import * as PeerLinks from "./PeerLinks.ts";
 
 /** The only MCP protocol version a T3 Code `/mcp` registers. */
 const PROTOCOL_VERSION = "2025-06-18";
+/** A follower hears progress every 25 seconds. Allow two missed notifications. */
+const FOLLOW_SILENCE_TIMEOUT = "75 seconds";
+/** How often one link's signs of life are saved at most, however many waits are open there. */
+const ALIVE_RECORD_INTERVAL = 60_000;
 
 /** A title can be any length; the header carrying it stays well under HTTP header limits. */
 const SENDER_TITLE_MAX_LENGTH = 200;
+
+const threadHeader = (thread: OrchestrationV2LinkedSender) =>
+  [
+    thread.environmentId,
+    thread.threadId,
+    // Whole code points, so a cut never leaves half an emoji for encodeURIComponent.
+    Array.from(thread.title).slice(0, SENDER_TITLE_MAX_LENGTH).join(""),
+  ]
+    // encodeURIComponent throws on an unpaired surrogate, which a title can hold.
+    .map((part) => encodeURIComponent(part.toWellFormed()))
+    .join("/");
 
 /** The limits a call carries to the peer: the calling agent's modes here. */
 export interface PeerCallLimits {
@@ -49,6 +67,10 @@ export class PeerMcpClient extends Context.Service<
       readonly questionCursor?: string | undefined;
       /** The thread here the call is made for, sent as `T3-Sender-Thread`. */
       readonly sender?: OrchestrationV2LinkedSender;
+      /** The thread there that `sender` works for, sent as `T3-Works-For`. */
+      readonly worksFor?: ThreadId | undefined;
+      /** The chat `sender` belongs to, sent as `T3-Listed-Chat`. */
+      readonly listedChat?: OrchestrationV2LinkedSender | undefined;
       readonly success: S;
     }) => Effect.Effect<S["Type"], OrchestratorMcpFailure>;
   }
@@ -77,7 +99,9 @@ const ToolCallResponse = Schema.Struct({
 const decodeToolCallResponse = Schema.decodeUnknownEffect(Schema.fromJsonString(ToolCallResponse));
 const decodeFailure = Schema.decodeUnknownOption(
   Schema.fromJsonString(
-    Schema.Struct({ code: OrchestratorMcpFailure.fields.code, message: Schema.String }),
+    Schema.Struct(
+      Struct.pick(OrchestratorMcpFailure.fields, ["code", "message", "alreadyArrived"]),
+    ),
   ),
 );
 
@@ -160,6 +184,20 @@ export class PeerTransportFailure extends OrchestratorMcpFailure.extend<PeerTran
 }
 export const isPeerTransportFailure = Schema.is(PeerTransportFailure);
 
+/**
+ * Whether a failed call surely did nothing there: it never left, or was refused with a reason.
+ * Any other answer, or none, leaves open whether the tool ran.
+ */
+export const didNotRunThere = (failure: OrchestratorMcpFailure) =>
+  isPeerTransportFailure(failure)
+    ? failure.loss.kind === "unreachable" ||
+      failure.loss.kind === "sessionNotStarted" ||
+      (failure.loss.kind === "gateway" && !failure.loss.toolRequestSent)
+    : failure.code !== "orchestration_error" || failure === linkedEnvironmentsOffThere;
+
+/** JSON-RPC's code for a server that broke while it handled a request. */
+const INTERNAL_ERROR = -32603;
+
 /** The handshake's own transport failure, kept apart from one after the tool request left. */
 class PeerSessionNotStarted extends Schema.TaggedError<PeerSessionNotStarted>()(
   "PeerSessionNotStarted",
@@ -199,10 +237,13 @@ const linkedEnvironmentsOffThere = ToolFailures.orchestrationFailure(
   "The linked environment has linked environments turned off, by its organization's policy or, on an older version, in its Settings → Labs.",
 );
 
-/** The body of an MCP response: JSON, or a single server-sent event carrying JSON. */
+/** The answer follows any progress notifications on the same SSE stream. */
 const responseJson = (contentType: string | undefined, text: string) =>
   contentType?.includes("text/event-stream") === true
     ? text
+        .trimEnd()
+        .split(/\r?\n\r?\n/)
+        .at(-1)!
         .split("\n")
         .filter((line) => line.startsWith("data:"))
         .map((line) => line.slice("data:".length).trim())
@@ -216,6 +257,22 @@ const make = Effect.gen(function* () {
   // One MCP session per peer and address, reused across calls. The peer keeps
   // sessions in memory, so a restart there answers 404 and we start a new one.
   const sessions = yield* Ref.make<ReadonlyMap<string, string>>(new Map());
+
+  // A quiet wait ends only after minutes, so its signs of life count as contact too.
+  const aliveAt = yield* Ref.make<ReadonlyMap<EnvironmentId, number>>(new Map());
+  const recordAlive = (environmentId: EnvironmentId) =>
+    Clock.currentTimeMillis.pipe(
+      Effect.flatMap((now) =>
+        Ref.modify(aliveAt, (current) =>
+          now - (current.get(environmentId) ?? -Infinity) < ALIVE_RECORD_INTERVAL
+            ? [false, current]
+            : [true, new Map(current).set(environmentId, now)],
+        ),
+      ),
+      Effect.flatMap((due) =>
+        due ? links.recordOutcome(environmentId, { error: null }) : Effect.void,
+      ),
+    );
 
   const post = (url: string, token: string, body: unknown, headers: Record<string, string>) =>
     httpClient.execute(
@@ -319,15 +376,10 @@ const make = Effect.gen(function* () {
         input.sender === undefined
           ? {}
           : {
-              [McpInvocationContext.SENDER_THREAD_HEADER]: [
-                input.sender.environmentId,
-                input.sender.threadId,
-                // Whole code points, so a cut never leaves half an emoji for encodeURIComponent.
-                Array.from(input.sender.title).slice(0, SENDER_TITLE_MAX_LENGTH).join(""),
-              ]
-                // encodeURIComponent throws on an unpaired surrogate, which a title can hold.
-                .map((part) => encodeURIComponent(part.toWellFormed()))
-                .join("/"),
+              [McpInvocationContext.SENDER_THREAD_HEADER]: threadHeader(input.sender),
+              ...(input.listedChat === undefined
+                ? {}
+                : { [McpInvocationContext.LISTED_CHAT_HEADER]: threadHeader(input.listedChat) }),
             };
       // The peer keeps the name this environment paired with; this one follows a rename.
       const labelHeader = {
@@ -336,6 +388,9 @@ const make = Effect.gen(function* () {
         ),
       };
       const sessionKey = `${input.environmentId} ${resolved.url}`;
+      const following = input.questionCursor !== undefined;
+      // Bound silence both before the first progress event and between subsequent ones.
+      const lost = () => PeerTransportFailure.from({ kind: "replyLost" });
       const callOnce = (sessionId: string) =>
         post(
           resolved.url,
@@ -344,11 +399,22 @@ const make = Effect.gen(function* () {
             jsonrpc: "2.0",
             id: 1,
             method: "tools/call",
-            params: { name: input.tool, arguments: input.arguments },
+            params: {
+              name: input.tool,
+              arguments: input.arguments,
+              ...(following ? { _meta: { progressToken: input.arguments.threadId } } : {}),
+            },
           },
           {
             ...callHeaders,
             ...senderHeader,
+            ...(input.worksFor === undefined
+              ? {}
+              : {
+                  [McpInvocationContext.WORKS_FOR_HEADER]: encodeURIComponent(
+                    input.worksFor.toWellFormed(),
+                  ),
+                }),
             ...(input.questionCursor === undefined
               ? {}
               : { [McpInvocationContext.QUESTION_CURSOR_HEADER]: input.questionCursor }),
@@ -356,6 +422,15 @@ const make = Effect.gen(function* () {
             "mcp-session-id": sessionId,
             "mcp-protocol-version": PROTOCOL_VERSION,
           },
+        ).pipe((request) =>
+          following
+            ? request.pipe(
+                Effect.timeoutOrElse({
+                  duration: FOLLOW_SILENCE_TIMEOUT,
+                  orElse: () => Effect.fail(lost()),
+                }),
+              )
+            : request,
         );
       const existing = (yield* Ref.get(sessions)).get(sessionKey);
       const sessionId = existing ?? (yield* openSession(resolved, callHeaders));
@@ -387,8 +462,19 @@ const make = Effect.gen(function* () {
         );
       }
       yield* recordLinkExpiry(resolved.link, response.headers);
+      const textBody = following
+        ? yield* response.stream.pipe(
+            Stream.timeoutOrElse({
+              duration: FOLLOW_SILENCE_TIMEOUT,
+              orElse: () => Stream.fail(lost()),
+            }),
+            Stream.tap(() => recordAlive(input.environmentId)),
+            Stream.decodeText,
+            Stream.mkString,
+          )
+        : yield* response.text;
       const body = yield* decodeToolCallResponse(
-        responseJson(response.headers["content-type"], yield* response.text),
+        responseJson(response.headers["content-type"], textBody),
       ).pipe(
         Effect.mapError(() =>
           ToolFailures.orchestrationFailure(
@@ -398,11 +484,20 @@ const make = Effect.gen(function* () {
         ),
       );
       if (body.error !== undefined) {
+        const lacksTool = body.error.message === `Tool '${input.tool}' not found`;
         return Result.fail(
-          new OrchestratorMcpFailure({ code: "invalid_request", message: body.error.message }),
+          new OrchestratorMcpFailure({
+            // One that broke may have run part of the call; the others refused it.
+            code: body.error.code === INTERNAL_ERROR ? "orchestration_error" : "invalid_request",
+            message: lacksTool
+              ? `${resolved.link.label} runs a version of T3 Code that cannot do this over a link (\`${input.tool}\`). Nothing happened there. Update T3 Code on ${resolved.link.label} and try again.`
+              : body.error.message,
+          }),
         );
       }
       if (body.result === undefined) {
+        // The connection ended after a sign of life and before the answer.
+        if (following) return yield* lost();
         return yield* ToolFailures.orchestrationFailure(
           "peer_response",
           "The linked environment returned no result.",
@@ -414,13 +509,7 @@ const make = Effect.gen(function* () {
         const refused = decodeFailure(text);
         return Result.fail(
           refused._tag === "Some"
-            ? ToolFailures.atStage(
-                new OrchestratorMcpFailure({
-                  code: refused.value.code,
-                  message: refused.value.message,
-                }),
-                "peer_refusal",
-              )
+            ? ToolFailures.atStage(new OrchestratorMcpFailure(refused.value), "peer_refusal")
             : ToolFailures.orchestrationFailure(
                 "peer_refusal",
                 text || "The linked environment refused the call.",
@@ -443,6 +532,7 @@ const make = Effect.gen(function* () {
         Effect.tapError((error) =>
           // Listing checks again whether the peer answers, so a stored
           // "did not answer" would only outlast the peer waking up.
+          isPeerTransportFailure(error) ||
           error._tag === "HttpClientError" ||
           error._tag === "PeerSessionNotStarted" ||
           error._tag === "PeerGatewayError" ||

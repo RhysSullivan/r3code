@@ -1458,7 +1458,12 @@ it.live("selects every tracked repository up to eight and none beyond", () =>
 
       state.trackedFolders = tracked(...folders, plain);
       assert.lengthOf((yield* taskFolders.plan({ projectId }))!.repositories, 0);
-      assert.lengthOf((yield* taskFolders.plan({ projectId, uncapped: true }))!.repositories, 9);
+      assert.include(
+        (yield* taskFolders
+          .plan({ projectId })
+          .pipe(Effect.flatMap(TaskFolders.requireSomeRepository), Effect.flip)).detail,
+        "Name the ones this work changes in `repositories`",
+      );
       const chosen = yield* taskFolders.plan({
         projectId,
         repositories: [{ path: folders[8]! }, { path: `${folders[8]!}${path.sep}` }],

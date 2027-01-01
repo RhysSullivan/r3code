@@ -1,10 +1,8 @@
 import * as Context from "effect/Context";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Match from "effect/Match";
 import * as Option from "effect/Option";
-import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -69,7 +67,7 @@ const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1_000_000;
 const OUTPUT_TRUNCATED_MARKER = "\n\n[truncated]";
 const VCS_PROCESS_CONCURRENCY = 8;
-// Forge CLIs can take seconds per call; cap them together so git, checkpoints included, keeps slots.
+// Forge CLIs can take seconds per call; cap them together so git keeps slots.
 const NON_GIT_PROCESS_CONCURRENCY = VCS_PROCESS_CONCURRENCY / 2;
 
 /**
@@ -85,16 +83,9 @@ export const BackgroundGitWork = Context.Reference<boolean>("t3/vcs/BackgroundGi
   defaultValue: () => false,
 });
 
-/** CheckpointStore admits one preparation at a time and its Git commands run serially. */
-export const CheckpointPreparation = Context.Reference<boolean>("t3/vcs/CheckpointPreparation", {
-  defaultValue: () => false,
-});
-
 /** Shown to users when a Git command fails because another process holds the index lock. */
 export const GIT_INDEX_LOCKED_DETAIL =
   "Git's index is locked. Wait for other Git operations to finish, then try again.";
-
-export const CHECKPOINT_CAPTURE_OPERATION = "GitVcsDriver.checkpoints.captureCheckpoint";
 
 export const WORKSPACE_GIT_HARDENED_CONFIG_ARGS = [
   "-c",
@@ -105,15 +96,6 @@ export const WORKSPACE_GIT_HARDENED_CONFIG_ARGS = [
 
 // Caller operations are diagnostic strings; only known labels may become metric attributes.
 const gitMetricOperations = new Set([
-  CHECKPOINT_CAPTURE_OPERATION,
-  "GitVcsDriver.checkpoints.deleteCheckpointRefs",
-  "GitVcsDriver.checkpoints.diffCheckpoints",
-  "GitVcsDriver.checkpoints.hasHeadCommit",
-  "GitVcsDriver.checkpoints.listAuthoredPaths",
-  "GitVcsDriver.checkpoints.resolveCheckpointCommit",
-  "GitVcsDriver.checkpoints.resolveGitCommonDir",
-  "GitVcsDriver.checkpoints.resolveHeadCommit",
-  "GitVcsDriver.checkpoints.restoreCheckpoint",
   "GitVcsDriver.detectRepository",
   "GitVcsDriver.filterIgnoredPaths",
   "GitVcsDriver.initRepository",
@@ -283,17 +265,6 @@ const isTransientGitExit = (stderr: string) =>
   /unable to create [^\n]*\.lock['"]?: file exists/i.test(stderr) ||
   /(?:unable to stat|lstat\(|error: open\()[^\n]+: no such file or directory/i.test(stderr);
 
-// On macOS, Git's fsync uses F_FULLFSYNC; writeout-only still uses fsync(2).
-// Network mounts can reject F_FULLFSYNC. Ref writes omit errno, so retry their
-// bare write error too; explicit unrelated errors remain failures.
-// Linux writeout-only only starts writeback, so it must not use this fallback.
-const FULL_FSYNC_ARG = "core.fsyncMethod=fsync";
-const BATCH_FSYNC_ARG = "core.fsyncMethod=batch";
-const WRITEOUT_ONLY_FSYNC_ARG = "core.fsyncMethod=writeout-only";
-const canRetryFullFsync = (stderr: string) =>
-  /fsync error on [^\r\n]+: operation not supported\r?$/im.test(stderr) ||
-  /cannot update ref [^\r\n]+: couldn't write '[^\r\n]+\.lock'\r?$/im.test(stderr);
-
 export const make = Effect.gen(function* () {
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const hostPlatform = yield* HostProcess.Platform;
@@ -419,28 +390,7 @@ export const make = Effect.gen(function* () {
       argumentCount: input.args.length,
     };
 
-    let result = yield* spawn(input, baseError);
-
-    if (
-      hostPlatform === "darwin" &&
-      input.operation === CHECKPOINT_CAPTURE_OPERATION &&
-      !input.allowNonZeroExit &&
-      result.code !== null &&
-      result.code !== 0 &&
-      input.command === "git" &&
-      (input.args.includes(FULL_FSYNC_ARG) || input.args.includes(BATCH_FSYNC_ARG)) &&
-      canRetryFullFsync(result.stderr)
-    ) {
-      result = yield* spawn(
-        {
-          ...input,
-          args: input.args.map((arg) =>
-            arg === FULL_FSYNC_ARG || arg === BATCH_FSYNC_ARG ? WRITEOUT_ONLY_FSYNC_ARG : arg,
-          ),
-        },
-        baseError,
-      );
-    }
+    const result = yield* spawn(input, baseError);
 
     if (result.code === null) {
       return yield* new VcsProcessMissingExitCodeError(baseError);
@@ -490,30 +440,7 @@ export const make = Effect.gen(function* () {
   });
 
   const run = Effect.fn("VcsProcess.run")(function* (input: VcsProcessInput) {
-    // Even a background slot can block submit through a queued PR sweep's shared repository probe.
-    if (input.command === "git" && (yield* CheckpointPreparation)) {
-      return yield* runUnbounded(input);
-    }
     const bounded = vcsProcesses.withPermits(1)(runUnbounded(input));
-    if (
-      input.command === "git" &&
-      input.operation === CHECKPOINT_CAPTURE_OPERATION &&
-      input.onStdoutChunk === undefined
-    ) {
-      return yield* bounded.pipe(
-        Effect.tapError((error) =>
-          Effect.logDebug("checkpoint Git command failed", {
-            operation: input.operation,
-            errorTag: error._tag,
-          }),
-        ),
-        Effect.retry({
-          times: 2,
-          while: (error) => error._tag === "VcsProcessExitError" && error.retryable === true,
-          schedule: Schedule.spaced(Duration.millis(75)),
-        }),
-      );
-    }
     const background = input.command !== "git" && (yield* Background);
     const shared =
       input.command === "git"

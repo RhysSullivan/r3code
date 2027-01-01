@@ -7,11 +7,13 @@ import { ProviderSessionId, type ThreadId } from "@t3tools/contracts/baseSchemas
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { INDEFINITE_SNOOZE_UNTIL } from "@t3tools/contracts/settings";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as EffectAcpErrors from "effect-acp/errors";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
+import type { CommandBuilder } from "../testkit/story/ThreadCommands.ts";
 
 describe("Spec: Provider turn startup", () => {
   const story = Story.make({
@@ -136,6 +138,152 @@ describe("Spec: Provider turn startup", () => {
       Story.turnStarts(side, "Follow-up without copied context"),
     );
   });
+
+  it.effect("gives every provider session in a topic project its context once", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-turn-start-project-" });
+      const thread = Thread.ref("in-project");
+      const outsider = Thread.ref("outside-project");
+      yield* fs.makeDirectory(`${root}/kites/knowledge`, { recursive: true });
+      yield* Effect.forEach(
+        Object.entries({
+          "project.json": `{"slug":"kites","name":"Kites","threadIds":["${thread}"]}`,
+          "PROJECT.md": "PROJECT_RULES",
+          "MEMORY.md": "FIRST_MEMORY",
+          "knowledge/spec.md": "PROJECT_SPEC",
+        }),
+        ([file, contents]) => fs.writeFileString(`${root}/kites/${file}`, contents),
+      );
+      const edited = Thread.send(thread, "Third");
+      const thirdAfterMemoryEdit: CommandBuilder = {
+        ...edited,
+        peerId: undefined,
+        build: (context, threadId) =>
+          fs
+            .writeFileString(`${root}/kites/MEMORY.md`, "SECOND_MEMORY")
+            .pipe(Effect.orDie, Effect.andThen(edited.build(context, threadId, threadId))),
+      };
+      const inProject = Story.make({
+        name: "turn-start-topic-project",
+        providers: { codex: { driver: "codex" }, claude: { driver: "claudeAgent" } },
+      });
+      const wholeProject = (prompt: string, memory = "SECOND_MEMORY") =>
+        new RegExp(
+          `^<claude_project [\\s\\S]*PROJECT_RULES[\\s\\S]*${memory}[\\s\\S]*PROJECT_SPEC[\\s\\S]*</claude_project>[\\s\\S]*${prompt}$`,
+          "u",
+        );
+      yield* inProject(
+        Story.runningTurn(outsider, "Unassigned"),
+
+        Story.when(Thread.create(thread)),
+        Story.when(Thread.send(thread, "Refused")),
+        Story.call(Provider.startTurn, {
+          threadId: thread,
+          text: wholeProject("Refused", "FIRST_MEMORY"),
+        }),
+        Story.fail(
+          Provider.startTurn,
+          Provider.startError("Prompt refused", { refusedBeforePrompt: true }),
+        ),
+        Story.when(Thread.send(thread, "First")),
+        Story.turnStarts(thread, wholeProject("First", "FIRST_MEMORY")),
+        Story.emit(Provider.turnCompleted(thread)),
+        Story.when(Thread.send(thread, "Second")),
+        Story.turnStarts(thread, "Second"),
+        Story.emit(Provider.turnCompleted(thread)),
+
+        Story.when(thirdAfterMemoryEdit),
+        Story.turnStarts(
+          thread,
+          /^(?![\s\S]*(?:PROJECT_RULES|PROJECT_SPEC))[\s\S]*update="true"[\s\S]*SECOND_MEMORY[\s\S]*Third$/,
+        ),
+        Story.emit(Provider.turnCompleted(thread)),
+
+        // Ordinal 1 is the refused prompt.
+        Story.when(Thread.rollback(thread, 2, { restoreFiles: false })),
+        Story.call(Provider.rollbackThread, { threadId: thread }),
+        Story.succeed(Provider.rollbackThread),
+        Story.when(Thread.send(thread, "After rollback")),
+        Story.turnStarts(thread, wholeProject("After rollback")),
+        Story.emit(Provider.turnCompleted(thread)),
+
+        Story.when(
+          Thread.send(thread, "Other provider", {
+            modelSelection: { instanceId: ProviderInstanceId.make("claude"), model: "claude-test" },
+          }),
+        ),
+        Story.call(inProject.providers.codex.unloadThread, { threadId: thread }),
+        Story.succeed(inProject.providers.codex.unloadThread),
+        Story.turnStarts(thread, wholeProject("Other provider"), {
+          provider: inProject.providers.claude,
+        }),
+      ).pipe(
+        Effect.provide(
+          ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3_PROJECTS_DIR: root } })),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("passes a project on to the threads its coordinator or captain runs", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-turn-start-coordinator-" });
+      const coordinator = Thread.ref("coordinator");
+      const worker = Thread.ref("worker");
+      const nested = Thread.ref("nested-worker");
+      yield* fs.makeDirectory(`${root}/kites`, { recursive: true });
+      yield* fs.writeFileString(
+        `${root}/kites/project.json`,
+        `{"slug":"kites","name":"Kites","coordinatorThreadId":"${coordinator}","threadIds":["${coordinator}"]}`,
+      );
+      yield* fs.writeFileString(`${root}/kites/PROJECT.md`, "PROJECT_RULES");
+      const captain = Thread.ref("project-captain");
+      const delegated = Thread.ref("captain-worker");
+      const taken = Thread.ref("taken-over");
+      yield* fs.makeDirectory(`${root}/ludo`, { recursive: true });
+      yield* fs.writeFileString(
+        `${root}/ludo/project.json`,
+        `{"slug":"ludo","name":"Ludo","coordinatorThreadId":"${captain}","threadIds":["${captain}"]}`,
+      );
+      yield* fs.writeFileString(`${root}/ludo/PROJECT.md`, "OTHER_RULES");
+      const asWorker = (prompt: string, rules = "PROJECT_RULES") =>
+        new RegExp(`is a worker thread for the project[\\s\\S]*${rules}[\\s\\S]*${prompt}`, "u");
+      yield* story(
+        Story.when(Thread.create(coordinator)),
+        Story.when(Thread.send(coordinator, "Plan the work")),
+        Story.turnStarts(
+          coordinator,
+          /main coordinator chat for this project[\s\S]*PROJECT_RULES[\s\S]*Plan the work$/,
+        ),
+        Story.when(Thread.delegate(coordinator, "Do the work", { as: worker })),
+        Story.turnStarts(worker, asWorker("Do the work")),
+        Story.when(Thread.delegate(worker, "Do a part", { as: nested })),
+        Story.turnStarts(nested, asWorker("Do a part")),
+
+        // A captain's brief says how to coordinate, so the project does not say it again.
+        Story.runningTurn(taken, "Fix the crash"),
+        Story.emit(Provider.turnCompleted(taken)),
+        Story.when(Thread.create(captain, { captain: true, captainForProject: true })),
+        Story.when(Thread.send(captain, "Ship it")),
+        Story.turnStarts(
+          captain,
+          /^(?![\s\S]*main coordinator chat)[\s\S]*captain of this project[\s\S]*OTHER_RULES[\s\S]*Ship it[\s\S]*You are this thread's captain/,
+        ),
+        Story.when(Thread.delegate(captain, "Write the notes", { as: delegated })),
+        Story.turnStarts(delegated, asWorker("Write the notes", "OTHER_RULES")),
+        // A thread that was the user's own gets the project once the captain runs it.
+        Story.when(Thread.moveToCaptain(taken, captain)),
+        Story.when(Thread.send(taken, "Now the login")),
+        Story.turnStarts(taken, asWorker("Now the login", "OTHER_RULES")),
+      ).pipe(
+        Effect.provide(
+          ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3_PROJECTS_DIR: root } })),
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 
   it.effect.each([true, false])(
     "uses the last kept fork boundary while the parent is busy (native capability = %s)",

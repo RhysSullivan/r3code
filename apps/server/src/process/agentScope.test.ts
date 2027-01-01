@@ -5,13 +5,17 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
-import { AgentScope } from "@t3tools/shared/AgentScope";
+import { type AgentMemoryKill, AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
@@ -26,6 +30,7 @@ import {
   make,
   ownedAgentSlice,
   selectMacJobs,
+  userSliceControlGroup,
 } from "./agentScope.ts";
 import { parseMacProcessLaunch } from "./macProcessEnvironment.ts";
 
@@ -52,20 +57,32 @@ const withFakeSystemd = <A, E>(
     readonly oomdKills: Set<string>;
     readonly stateDir: string;
     readonly cgroupRoot: string;
-    readonly memory: { total: number; swapKb: number };
-  }) => Effect.Effect<A, E>,
+    readonly memory: { total: number };
+    readonly environment: NodeJS.ProcessEnv;
+    /** What a watch of a cgroup file reports, by its path under `cgroupRoot`. */
+    readonly watchers: Map<string, Queue.Queue<FileSystem.WatchEvent>>;
+  }) => Effect.Effect<A, E, Scope.Scope>,
   // A user manager older than systemd 253 rejects OOMPolicy on scopes.
   {
     oomPolicy = true,
     leftovers = false,
     liveOwner = false,
     slow = false,
+    hangs = 0,
+    hangsWithLeftovers = false,
+    stubbornLeftovers = false,
   }: {
     readonly oomPolicy?: boolean;
     readonly leftovers?: boolean;
     readonly liveOwner?: boolean;
     /** Every systemd call takes a second on the test clock, which runs alongside `body`. */
     readonly slow?: boolean;
+    /** How many times systemd-run gives up waiting before the manager answers. */
+    readonly hangs?: number;
+    /** The manager never says what runs, while a killed server's agents still do. */
+    readonly hangsWithLeftovers?: boolean;
+    /** The slice stops only once the kernel has killed what a killed server left. */
+    readonly stubbornLeftovers?: boolean;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -78,11 +95,14 @@ const withFakeSystemd = <A, E>(
     const calls: Array<ReadonlyArray<string>> = [];
     const completed: Array<ReadonlyArray<string>> = [];
     const firstCall = yield* Deferred.make<void>();
+    const groupKilled = yield* Deferred.make<void>();
     const failingVerbs = new Set<string>();
     const timingOutVerbs = new Set<string>();
     let bodyDone = false;
     const oomdKills = new Set<string>();
-    const memory = { total: 16 * GiB, swapKb: 2 * 1024 ** 2 };
+    const memory = { total: 16 * GiB };
+    const environment: NodeJS.ProcessEnv = { PATH: bin, XDG_RUNTIME_DIR: "/run/user/1" };
+    const watchers = new Map<string, Queue.Queue<FileSystem.WatchEvent>>();
     const output = (stdout: string, code = 0): ProcessRunner.ProcessRunOutput => ({
       stdout,
       stderr: "",
@@ -104,6 +124,10 @@ const withFakeSystemd = <A, E>(
               timeoutMs: 0,
             });
           }
+          if (args[1] === "--scope" && hangs > 0) {
+            hangs--;
+            return { ...output("", 1), stderr: "Failed to start: Connection timed out" };
+          }
           if (!oomPolicy && args.some((arg) => arg.startsWith("--property=OOMPolicy="))) {
             return output("", 1);
           }
@@ -113,6 +137,7 @@ const withFakeSystemd = <A, E>(
             return output(oomdKills.has(verb.slice("--user-unit=".length)) ? "killed\n" : "");
           }
           if (verb === "reset-failed") units.delete(unit);
+          if (stubbornLeftovers && verb === "stop") yield* Deferred.await(groupKilled);
           if (verb !== "show") return output("");
           const state = units.get(unit);
           return output(
@@ -129,33 +154,49 @@ const withFakeSystemd = <A, E>(
     });
     const fileSystem = yield* FileSystem.FileSystem;
     const { stateDir } = yield* ServerConfig.ServerConfig;
-    if (leftovers) {
+    if (leftovers || stubbornLeftovers) {
       units.set(ownedAgentSlice(stateDir), { activeState: "active", result: "success" });
+    }
+    if (hangsWithLeftovers || stubbornLeftovers) {
+      if (hangsWithLeftovers) timingOutVerbs.add("show");
+      const group = NodePath.join(
+        cgroupRoot,
+        userSliceControlGroup(ownedAgentSlice(stateDir), process.getuid?.() ?? 0),
+      );
+      NodeFS.mkdirSync(group, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(group, "cgroup.events"), "populated 1\nfrozen 0\n");
     }
     const acquire = make.pipe(
       Effect.provideService(ProviderProcesses.ProviderProcesses, { hasOtherLiveOwner: liveOwner }),
       Effect.provideService(ProcessRunner.ProcessRunner, runner),
       Effect.provideService(HostProcess.Platform, "linux"),
       Effect.provideService(HostProcess.TotalMemoryBytes, () => memory.total),
-      Effect.provideService(HostProcess.Environment, {
-        PATH: bin,
-        XDG_RUNTIME_DIR: "/run/user/1",
-      }),
+      Effect.provideService(HostProcess.Environment, environment),
       Effect.provideService(FileSystem.FileSystem, {
         ...fileSystem,
         // Synchronous, so TestClock.adjust runs a stop from its sleep to its next one.
         readFileString: (path) =>
           Effect.sync(() => {
-            if (path === "/proc/meminfo") {
-              return `MemTotal:       16384 kB\nSwapTotal:      ${memory.swapKb} kB\n`;
-            }
             const target = path.replace("/sys/fs/cgroup", cgroupRoot);
             return NodeFS.existsSync(target) ? NodeFS.readFileSync(target, "utf8") : "";
           }),
+        watch: (path) => {
+          const watcher = watchers.get(path.replace("/sys/fs/cgroup", cgroupRoot));
+          return watcher === undefined ? Stream.never : Stream.fromQueue(watcher);
+        },
         readDirectory: (path, options) =>
           fileSystem.readDirectory(path.replace("/sys/fs/cgroup", cgroupRoot), options),
-        writeFileString: (path, data, options) =>
-          fileSystem.writeFileString(path.replace("/sys/fs/cgroup", cgroupRoot), data, options),
+        writeFileString: (path, data, options) => {
+          const target = path.replace("/sys/fs/cgroup", cgroupRoot);
+          const group = NodePath.dirname(target);
+          if (!path.endsWith("/cgroup.kill") || !NodeFS.existsSync(group)) {
+            return fileSystem.writeFileString(target, data, options);
+          }
+          return Effect.sync(() => {
+            NodeFS.writeFileSync(target, data);
+            NodeFS.writeFileSync(NodePath.join(group, "cgroup.events"), "populated 0\n");
+          }).pipe(Effect.andThen(Deferred.succeed(groupKilled, undefined)));
+        },
       }),
     );
     const running = acquire.pipe(
@@ -171,6 +212,8 @@ const withFakeSystemd = <A, E>(
           stateDir,
           cgroupRoot,
           memory,
+          environment,
+          watchers,
         }),
       ),
       // The layer closes after the test clock has stopped advancing.
@@ -481,8 +524,8 @@ describe("AgentScope service", () => {
       ),
   );
 
-  it.effect("follows a live memory or swap change at the next launch", () =>
-    withFakeSystemd(({ scope, calls, failingVerbs, memory }) =>
+  it.effect("limits a session and all agents by the host's memory, and restores the limit", () =>
+    withFakeSystemd(({ scope, units, calls, failingVerbs, cgroupRoot, memory, environment }) =>
       Effect.gen(function* () {
         const launch = scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
         const memoryLimits = () =>
@@ -491,30 +534,108 @@ describe("AgentScope service", () => {
               ([, verb, , slice]) => verb === "set-property" && slice === "app-t3code-agents.slice",
             )
             .map((args) => args.slice(4));
+        // Without swap to spare, MemoryHigh only throttles; MemoryMax must OOM-kill the runaway.
+        const shared = (gib: number) => ["MemoryHigh=infinity", `MemoryMax=${gib * GiB}`];
+        const sessionMax = (args: ReadonlyArray<string>) =>
+          Number(args.find((arg) => arg.startsWith("--property=MemoryMax="))?.split("=")[2]) / GiB;
+
+        memory.total = 24 * GiB;
+        expect(sessionMax((yield* launch).args)).toBe(16);
         yield* launch;
-        yield* launch;
-        expect(memoryLimits()).toEqual([[`MemoryHigh=${10 * GiB}`, `MemoryMax=${12 * GiB}`]]);
+        expect(memoryLimits().at(-1)).toEqual(shared(16));
+        const settled = memoryLimits().length;
 
         // A VM balloon or `pct set --memory` grows RAM while the server keeps running.
-        memory.total = 22 * GiB;
+        memory.total = 192 * GiB;
         failingVerbs.add("set-property");
         yield* launch;
-        yield* launch;
         failingVerbs.delete("set-property");
+        expect(sessionMax((yield* launch).args)).toBe(64);
         yield* launch;
-        yield* launch;
-        const grown = [`MemoryHigh=${16 * GiB}`, `MemoryMax=${18 * GiB}`];
-        expect(memoryLimits()).toEqual([
-          [`MemoryHigh=${10 * GiB}`, `MemoryMax=${12 * GiB}`],
-          grown,
-          grown,
-          grown,
-        ]);
+        expect(memoryLimits().slice(settled)).toEqual([shared(128), shared(128)]);
 
-        // Without swap, MemoryHigh only throttles; MemoryMax must OOM-kill the runaway.
-        memory.swapKb = 0;
+        // Another T3 server on this host sets the same slice.
+        const slice = NodePath.join(cgroupRoot, "agents");
+        NodeFS.mkdirSync(slice, { recursive: true });
+        units.set("app-t3code-agents.slice", {
+          activeState: "active",
+          result: "success",
+          controlGroup: "/agents",
+        });
+        NodeFS.writeFileSync(NodePath.join(slice, "memory.max"), `${128 * GiB}\n`);
         yield* launch;
-        expect(memoryLimits().at(-1)).toEqual(["MemoryHigh=infinity", `MemoryMax=${18 * GiB}`]);
+        expect(memoryLimits()).toHaveLength(settled + 2);
+        NodeFS.writeFileSync(NodePath.join(slice, "memory.max"), `${188 * GiB}\n`);
+        yield* launch;
+        expect(memoryLimits().slice(settled + 2)).toEqual([shared(128)]);
+
+        const codex = yield* launchCodex(scope, "b");
+        expect(codex.args.join(" ")).not.toContain("MemoryMax");
+        expect(codex.args.join(" ")).toContain("CPUWeight");
+
+        environment.T3CODE_AGENT_SESSION_MEMORY_GB = "200";
+        environment.T3CODE_AGENTS_MEMORY_GB = "100.5";
+        expect(sessionMax((yield* launch).args)).toBe(100.5);
+        expect(memoryLimits().at(-1)).toEqual(shared(100.5));
+        environment.T3CODE_AGENTS_MEMORY_GB = "-1";
+        environment.T3CODE_AGENT_SESSION_MEMORY_GB = "lots";
+        expect(sessionMax((yield* launch).args)).toBe(64);
+      }),
+    ),
+  );
+
+  it.effect("reports a tool the kernel killed for memory, but not the agent's own death", () =>
+    withFakeSystemd(({ scope, units, stateDir, cgroupRoot, watchers }) =>
+      Effect.gen(function* () {
+        units.set("app-t3code-agents.slice", {
+          activeState: "active",
+          result: "success",
+          controlGroup: "/agents",
+        });
+        const reported = yield* Queue.unbounded<AgentMemoryKill>();
+        yield* Effect.forkScoped(
+          Stream.runForEach(scope.memoryKills, (kill) => Queue.offer(reported, kill)),
+          { startImmediately: true },
+        );
+        const start = Effect.fnUntraced(function* (unit: string) {
+          const directory = NodePath.join(cgroupRoot, "agents", ownedAgentSlice(stateDir), unit);
+          const eventsFile = NodePath.join(directory, "memory.events");
+          const update = (oom: number, kills: number) =>
+            NodeFS.writeFileSync(eventsFile, `max 9\noom ${oom}\noom_kill ${kills}\n`);
+          NodeFS.mkdirSync(directory, { recursive: true });
+          NodeFS.writeFileSync(NodePath.join(directory, "cgroup.procs"), `${process.pid}\n`);
+          update(0, 0);
+          const watcher = yield* Queue.unbounded<FileSystem.WatchEvent>();
+          watchers.set(eventsFile, watcher);
+          // This test's own process stands in for a live agent.
+          yield* scope.hold(unit, process.pid);
+          return {
+            directory,
+            kill: (oom: number, kills: number) =>
+              Effect.gen(function* () {
+                update(oom, kills);
+                yield* Queue.offer(watcher, { _tag: "Update", path: "memory.events" });
+                yield* TestClock.adjust("2 minutes");
+              }),
+          };
+        });
+        const owned = yield* start(
+          unitOf(yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" })),
+        );
+        yield* owned.kill(1, 0);
+        yield* owned.kill(1, 1);
+        yield* owned.kill(1, 2);
+        const codex = yield* start(unitOf(yield* launchCodex(scope, "b")));
+        yield* codex.kill(0, 1);
+        NodeFS.writeFileSync(NodePath.join(owned.directory, "cgroup.procs"), "");
+        yield* owned.kill(2, 3);
+
+        const kills = yield* Queue.clear(reported);
+        expect(kills.map(({ threadId, agent, limit }) => [threadId, agent, limit])).toEqual([
+          ["a", "t", "session"],
+          ["a", "t", "shared"],
+          [undefined, "codex", "shared"],
+        ]);
       }),
     ),
   );
@@ -539,6 +660,52 @@ describe("AgentScope service", () => {
           expect(stopsOf(calls)).toHaveLength(1);
         }),
       { leftovers: true },
+    ),
+  );
+
+  // regression: a hang let the next server resume sessions that the old agents still worked on
+  it.effect("kills agents a killed server left when the service manager hangs", () =>
+    withFakeSystemd(
+      ({ calls, stateDir, cgroupRoot }) =>
+        Effect.sync(() => {
+          const group = userSliceControlGroup(ownedAgentSlice(stateDir), process.getuid?.() ?? 0);
+          expect(NodeFS.readFileSync(NodePath.join(cgroupRoot, group, "cgroup.kill"), "utf8")).toBe(
+            "1",
+          );
+          expect(stopsOf(calls)).toEqual([]);
+        }),
+      { hangsWithLeftovers: true },
+    ),
+  );
+
+  it.effect("kills leftover agents that still run two seconds after the stop", () =>
+    withFakeSystemd(
+      ({ calls, stateDir, cgroupRoot }) =>
+        Effect.gen(function* () {
+          const slice = ownedAgentSlice(stateDir);
+          const group = userSliceControlGroup(slice, process.getuid?.() ?? 0);
+          expect(NodeFS.readFileSync(NodePath.join(cgroupRoot, group, "cgroup.kill"), "utf8")).toBe(
+            "1",
+          );
+          expect(stopsOf(calls)).toEqual([["--user", "stop", slice]]);
+          // One second for each of the two systemd calls, and the grace in between.
+          expect(yield* Clock.currentTimeMillis).toBe(4_000);
+        }),
+      { stubbornLeftovers: true, slow: true },
+    ),
+  );
+
+  it.effect("never kills new agents once the leftover ones have stopped in time", () =>
+    withFakeSystemd(
+      ({ stateDir, cgroupRoot }) =>
+        Effect.gen(function* () {
+          const slice = userSliceControlGroup(ownedAgentSlice(stateDir), process.getuid?.() ?? 0);
+          const group = NodePath.join(cgroupRoot, slice);
+          NodeFS.mkdirSync(group, { recursive: true });
+          yield* Effect.sleep("10 seconds");
+          expect(NodeFS.existsSync(NodePath.join(group, "cgroup.kill"))).toBe(false);
+        }),
+      { leftovers: true, slow: true },
     ),
   );
 
@@ -593,6 +760,27 @@ describe("AgentScope service", () => {
     }),
   );
 
+  it.effect("kills agents directly when systemctl fails to stop them at shutdown", () =>
+    Effect.gen(function* () {
+      const group = yield* withFakeSystemd(({ scope, failingVerbs, stateDir, cgroupRoot }) =>
+        Effect.gen(function* () {
+          const agent = yield* scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+          const slice = userSliceControlGroup(ownedAgentSlice(stateDir), process.getuid?.() ?? 0);
+          const group = NodePath.join(cgroupRoot, slice, unitOf(agent));
+          failingVerbs.add("stop");
+          // The fake's folder is gone by the time the server shuts down.
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => NodeFS.mkdirSync(group, { recursive: true })),
+          );
+          return { cgroupRoot, path: group };
+        }),
+      );
+      const killed = NodeFS.readFileSync(NodePath.join(group.path, "cgroup.kill"), "utf8");
+      NodeFS.rmSync(NodePath.dirname(group.cgroupRoot), { recursive: true, force: true });
+      expect(killed).toBe("1");
+    }),
+  );
+
   it.effect("startup waits only for the cleanup of leftover agents", () =>
     withFakeSystemd(
       ({ completed }) =>
@@ -628,6 +816,18 @@ describe("AgentScope service", () => {
           expect(setupOf(calls)).toHaveLength(3);
         }),
       { slow: true },
+    ),
+  );
+
+  // regression: one hang at startup left every agent of that server outside the agents' slice
+  it.effect("launches wait while the service manager hangs at startup", () =>
+    withFakeSystemd(
+      ({ scope }) =>
+        Effect.gen(function* () {
+          const launch = yield* scope.wrap({ command: "agent", args: [], name: "t" });
+          expect(unitOf(launch)).toMatch(/^t3code-t-/);
+        }),
+      { hangs: 3, slow: true },
     ),
   );
 

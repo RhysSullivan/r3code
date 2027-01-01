@@ -514,7 +514,11 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
   let totalBytes = 0;
   let inlineMediaBytes = 0;
 
-  for (const attachment of input.attachments ?? []) {
+  // Pictures come first, so that no document takes their room.
+  const attachments = (input.attachments ?? []).toSorted(
+    (left, right) => Number(right.type === "image") - Number(left.type === "image"),
+  );
+  for (const attachment of attachments) {
     const isPastedText =
       attachment.type === "file" &&
       "source" in attachment &&
@@ -565,26 +569,15 @@ export const buildAntigravityPrompt = Effect.fn("buildAntigravityPrompt")(functi
         : pdf
           ? MAX_TOTAL_ATTACHMENT_BYTES
           : ANTIGRAVITY_MAX_TEXT_ATTACHMENT_BYTES;
+    // The prompt text already lists the path, so what is past agy's budget stays path-only.
     if (
-      attachment.type === "file" &&
-      (size > limit || totalBytes + size > MAX_TOTAL_ATTACHMENT_BYTES)
-    ) {
-      continue;
-    }
-    // The prompt text already lists the path, so media past agy's budget stays path-only.
-    if (
-      (image || audio) &&
-      size <= limit &&
-      inlineMediaBytes + size > ANTIGRAVITY_MAX_INLINE_MEDIA_BYTES
+      size > limit ||
+      totalBytes + size > MAX_TOTAL_ATTACHMENT_BYTES ||
+      ((image || audio) && inlineMediaBytes + size > ANTIGRAVITY_MAX_INLINE_MEDIA_BYTES)
     ) {
       continue;
     }
     totalBytes += size;
-    if (size > limit || totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
-      return yield* EffectAcpErrors.AcpRequestError.invalidParams(
-        `Image '${attachment.name}' is too large. Antigravity accepts images up to 10 MiB and 50 MiB of native attachments per message.`,
-      );
-    }
     const uri = yield* path.toFileUrl(attachmentPath).pipe(
       Effect.map((url) => url.href),
       Effect.mapError(() =>

@@ -5,6 +5,7 @@ import {
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
 } from "@t3tools/contracts/orchestratorMcp";
+import { QuietHours } from "@t3tools/contracts/quietHours";
 import { HostPressureKind, HostPressureLevel } from "@t3tools/contracts/resourceTelemetry";
 import {
   BackgroundActivityProfile,
@@ -30,6 +31,8 @@ const PreferenceFields = {
   defaultThreadEnvMode: ServerSettings.fields.defaultThreadEnvMode,
   newWorktreesStartFromOrigin: ServerSettings.fields.newWorktreesStartFromOrigin,
   enableProviderUpdateChecks: ServerSettings.fields.enableProviderUpdateChecks,
+  /** Hours in which phone alerts wait for the morning. Null: never. */
+  phoneQuietHours: ServerSettings.fields.phoneQuietHours,
   backgroundActivity: Schema.Struct({ profile: BackgroundActivityProfileSelection }),
   sourceControlWritingStyle: Schema.Struct({
     mode: Schema.String,
@@ -68,6 +71,8 @@ const Machine = Schema.Struct({
   cpuUsedPercent: Schema.NullOr(Schema.Number),
   memoryAvailableGb: Schema.Number,
   memoryTotalGb: Schema.Number,
+  /** The numbers are the machine's, or what agents there may use, not the server's own share. */
+  wholeHost: Schema.optionalKey(Schema.Literal(true)),
   diskFreeGb: Schema.NullOr(Schema.Number),
 });
 const EnvironmentReadTool = Tool.make("t3_environment_read", {
@@ -97,6 +102,11 @@ const EnvironmentPreferencesTool = Tool.make("t3_environment_preferences_update"
     defaultThreadEnvMode: ServerSettingsPatch.fields.defaultThreadEnvMode,
     newWorktreesStartFromOrigin: ServerSettingsPatch.fields.newWorktreesStartFromOrigin,
     enableProviderUpdateChecks: ServerSettingsPatch.fields.enableProviderUpdateChecks,
+    phoneQuietHours: Schema.optionalKey(
+      Schema.NullOr(QuietHours).annotate({
+        description: "Hours in which the user's phone alerts wait for the morning. Null: never.",
+      }),
+    ).annotateKey({ advertiseNull: true }),
     backgroundActivity: Schema.optionalKey(Schema.Struct({ profile: BackgroundActivityProfile })),
     sourceControlWritingStyle: ServerSettingsPatch.fields.sourceControlWritingStyle,
   }),

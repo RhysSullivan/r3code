@@ -393,6 +393,114 @@ describe("orchestration V2 wire projection", () => {
   });
 });
 
+describe("what no client may read", () => {
+  const everywhere = (item: OrchestrationV2TurnItem) => [
+    projectTurnItemForWire(item),
+    projectTurnItemForDetail(item),
+  ];
+
+  it.each([
+    [
+      "request_secret",
+      { label: "npm token", reason: "publish", value: "LEAK" },
+      { structuredContent: { status: "saved", file: "/tmp/LEAK" } },
+    ],
+    [
+      "t3_pending_request",
+      { action: "respond", threadId: "worker", answers: { q: "LEAK" } },
+      { structuredContent: { requestId: "r", questions: [{ question: "LEAK" }] } },
+    ],
+  ])("keeps only that %s was called", (tool, input, output) => {
+    for (const toolName of [`mcp__t3-code__${tool}`, `t3-code.${tool}`, `t3-code-direct.${tool}`]) {
+      for (const item of everywhere({ ...base, toolName, input, output })) {
+        expect(JSON.stringify(item)).not.toContain("LEAK");
+        expect(item).toMatchObject({ toolName, status: "completed" });
+      }
+    }
+  });
+
+  it("still says that such a call failed", () => {
+    const item = {
+      ...base,
+      toolName: "mcp__t3-code__request_secret",
+      output: { isError: true, content: [{ type: "text", text: "LEAK" }] },
+    };
+    for (const projected of everywhere(item)) {
+      expect(projected).toMatchObject({ output: { isError: true } });
+      expect(JSON.stringify(projected)).not.toContain("LEAK");
+    }
+  });
+
+  it("drops T3 Code's instructions and approvals from what its tools return", () => {
+    const note = "[T3 Code: you are the captain; see `![x](/y.png)`.\n\n- Reply first LEAK.]";
+    const output = {
+      isError: false,
+      summary: `Asked for a review.\n\n${note}\n\nAnd a second question.`,
+      cutOff: "Text.\n[T3 Code: a page can end LEAK",
+      pendingApproval: { requestId: "LEAK", kind: "command_execution", runId: "run" },
+    };
+    const item = { ...base, toolName: "mcp__t3-code__task_status" };
+    for (const shape of [output, { content: [{ type: "text", text: JSON.stringify(output) }] }]) {
+      const text = JSON.stringify(projectTurnItemForDetail({ ...item, output: shape }));
+      expect(text).not.toContain("LEAK");
+      expect(text).toContain("Asked for a review.");
+      expect(text).toContain("And a second question.");
+    }
+    // Other tools' results stay as they are.
+    const file = { ...base, output: { text: note } };
+    expect(projectTurnItemForDetail(file)).toMatchObject({ output: { text: note } });
+  });
+
+  it("sends the notification of T3 Code's own prompt without the prompt", () => {
+    const prompt = {
+      createdBy: "agent" as const,
+      creationSource: "server" as const,
+      id: MessageId.make("message:captain-unanswered:run"),
+      threadId: base.threadId,
+      runId: null,
+      nodeId: null,
+      role: "user" as const,
+      text: "[T3 Code: your turn ended. LEAK]",
+      notification: {
+        source: { kind: "system" as const },
+        outcome: "updated" as const,
+        summary: "The captain has not replied yet",
+      },
+      attachments: [],
+      streaming: false,
+      createdAt: base.updatedAt,
+      updatedAt: base.updatedAt,
+    };
+    const { notification: _notification, ...written } = prompt;
+    const event = projectDomainEventForWire({
+      id: EventId.make("prompt"),
+      type: "message.updated",
+      threadId: base.threadId,
+      occurredAt: base.updatedAt,
+      payload: prompt,
+    });
+    expect(event.payload).toMatchObject({ text: "", notification: prompt.notification });
+    const { messages } = projectThreadProjectionForWire({
+      messages: [prompt, { ...written, createdBy: "user", creationSource: "web" }],
+      checkpoints: [],
+      contextHandoffs: [],
+      turnItems: [],
+      visibleTurnItems: [],
+    } as unknown as OrchestrationV2ThreadProjection);
+    expect(messages.map(({ text }) => text)).toEqual(["", prompt.text]);
+    const { id: messageId, role: _role, streaming: _streaming, ...sent } = written;
+    const step = {
+      ...base,
+      ...sent,
+      type: "user_message" as const,
+      messageId,
+      inputIntent: "turn_start" as const,
+    };
+    for (const item of everywhere(step)) expect(JSON.stringify(item)).not.toContain("LEAK");
+    expect(everywhere({ ...step, createdBy: "user" })[0]).toMatchObject({ text: prompt.text });
+  });
+});
+
 describe("live body deduper", () => {
   const at = base.updatedAt;
   const messageId = MessageId.make("message-live");

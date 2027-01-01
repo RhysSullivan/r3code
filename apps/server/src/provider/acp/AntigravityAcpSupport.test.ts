@@ -519,6 +519,22 @@ it.layer(NodeServices.layer)("buildAntigravityPrompt", (it) => {
     }),
   );
 
+  it.effect("shows a picture beside a document that would fill the message", () =>
+    Effect.gen(function* () {
+      const fixture = yield* makeAttachmentFixture();
+      const pdf = yield* fixture.write(pdfAttachment, "");
+      yield* fixture.fs.truncate(pdf.filePath, 50 * 1024 * 1024);
+      yield* fixture.write(imageAttachment, "pixels");
+      const prompt = yield* buildAntigravityPrompt({
+        input: "Compare them.",
+        attachments: [pdfAttachment, imageAttachment],
+        resolveAttachmentPath: fixture.resolve,
+        promptCapabilities: { image: true, audio: true, embeddedContext: true },
+      });
+      expect(prompt.map(({ type }) => type)).toEqual(["text", "image"]);
+    }),
+  );
+
   it.effect.each([undefined])(
     "keeps attachments path-only when native prompt capabilities are absent: %s",
     (promptCapabilities) =>

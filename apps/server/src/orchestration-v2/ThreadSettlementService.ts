@@ -1,3 +1,4 @@
+import { pullRequestTracking } from "@t3tools/shared/personalSwitches";
 import {
   backgroundWorkHoldsCompletion,
   isPullRequestWatchTask,
@@ -265,7 +266,10 @@ export function isAutoSettlementCandidate(
     return false;
   }
   if (thread.pinnedAt != null || thread.autoSettleDisabledAt != null) return false;
-  if (thread.pendingRuntimeRequest !== null) return false;
+  if (thread.pendingRuntimeRequest !== null || thread.userNotification?.waits === true)
+    return false;
+  // A group chat closes on its own time, and not while an agent there waits for the user.
+  if (thread.agentGroup === true) return false;
   // Blocked tool calls wait until the user has seen them. A delegated thread's outcome goes to
   // its parent instead.
   if (thread.hasUnseenPermissionDenial === true && !isDelegatedAppThread(thread)) return false;
@@ -314,7 +318,8 @@ export function resolveAutoSettlementAt(input: {
 }): DateTime.Utc | null {
   const { thread } = input;
   let pullRequest = input.pullRequest;
-  let savedLinks = thread.pullRequests ?? [];
+  // Without tracking, what a thread last saw of its pull requests says nothing any more.
+  let savedLinks = pullRequestTracking ? (thread.pullRequests ?? []) : [];
   let branchLink: SettlementPullRequestLink | undefined;
   if (pullRequest?.explicitlyLinked) {
     // Threads share a branch lookup, not its ownership. Use the lookup's terminal
@@ -359,10 +364,11 @@ export function resolveAutoSettlementAt(input: {
   // Snooze defers inactivity settlement only; a finished pull request still settles the thread.
   if (isSnoozed(thread, input.nowMs)) return null;
   const hasPullRequest =
-    links.length > 0 ||
-    pullRequest !== null ||
-    thread.linkedPullRequest != null ||
-    thread.branchPullRequest != null;
+    pullRequestTracking &&
+    (links.length > 0 ||
+      pullRequest !== null ||
+      thread.linkedPullRequest != null ||
+      thread.branchPullRequest != null);
   if (input.autoSettleKeepPullRequests === true && hasPullRequest) return null;
   if (input.autoSettleAfterDays === null) return null;
   const snoozedUntilMs = toMillis(thread.snoozedUntil);
@@ -473,7 +479,8 @@ export const make = Effect.gen(function* () {
     const completedRunId = threadId === undefined ? undefined : completedRunIds.get(threadId);
     if (threadId !== undefined) completedRunIds.delete(threadId);
     const settlesWithoutTimer = (thread: ProjectionStore.ProjectionSettlementCandidate) =>
-      isDelegatedAppThread(thread) ||
+      // One a captain took over is still the user's thread, and settles like it.
+      (isDelegatedAppThread(thread) && thread.takenOver == null) ||
       (thread.latestRunQuiet === true && thread.latestRunId === completedRunId);
     // A thread that is not a candidate now (still running) must not keep a merged PR's quiet entry.
     if (mergedPullRequest !== null) yield* pauseQuietReads();
@@ -489,6 +496,8 @@ export const make = Effect.gen(function* () {
     // Merge events resweep all candidates because unlinked threads settle through branch lookup.
     const candidates = threads.filter(
       (thread) =>
+        // A captain is where the user finds its threads, however long it has nothing to say.
+        thread.captain == null &&
         (automaticSettlementEnabled || settlesWithoutTimer(thread)) &&
         isAutoSettlementCandidate(thread, nowMs),
     );
@@ -690,6 +699,8 @@ export const make = Effect.gen(function* () {
     const pullRequestFor = Effect.fnUntraced(function* (
       group: ReadonlyArray<(typeof lookupCandidates)[number]>,
     ) {
+      // Without tracking, threads still settle by time, which no open pull request prevents.
+      if (!pullRequestTracking) return null;
       const thread = group[0]!;
       const reference = thread.linkedPullRequest ?? thread.branchPullRequest;
       if (

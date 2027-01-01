@@ -120,6 +120,15 @@ describe("isAutoSettlementCandidate", () => {
     ).toBe(false);
   });
 
+  it("keeps a thread whose agent waits at a notification, not one that only sent news", () => {
+    const sent = { id: "w1", at: DateTime.formatIso(at(-1_000)) };
+    const settles = (userNotification: SettlementShell["userNotification"]) =>
+      ThreadSettlementService.isAutoSettlementCandidate(shell({ userNotification }), NOW_MS);
+    expect([settles({ ...sent, waits: true }), settles(sent)]).toEqual([false, true]);
+    const group = shell({ agentGroup: true });
+    expect(ThreadSettlementService.isAutoSettlementCandidate(group, NOW_MS)).toBe(false);
+  });
+
   it("keeps snoozed threads snoozed until a fresh failure or timer wake", () => {
     const snoozed = shell({
       snoozedUntil: at(60 * 60 * 1_000),

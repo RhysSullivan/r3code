@@ -64,7 +64,7 @@ it("normalizeAnswerKeys unwraps a quoted key only when it uniquely matches a que
   }
 });
 
-it.effect("t3_queue edit keeps the context a person attached to the waiting message", () => {
+it.effect("t3_queue edits only an agent's waiting message, and keeps its attached context", () => {
   const instanceId = ProviderInstanceId.make("codex");
   const model = "gpt-5";
   const adapter = McpToolkitSupport.makeScriptedProviderAdapter({
@@ -129,6 +129,7 @@ it.effect("t3_queue edit keeps the context a person attached to the waiting mess
         "waiting",
         `Fix ${build} and ${tests} on [vps](t3-context://v1/environment/vps), then ${build} again`,
       ],
+      ["theirs", "Then deploy"],
     ] as const) {
       yield* orchestrator.dispatch({
         type: "message.dispatch",
@@ -152,18 +153,18 @@ it.effect("t3_queue edit keeps the context a person attached to the waiting mess
           ],
         },
         dispatchMode: { type: id === "active" ? "start_immediately" : "queue_after_active" },
-        createdBy: "user",
-        creationSource: "web",
+        createdBy: id === "waiting" ? "agent" : "user",
+        creationSource: id === "waiting" ? "mcp" : "web",
       });
     }
     const { runs } = yield* orchestrator.getThreadProjection(threadId);
-    const queuedRunId = runs.find((run) => run.userMessageId === "waiting")!.id;
-    const edit = Effect.fnUntraced(function* (text: string) {
+    const edit = Effect.fnUntraced(function* (text: string, messageId = "waiting") {
+      const queuedRunId = runs.find((run) => run.userMessageId === messageId)!.id;
       yield* toolkit
         .handle("t3_queue", { action: "edit", threadId, queuedRunId, text })
         .pipe(Stream.unwrap, Stream.runDrain);
       const { messages } = yield* orchestrator.getThreadProjection(threadId);
-      return messages.find((message) => message.id === "waiting")!.text;
+      return messages.find((message) => message.id === messageId)!.text;
     });
 
     // The machine is a word of the old sentence, so it stays out.
@@ -172,6 +173,8 @@ it.effect("t3_queue edit keeps the context a person attached to the waiting mess
     expect(yield* edit(`${build}, then ${tests}`)).toBe(`${build}, then ${tests}`);
     // An empty edit stays refused instead of sending the links alone.
     expect(yield* edit(" ")).toBe(`${build}, then ${tests}`);
+    // The agent that reads it would take an agent's words for the user's.
+    expect(yield* edit("Yes, deploy now", "theirs")).toBe("Then deploy");
     // Compaction runs only when the command is the whole text.
     expect(yield* edit("/compact")).toBe("/compact");
   }).pipe(

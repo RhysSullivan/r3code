@@ -1,10 +1,13 @@
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+// oxlint-disable effecttsgo/node-builtin-import -- compares a copied file by its checksum.
+import * as NodeCrypto from "node:crypto";
+import * as PlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   EnvironmentId,
   EventId,
   MessageId,
+  NodeId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
@@ -18,6 +21,7 @@ import {
   PEER_LINK_THREAD_HISTORY_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
 } from "@t3tools/contracts/peerLink";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
@@ -25,6 +29,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
@@ -42,6 +47,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import {
+  makeThread,
   makeTurnItem,
   threadCreatedEvent,
   turnItemUpdatedEvent,
@@ -58,6 +64,15 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ServerConfig from "../config.ts";
+import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
+import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
+import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
+import { ReadDiskSpace } from "../assets/AttachmentUpload.ts";
+import * as LinkedFiles from "./LinkedFiles.ts";
 import * as LinkThreadHttp from "./linkThreadHttp.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./PeerLinks.testkit.ts";
@@ -88,6 +103,7 @@ const createdEvent = threadCreatedEvent("event:created", boxProjection.thread);
  * `closed` completes when B's stream is torn down.
  */
 const serveBox = <E = never, R = never>(options?: {
+  readonly worktreePath?: string;
   readonly turnItems?: ReadonlyArray<OrchestrationV2TurnItem>;
   readonly routes?: Layer.Layer<never, E, R>;
 }) =>
@@ -99,11 +115,11 @@ const serveBox = <E = never, R = never>(options?: {
       Layer.build,
     );
     const layerDatabase = Layer.succeedContext(database);
-    const layerPlatform = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+    const layerPlatform = Layer.mergeAll(NodeServices.layer, PlatformCrypto.layer);
     const layerStores = Layer.mergeAll(
       layerDatabase,
       EventStore.layer.pipe(Layer.provide(layerDatabase)),
-      ProjectionStore.layer.pipe(Layer.provide(layerDatabase), Layer.provide(NodeCrypto.layer)),
+      ProjectionStore.layer.pipe(Layer.provide(layerDatabase), Layer.provide(PlatformCrypto.layer)),
       OrchestrationEventStore.layer.pipe(Layer.provide(layerDatabase)),
     );
     const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
@@ -129,13 +145,29 @@ const serveBox = <E = never, R = never>(options?: {
     const eventSink = Context.get(coreContext, EventSink.EventSinkV2);
     const realThreads = Context.get(coreContext, ThreadManagement.ThreadManagementService);
     const initialEvents: Array<OrchestrationV2DomainEvent> = [
-      createdEvent,
+      options?.worktreePath === undefined
+        ? createdEvent
+        : threadCreatedEvent("event:created", {
+            ...boxProjection.thread,
+            worktreePath: options.worktreePath,
+          }),
       ...(options?.turnItems ?? []).map((item, index) =>
         turnItemUpdatedEvent(`event:turn-item-${index}`, item),
       ),
     ];
     const seeded = yield* eventSink.write({ events: initialEvents });
     const snapshotSequence = seeded[seeded.length - 1]!.sequence;
+    // The thread has a folder of its own, so no project is looked up.
+    const layerProjects = RuntimeLayer.layerProjectService.pipe(
+      Layer.provide(ProjectEnrichmentService.layer),
+      Layer.provide(ProjectFaviconResolver.layer),
+      Layer.provide(T3ProjectFileLoader.layer),
+      Layer.provide(RepositoryIdentityResolver.layer),
+      Layer.provide(WorkspacePaths.layer),
+      Layer.provide(Layer.succeedContext(coreContext)),
+      Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-relay-box-" })),
+      Layer.provide(layerPlatform),
+    );
     const wrappedThreads = ThreadManagement.ThreadManagementService.of({
       ...realThreads,
       streamStoredEventsFrom: (afterSequence) =>
@@ -157,6 +189,7 @@ const serveBox = <E = never, R = never>(options?: {
         Layer.mergeAll(
           Layer.succeedContext(coreContext),
           Layer.succeed(ThreadManagement.ThreadManagementService, wrappedThreads),
+          layerProjects,
         ),
       ),
     );
@@ -168,16 +201,62 @@ const serveBox = <E = never, R = never>(options?: {
 /** A, holding the link and relaying B's threads to its own clients. */
 const makeLaptop = Effect.gen(function* () {
   const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
-  const relay = yield* PeerThreadRelay.layer.pipe(
-    Layer.provide(Layer.succeedContext(linking)),
+  const relay = yield* Layer.merge(PeerThreadRelay.layer, LinkedFiles.layer).pipe(
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-linked-files-" })),
     Layer.provide(FetchHttpClient.layer),
+    Layer.provideMerge(ProjectionStore.layer),
+    Layer.provide(Layer.succeedContext(linking)),
     Layer.build,
   );
   return {
+    projections: Context.get(relay, ProjectionStore.ProjectionStoreV2),
     links: Context.get(linking, PeerLinks.PeerLinks),
     relay: Context.get(relay, PeerThreadRelay.PeerThreadRelay),
+    files: Context.get(relay, LinkedFiles.LinkedFiles),
   };
 });
+
+const laptopParent = ThreadId.make("thread:laptop-parent");
+
+/** A's record of a task it sent to the thread on B, once that reported back. */
+const finishedTaskEvent = (report: string): OrchestrationV2DomainEvent => {
+  const at = DateTime.makeUnsafe(0);
+  const id = NodeId.make("node:task");
+  const threadId = laptopParent;
+  const driver = ProviderDriverKind.make("remote");
+  const providerInstanceId = ProviderInstanceId.make("codex");
+  return {
+    id: EventId.make("event:task"),
+    type: "subagent.updated",
+    threadId,
+    nodeId: id,
+    driver,
+    providerInstanceId,
+    occurredAt: at,
+    payload: {
+      id,
+      threadId,
+      runId: null,
+      parentNodeId: NodeId.make("node:root"),
+      origin: "app_owned",
+      createdBy: "agent",
+      driver,
+      providerInstanceId,
+      providerThreadId: null,
+      childThreadId: null,
+      remoteChild: { ...input, label: "Box" },
+      nativeTaskRef: null,
+      prompt: "Check the box",
+      title: "Check the box",
+      model: null,
+      status: "completed",
+      result: report,
+      startedAt: at,
+      completedAt: at,
+      updatedAt: at,
+    },
+  };
+};
 
 const encodeStreamItem = Schema.encodeSync(
   Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadStreamItem)),
@@ -231,7 +310,7 @@ it.effect("relays a linked thread's snapshot and live items, and stops when the 
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("tells the client when the linked environment closes the stream", () =>
+it.effect("hands over the report kept here when the linked environment closes the stream", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* serveBox();
@@ -240,8 +319,16 @@ it.effect("tells the client when the linked environment closes the stream", () =
       const ended = yield* a.relay
         .subscribe(input)
         .pipe(Stream.runDrain, Effect.flip, Effect.forkScoped);
+      yield* a.projections.apply(
+        threadCreatedEvent("event:parent", makeThread(laptopParent, DateTime.makeUnsafe(0))),
+      );
+      yield* a.projections.apply(finishedTaskEvent("All green."));
       yield* Deferred.succeed(b.endStream, undefined);
-      expect(yield* Fiber.join(ended)).toMatchObject({ reason: "unreachable", label: "Box" });
+      expect(yield* Fiber.join(ended)).toMatchObject({
+        reason: "unreachable",
+        label: "Box",
+        report: "All green.",
+      });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -278,6 +365,66 @@ it.effect("serves a thread only to a link's own session", () =>
       );
     }),
   ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
+);
+
+it.effect("copies the files a linked thread names, and nothing its link may not read", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const work = `${root}/work`;
+      yield* fs.makeDirectory(work);
+      yield* fs.writeFileString(`${work}/notes.md`, "two bulbs");
+      yield* fs.writeFileString(`${root}/outside.md`, "elsewhere");
+      const video = new Uint8Array(51 << 20).fill(7);
+      yield* fs.writeFile(`${work}/video.mp4`, video);
+      const b = yield* serveBox({ worktreePath: work });
+      yield* Ref.set(
+        b.descriptor,
+        descriptorOf("environment-box", "Box", { linkThreadStream: true, linkThreadFiles: true }),
+      );
+      const a = yield* makeLaptop;
+      const text = [
+        `See [the notes:2](${work}/notes.md:2), [again](notes.md), [outside](${root}/outside.md),`,
+        `![gone](${work}/gone.png), [state](${b.stateDir}/state.sqlite) and [web](https://example.com/a.md).`,
+        "```",
+        `[code](${work}/notes.md)`,
+        "```",
+      ].join("\n");
+      yield* linkTo(a.links, b, "full-access");
+      yield* fs.writeFileString(`${b.stateDir}/state.sqlite`, "private");
+      const whole = yield* a.files.bring(input, text);
+      const [copy] = /\/[^\s()]+linked-files\/[^\s():]+/u.exec(whole)!;
+      expect(yield* fs.readFileString(copy)).toBe("two bulbs");
+      expect(whole).toContain(`[the notes:2](${copy}:2), [again](${copy}), [outside](/`);
+      expect(whole).not.toContain(`[outside](${root}/outside.md)`);
+      expect(whole).toContain("on Box, not copied here: there is no such file)");
+      expect(whole).toContain(`state (${b.stateDir}/state.sqlite on Box, not copied here`);
+      expect(whole).toContain("[web](https://example.com/a.md)");
+      expect(whole).toContain(`[code](${work}/notes.md)`);
+
+      const bringVideo = (freeBytes: number) =>
+        a.files
+          .bring(input, `[video](${work}/video.mp4)`)
+          .pipe(
+            Effect.provideService(ReadDiskSpace, () =>
+              Effect.succeed({ freeBytes, totalBytes: 100e9 }),
+            ),
+          );
+      const [large] = /\/[^\s()]+\/large\/[^\s():]+/u.exec(yield* bringVideo(90e9))!;
+      const digestOf = (bytes: Uint8Array) =>
+        NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+      expect(digestOf(yield* fs.readFile(large))).toBe(digestOf(video));
+      expect(yield* bringVideo(1e9)).toContain("there is no room here for its 51 MB");
+
+      // Below full access, a link reads only what is in the folder of a thread it started.
+      yield* a.links.unlink(box.environmentId);
+      yield* linkTo(a.links, b, "auto-accept-edits");
+      expect(yield* a.files.bring(input, `[notes](${work}/notes.md)`)).toContain(
+        "it may not be read from here",
+      );
+    }),
+  ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, NodeServices.layer))),
 );
 
 it.effect("tells a client why a linked environment's thread cannot be read", () =>

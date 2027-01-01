@@ -13,6 +13,7 @@ import type {
   ProviderApprovalDecision,
   ProviderUserInputAnswers,
 } from "@t3tools/contracts/providerPolicy";
+import { isOrchestrationV2WorkActive } from "@t3tools/contracts/orchestrationV2";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -82,6 +83,12 @@ export type OrchestratorV2ScenarioStep =
       readonly itemStatus?: OrchestrationV2TurnItem["status"];
       /** Look in the threads of the run's provider subagents instead of the run itself. */
       readonly inSubagentThreads?: boolean;
+    }
+  | {
+      readonly type: "await_subagent_turns";
+      readonly threadId: ThreadId;
+      readonly runId: OrchestrationV2Run["id"];
+      readonly count: number;
     }
   | {
       readonly type: "release_replay_gate_after_waiting";
@@ -156,6 +163,8 @@ function commandThreadIds(command: OrchestrationV2Command): ReadonlyArray<Thread
     case "thread.active.reorder":
     case "thread.tag.set":
     case "thread.group.set":
+    case "thread.captain.set":
+    case "thread.captain.assign":
     case "thread.tool-overrides.set":
     case "thread.visit":
     case "thread.mark-unread":
@@ -512,6 +521,34 @@ export function runOrchestratorV2Scenario(
           );
         });
 
+      const waitForSubagentTurns = Effect.fnUntraced(function* (
+        threadId: ThreadId,
+        runId: OrchestrationV2Run["id"],
+        count: number,
+      ) {
+        const deadlineAt = scenarioWaitDeadline();
+        for (let attempts = SCENARIO_WAIT_ATTEMPTS; ; attempts -= 1) {
+          const { subagents } = yield* orchestrator.getThreadProjection(threadId);
+          for (const subagent of subagents) {
+            if (subagent.runId !== runId || subagent.childThreadId === null) continue;
+            const child = yield* orchestrator.getThreadProjection(subagent.childThreadId);
+            const turns = child.nodes.filter((node) => node.kind === "root_turn");
+            if (
+              turns.length >= count &&
+              turns.every((node) => !isOrchestrationV2WorkActive(node.status))
+            )
+              return;
+          }
+          if (scenarioWaitExhausted(attempts, deadlineAt)) {
+            return yield* new OrchestratorV2ScenarioStepError({
+              scenario: scenario.name,
+              step: `await_subagent_turns:${runId}:${count}`,
+            });
+          }
+          yield* yieldToRuntime;
+        }
+      });
+
       const releaseReplayGateAfterWaiting = (
         label: string,
         threadId: ThreadId,
@@ -713,6 +750,9 @@ export function runOrchestratorV2Scenario(
             break;
           case "finish_held_run":
             yield* finishHeldRun(step);
+            break;
+          case "await_subagent_turns":
+            yield* waitForSubagentTurns(step.threadId, step.runId, step.count);
             break;
           case "await_run_turn_item":
             yield* waitForRunTurnItem(

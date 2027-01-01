@@ -71,6 +71,40 @@ describe("queued run delivery order", () => {
     ]);
   });
 
+  it("puts the user's own messages first and leaves the rest in order", () => {
+    const queued = (id: string, ordinal: number, message: object) => ({
+      message: { id: `message:${id}`, createdBy: "agent", ...message },
+      run: {
+        id,
+        ordinal,
+        requestedAt: at(`10:0${ordinal}:00`),
+        status: "queued",
+        userMessageId: `message:${id}`,
+      },
+    });
+    const entries = [
+      queued("agent-1", 1, {}),
+      queued("completion", 2, { delegatedCompletion }),
+      queued("schedule", 3, { createdBy: "user", scheduledTaskId: "task" }),
+      queued("user-1", 4, { createdBy: "user" }),
+      queued("agent-2", 5, {}),
+      queued("user-2", 6, { createdBy: "user" }),
+    ];
+    const projection = {
+      messages: entries.map(({ message }) => message),
+      runs: entries.map(({ run }) => run),
+    } as never;
+
+    expect(queuedRunsInDeliveryOrder(projection).map((run) => run.id)).toEqual([
+      "user-1",
+      "user-2",
+      "agent-1",
+      "completion",
+      "schedule",
+      "agent-2",
+    ]);
+  });
+
   it("keeps manual queue order for queued messages when history holds automatic ones", () => {
     const projection = {
       messages: [

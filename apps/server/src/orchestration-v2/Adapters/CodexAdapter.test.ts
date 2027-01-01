@@ -47,6 +47,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
@@ -76,6 +77,7 @@ import soundWire from "../../provider/testFixtures/codexSoundWire.json" with { t
 import * as ModelManifest from "../../provider/ModelManifest.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
+import { promptDeliveryOf } from "../promptDelivery.ts";
 import { CODEX_DEFAULT_INSTANCE_ID, CODEX_DRIVER_KIND } from "./CodexAdapterSupport.ts";
 import * as CodexAdapter from "./CodexAdapter.ts";
 import {
@@ -384,6 +386,26 @@ describe("CodexAdapter runtime policy", () => {
 });
 
 describe("CodexAdapter native protocol logging", () => {
+  it.effect("keeps Codex's own warnings when raw provider logs are off", () => {
+    const logged: Array<unknown> = [];
+    const capture = Logger.make<unknown, void>(({ message }) => void logged.push(message));
+    return Effect.gen(function* () {
+      const protocolLogger = CodexAdapter.makeCodexAppServerProtocolLogger({
+        nativeEventLogger: undefined,
+        providerSessionId: ProviderSessionId.make("provider-session-1"),
+      });
+      for (const method of ["item/started", "warning"]) {
+        yield* protocolLogger({
+          direction: "incoming",
+          stage: "decoded",
+          payload: { method, params: { message: "low disk" } },
+        });
+      }
+      assert.equal(logged.length, 1);
+      assert.include(JSON.stringify(logged), "low disk");
+    }).pipe(Effect.provide(Logger.layer([capture])));
+  });
+
   it.effect("logs decoded app-server frames once with credentials redacted", () =>
     Effect.gen(function* () {
       const writes: Array<{
@@ -404,11 +426,6 @@ describe("CodexAdapter native protocol logging", () => {
         nativeEventLogger: logger,
         providerSessionId,
       });
-
-      assert.notEqual(protocolLogger, undefined);
-      if (protocolLogger === undefined) {
-        return;
-      }
 
       const startThread = (requestId: number, appThreadId: string, nativeThreadId: string) =>
         Effect.gen(function* () {
@@ -706,6 +723,7 @@ const deriveCodexTurnId = (nativeTurnId: string) =>
 const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(function* (
   options: {
     readonly scenario?: string;
+    readonly instanceId?: ProviderInstanceId;
     readonly client?: FakeCodexClientOptions;
     readonly windowsShellThreads?: Effect.Effect<ReadonlyArray<string>>;
     readonly compatibility?: CodexAdapter.CodexAdapterOptions["compatibility"];
@@ -717,6 +735,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     readonly attachmentsDir?: string;
     readonly runtimePolicy?: Partial<ProviderAdapter.ProviderAdapterRuntimePolicy>;
     readonly ensureThread?: boolean;
+    readonly serverCommands?: CodexAdapter.CodexAdapterOptions["serverCommands"];
   } = {},
 ) {
   const scenario = options.scenario ?? "codex-test";
@@ -732,7 +751,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     ? { ...baseServerConfig, attachmentsDir: options.attachmentsDir }
     : baseServerConfig;
   const adapter = yield* CodexAdapter.makeCodexAdapter({
-    instanceId: CODEX_DEFAULT_INSTANCE_ID,
+    instanceId: options.instanceId ?? CODEX_DEFAULT_INSTANCE_ID,
     settings: DEFAULT_CODEX_SETTINGS,
     environment: {},
     clientFactory: {
@@ -746,6 +765,7 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     ...(options.compatibility === undefined ? {} : { compatibility: options.compatibility }),
     ...(options.onUsageLimits === undefined ? {} : { onUsageLimits: options.onUsageLimits }),
     ...(options.models === undefined ? {} : { models: options.models }),
+    ...(options.serverCommands === undefined ? {} : { serverCommands: options.serverCommands }),
     digest: yield* Digest.Digest,
     fileSystem: yield* FileSystem.FileSystem,
     idAllocator: yield* IdAllocator.IdAllocatorV2,
@@ -931,11 +951,11 @@ describe("CodexAdapter session lifecycle & initialize", () => {
         .ensureThread({ threadId: ThreadId.make("thread-unanswered") })
         .pipe(
           Effect.exit,
-          Effect.timeoutOption("5 minutes"),
+          Effect.timeoutOption("15 minutes"),
           Effect.forkChild({ startImmediately: true }),
         );
       yield* Deferred.await(sent);
-      yield* TestClock.adjust("5 minutes");
+      yield* TestClock.adjust("15 minutes");
 
       const settled = yield* Fiber.join(ensured);
       assert.isTrue(Option.isSome(settled) && failedOnDeadline(settled.value));
@@ -953,9 +973,12 @@ describe("CodexAdapter session lifecycle & initialize", () => {
   );
 
   // regression: #24300 a stopped shared app-server left a loaded thread's next turn pending forever
-  it.effect.each(["config/read", "turn/start"] as const)(
-    "fails a turn whose %s the shared app-server never answers",
-    (hungMethod) =>
+  it.effect.each([
+    ["config/read", "not_taken"],
+    ["turn/start", "unknown"],
+  ] as const)(
+    "fails a turn whose %s the shared app-server never answers, its prompt %s",
+    ([hungMethod, promptDelivery]) =>
       Effect.gen(function* () {
         const sent = yield* Deferred.make<void>();
         let configReadCount = 0;
@@ -980,13 +1003,50 @@ describe("CodexAdapter session lifecycle & initialize", () => {
           .startTurn("Hello")
           .pipe(
             Effect.exit,
-            Effect.timeoutOption("5 minutes"),
+            Effect.timeoutOption("15 minutes"),
             Effect.forkChild({ startImmediately: true }),
           );
         yield* Deferred.await(sent);
-        yield* TestClock.adjust("5 minutes");
+        yield* TestClock.adjust("15 minutes");
         const settled = yield* Fiber.join(outcome);
         assert.isTrue(Option.isSome(settled) && failedOnDeadline(settled.value));
+        assert.equal(
+          Option.isSome(settled) && Exit.isFailure(settled.value)
+            ? promptDeliveryOf(Cause.squash(settled.value.cause))
+            : undefined,
+          promptDelivery,
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each([
+    [
+      "an error",
+      CodexError.CodexAppServerRequestError.fromProtocolError(
+        { code: -32603, message: "No turn" },
+        "turn/start",
+        "3",
+      ),
+      "not_taken",
+    ],
+    [
+      "something T3 cannot read",
+      CodexError.CodexAppServerRequestError.unexpectedPayload("turn/start", "decode-payload", {}),
+      "unknown",
+    ],
+  ] as const)(
+    "knows whether Codex can have a prompt when it answers turn/start with %s",
+    ([answer, failure, promptDelivery]) =>
+      Effect.gen(function* () {
+        const { thread } = yield* openCodexHarness({
+          scenario: `turn-start-answered-with-${answer}`,
+          client: {
+            onRequest: (method, _params, _ctrl, fallback) =>
+              method === "turn/start" ? Effect.fail(failure) : fallback(),
+          },
+        });
+        const error = yield* thread.startTurn("Hello").pipe(Effect.flip);
+        assert.equal(promptDeliveryOf(error), promptDelivery);
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 });
@@ -1018,6 +1078,40 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
         .providerTurns()
         .findLast((providerTurn) => providerTurn.status === "completed");
       assert.equal(completed?.model, CODEX_TEST_MODEL_SELECTION.model);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each([
+    { id: "msg_msg_made_up_0", model: "claude" },
+    { id: "msg_0bc56f1a", model: undefined },
+  ])("a reply with the id $id names $model as the model that answered", ({ id, model }) =>
+    Effect.gen(function* () {
+      const { harness, thread } = yield* openCodexHarness({
+        scenario: `answered-by-${model ?? "gpt"}`,
+        client: {
+          onTurnStart: ({ threadId, turnId, controller }) =>
+            Effect.gen(function* () {
+              yield* controller.emitItem({
+                phase: "completed",
+                threadId,
+                turnId,
+                item: {
+                  type: "agentMessage",
+                  id,
+                  text: "Ship.",
+                  phase: null,
+                  memoryCitation: null,
+                },
+              });
+              yield* controller.completeTurn({ threadId, turnId, status: "completed" });
+            }),
+        },
+      });
+      yield* thread.turn("Review the change.");
+      const completed = harness
+        .providerTurns()
+        .findLast((providerTurn) => providerTurn.status === "completed");
+      assert.equal(completed?.model, model);
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
@@ -2153,6 +2247,7 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
           endpoint: "http://127.0.0.1:43123/mcp",
           authorizationHeader: "Bearer test",
           browserToolsAvailable: true,
+          compactionWorker: true,
           tools: tools(role),
           refreshGatewayTools: (thread) =>
             Effect.gen(function* () {
@@ -2197,7 +2292,7 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
           },
         });
         const id = nativeThreadId();
-        yield* thread.turn("Read.");
+        yield* thread.turn("Read.", { parentThreadId: ThreadId.make("parent") });
         role = "sender";
         yield* thread.turn("Wait.");
         // New routes would drop the MCP sessions the running work holds.
@@ -2230,6 +2325,8 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
           ],
         );
         assert.include(requests[3]?.params, { threadId: id });
+        // Switching back to an ordinary chat must also wait for the command.
+        assert.notNestedProperty(requests[3]?.params, "config.model_auto_compact_token_limit");
         assert.nestedPropertyVal(
           requests[3]?.params,
           "config.mcp_servers\\.notes.url",
@@ -3718,6 +3815,106 @@ describe("CodexAdapter compaction, hooks, audio, effort & thread resume", () => 
           readonly config?: Record<string, unknown>;
         };
         assert.equal(unreadStart.config?.["features.async_compaction"], true);
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each([
+    { worker: true, background: true, custom: false, window: 872_000 },
+    { worker: true, background: true, custom: false, window: null },
+    { worker: true, background: false, custom: false, window: 872_000 },
+    { worker: true, background: true, custom: true, window: 872_000 },
+    { worker: false, background: true, custom: false, window: 872_000 },
+  ])(
+    "sets the worker limit on start and model switch ($worker, $background, $custom, $window)",
+    ({ worker, background, custom, window }) =>
+      Effect.gen(function* () {
+        const scenario = "worker-compaction";
+        const threadId = ThreadId.make(`thread-${scenario}`);
+        yield* (yield* McpProviderSessions.McpProviderSessions).set({
+          environmentId: EnvironmentId.make("environment-codex-mcp"),
+          threadId,
+          compactionWorker: worker,
+          providerSessionId: `provider-session-${scenario}`,
+          providerInstanceId: CODEX_DEFAULT_INSTANCE_ID,
+          endpoint: "http://127.0.0.1:43123/mcp",
+          authorizationHeader: "Bearer test",
+          browserToolsAvailable: true,
+        });
+        const { harness, thread, controller } = yield* openCodexHarness({
+          scenario,
+          backgroundCompaction: Effect.succeed(background),
+          client: {
+            onRequest: (method, _params, _ctrl, fallback) => {
+              if (method === "config/read")
+                return Effect.succeed({
+                  config: {
+                    model_context_window: window,
+                    ...(custom ? { model_auto_compact_token_limit: 300_000 } : {}),
+                  },
+                  origins: {},
+                });
+              return fallback();
+            },
+          },
+        });
+        yield* harness.session.resumeThread({
+          providerThread: thread.currentProviderThread(),
+          modelSelection: { ...CODEX_TEST_MODEL_SELECTION, model: "another-model" },
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        const loads = controller
+          .requests()
+          .filter((r) => r.method === "thread/start" || r.method === "thread/resume");
+        assert.lengthOf(loads, 2);
+        for (const request of loads) {
+          const { config } = request.params as { config: Record<string, unknown> };
+          assert.equal(
+            config.model_auto_compact_token_limit,
+            worker && !custom ? 500_000 : undefined,
+          );
+          assert.notProperty(config, "model_context_window");
+          assert.deepEqual(
+            config["features.async_compaction"],
+            !background
+              ? undefined
+              : custom
+                ? true
+                : {
+                    enabled: true,
+                    model_async_compact_threshold_percent: worker && window ? 54 : 85,
+                  },
+          );
+        }
+        if (worker && !custom && background) {
+          // A new account opens a separate app-server with its own config.
+          const instanceId = ProviderInstanceId.make("codex-second");
+          const sessions = yield* McpProviderSessions.McpProviderSessions;
+          const session = yield* sessions.read(threadId);
+          assert.isDefined(session);
+          yield* sessions.set({ ...session, providerInstanceId: instanceId });
+          const other = yield* openCodexHarness({
+            scenario,
+            instanceId,
+            ensureThread: false,
+            client: {
+              onRequest: (method, _params, _ctrl, fallback) =>
+                method === "config/read"
+                  ? Effect.succeed({
+                      config: { model_auto_compact_token_limit: 200_000 },
+                      origins: {},
+                    })
+                  : fallback(),
+            },
+          });
+          yield* other.harness.session.resumeThread({
+            providerThread: { ...thread.currentProviderThread(), providerInstanceId: instanceId },
+            modelSelection: { ...CODEX_TEST_MODEL_SELECTION, instanceId },
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          const resume = other.controller.requests().find((r) => r.method === "thread/resume");
+          assert.isDefined(resume);
+          assert.notNestedProperty(resume.params, "config.model_auto_compact_token_limit");
+        }
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
@@ -5913,6 +6110,235 @@ describe("CodexAdapter background commands, Stop containment & MCP apps", () => 
         continuationRequests.map((request) => request.detail?.trim().split("\n").at(-1)),
         [...woken],
       );
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  // A finished delegate settles, which unloads its Codex thread and kills what it left running.
+  const openWaitHarness = Effect.fnUntraced(function* (options: {
+    readonly terminalGone?: boolean;
+    readonly otherCommand?: boolean;
+    readonly serverCommands?: CodexAdapter.CodexAdapterOptions["serverCommands"];
+    readonly beforeTurnEnds?: Effect.Effect<void>;
+  }) {
+    const command = {
+      id: "bg-cmd",
+      command: BG_COMMAND,
+      processId: "4242",
+    };
+    const opened = yield* openCodexHarness({
+      scenario: "codex-bg-wait",
+      ...(options.serverCommands === undefined ? {} : { serverCommands: options.serverCommands }),
+      client: {
+        onTurnStart: ({ threadId, turnId, controller }) =>
+          Effect.gen(function* () {
+            yield* controller.emitCommand({ threadId, turnId, ...command, status: "inProgress" });
+            if (options.otherCommand === true) {
+              yield* controller.emitCommand({
+                threadId,
+                turnId,
+                id: "watch-cmd",
+                command: "./watch.sh",
+                processId: "4243",
+                status: "inProgress",
+              });
+            }
+            if (options.beforeTurnEnds !== undefined) {
+              yield* controller.schedule(
+                options.beforeTurnEnds.pipe(
+                  Effect.andThen(
+                    controller.completeTurn({ threadId, turnId, status: "completed" }),
+                  ),
+                ),
+              );
+              return;
+            }
+            yield* controller.completeTurn({ threadId, turnId, status: "completed" });
+          }),
+        onRequest: (method, _params, _ctrl, fallback) =>
+          method === "thread/backgroundTerminals/list"
+            ? Effect.succeed({
+                data:
+                  options.terminalGone === true
+                    ? []
+                    : [{ processId: "4242" }, { processId: "4243" }],
+                nextCursor: null,
+              })
+            : method === "thread/backgroundTerminals/terminate"
+              ? Effect.succeed({ terminated: true })
+              : fallback(),
+      },
+    });
+    const rosters = () =>
+      opened.harness
+        .eventsOf("provider_thread.updated")
+        .map((event) =>
+          (event.providerThread.pendingBackgroundTasks ?? []).map((task) => [
+            task.taskId,
+            task.awaited === true,
+          ]),
+        );
+    const awaitEmptyRoster = opened.harness.awaitEventOf(
+      "provider_thread.updated",
+      (event) => event.providerThread.pendingBackgroundTasks?.length === 0,
+    );
+    const exit = opened.controller.emitCommand({
+      threadId: opened.nativeThreadId(),
+      turnId: "fake-codex-turn-1",
+      ...command,
+      status: "completed",
+      aggregatedOutput: "CODEX_BG_WAKE_DONE\n",
+    });
+    return { ...opened, rosters, awaitEmptyRoster, exit };
+  });
+  const parentThreadId = ThreadId.make("thread-codex-bg-parent");
+
+  it.effect("a delegated turn waits for its command until the wake is dispatched", () =>
+    Effect.gen(function* () {
+      const { harness, thread, continuationSignal, rosters, awaitEmptyRoster, exit } =
+        yield* openWaitHarness({});
+      yield* thread.turn("Start bg.", { parentThreadId });
+      const listed = harness
+        .events()
+        .findIndex(
+          (event) =>
+            event.type === "provider_thread.updated" &&
+            (event.providerThread.pendingBackgroundTasks?.length ?? 0) > 0,
+        );
+      const ended = harness.events().findIndex((event) => event.type === "turn.terminal");
+      assert.isAtLeast(listed, 0);
+      assert.isBelow(listed, ended);
+
+      yield* exit;
+      const wake = yield* Queue.take(continuationSignal);
+      assert.include(wake.detail ?? "", "CODEX_BG_WAKE_DONE");
+      assert.deepEqual(rosters().at(-1), [["bg-cmd", true]]);
+      yield* wake.dispatchIfCurrent!(Effect.void);
+      yield* awaitEmptyRoster;
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("a delegated turn waits for its watch script but not for its dev server", () =>
+    Effect.gen(function* () {
+      const { harness, thread, continuationRequests, exit } = yield* openWaitHarness({
+        serverCommands: () => Effect.succeed(new Set(["bg-cmd"])),
+        otherCommand: true,
+      });
+      yield* thread.turn("Start both.", { parentThreadId });
+      yield* harness.awaitEventOf(
+        "provider_thread.updated",
+        (event) =>
+          event.providerThread.pendingBackgroundTasks?.map((task) => task.taskId).join() ===
+          "watch-cmd",
+      );
+
+      // T3 unloads a finished delegate, which kills its server before Codex closes the thread.
+      yield* harness.session.unloadThread!({ providerThread: thread.currentProviderThread() });
+      yield* exit;
+      yield* harness.awaitEventOf(
+        "turn_item.updated",
+        (event) =>
+          event.turnItem.type === "command_execution" && event.turnItem.status === "completed",
+      );
+      assert.isEmpty(continuationRequests);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("archiving a delegate ends its wait, and a late exit does not wake it", () =>
+    Effect.gen(function* () {
+      const {
+        harness,
+        thread,
+        continuationRequests,
+        awaitEmptyRoster,
+        exit,
+        hasPendingBackgroundWork,
+      } = yield* openWaitHarness({});
+      yield* thread.turn("Start bg.", { parentThreadId });
+      yield* harness.session.unloadThread!({
+        providerThread: thread.currentProviderThread(),
+        archive: true,
+      });
+      yield* awaitEmptyRoster;
+      yield* exit;
+      assert.isFalse(yield* hasPendingBackgroundWork);
+      assert.isEmpty(continuationRequests);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("Stop ends a delegated turn's wait without waking it", () =>
+    Effect.gen(function* () {
+      const { harness, thread, continuationRequests, awaitEmptyRoster, hasPendingBackgroundWork } =
+        yield* openWaitHarness({});
+      const { terminal } = yield* thread.turn("Start bg.", { parentThreadId });
+      yield* harness.session.interruptTurn({
+        providerThread: thread.currentProviderThread(),
+        providerTurnId: terminal.providerTurnId,
+        requestRuntimeRestart: true,
+      });
+      yield* awaitEmptyRoster;
+      assert.isFalse(yield* hasPendingBackgroundWork);
+      assert.isEmpty(continuationRequests);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect.each([
+    { delegated: true, awaited: false, expected: [] },
+    { delegated: false, awaited: undefined, expected: [] },
+    { delegated: false, awaited: true, expected: [["bg-cmd", true]] },
+  ] as const)(
+    "lists a running command as awaited ($expected) when delegated=$delegated and the agent says $awaited",
+    ({ delegated, awaited, expected }) =>
+      Effect.gen(function* () {
+        const marked = yield* Deferred.make<void>();
+        const { harness, thread, rosters } = yield* openWaitHarness({
+          beforeTurnEnds: Deferred.await(marked),
+        });
+        const turn = yield* thread.startTurn("Start bg.", delegated ? { parentThreadId } : {});
+        yield* harness.awaitEventOf(
+          "turn_item.updated",
+          (event) => event.turnItem.type === "command_execution",
+        );
+        if (awaited !== undefined) {
+          const { matched } = yield* harness.session.awaitBackgroundTasks!({
+            providerThread: thread.currentProviderThread(),
+            // The session id Codex showed the agent.
+            taskIds: ["4242", "unknown"],
+            awaited,
+          });
+          assert.deepEqual(matched, ["4242"]);
+        }
+        yield* Deferred.succeed(marked, undefined);
+        yield* turn.awaitTerminal();
+        assert.deepEqual(
+          rosters().at(-1) ?? [],
+          [...expected].map((task) => [...task]),
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("wakes for a command the agent waits for when Codex lost its exit", () =>
+    Effect.gen(function* () {
+      const marked = yield* Deferred.make<void>();
+      const { harness, thread, continuationSignal, awaitEmptyRoster } = yield* openWaitHarness({
+        terminalGone: true,
+        beforeTurnEnds: Deferred.await(marked),
+      });
+      const turn = yield* thread.startTurn("Start bg.", { parentThreadId });
+      yield* harness.awaitEventOf(
+        "turn_item.updated",
+        (event) => event.turnItem.type === "command_execution",
+      );
+      yield* harness.session.awaitBackgroundTasks!({
+        providerThread: thread.currentProviderThread(),
+        taskIds: ["4242"],
+        awaited: true,
+      });
+      yield* Deferred.succeed(marked, undefined);
+      yield* turn.awaitTerminal();
+      const wake = yield* Queue.take(continuationSignal);
+      assert.include(wake.detail ?? "", "did not report its exit code");
+      yield* wake.dispatchIfCurrent!(Effect.void);
+      yield* awaitEmptyRoster;
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 

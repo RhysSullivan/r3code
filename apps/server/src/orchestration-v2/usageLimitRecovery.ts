@@ -79,6 +79,7 @@ export function limitRecoveryCommand(
     // A per-thread resume of the run a refused continuation retries still applies.
     const resumes =
       (autoResume && !thread.lineage.workflowStep) ||
+      thread.alwaysResumes === true ||
       (recovery?.autoResume === true && recovery.runId === thread.refusedContinuationOfRunId);
     if (!resumes && (!snooze || resetMs <= nowMs)) return null;
     return {

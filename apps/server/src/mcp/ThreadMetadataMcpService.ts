@@ -140,7 +140,8 @@ const make = Effect.gen(function* () {
           ),
         ),
       );
-    if (shell === null || shell.deletedAt !== null) {
+    // Only the user renames a group chat; what others may know of one is up to the group.
+    if (shell === null || shell.deletedAt !== null || shell.agentGroup === true) {
       return yield* threadNotFound(
         threadManagement,
         scope,

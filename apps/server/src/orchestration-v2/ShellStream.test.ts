@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 import type { ApplicationStoredEvent } from "@t3tools/contracts/applicationEvent";
-import { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
@@ -28,10 +28,14 @@ import {
   composeShellStreamWithEnrichment,
   dedupeShellEnrichment,
   diffThreadShell,
+  groupShellEvents,
   guardShellChains,
+  holdProgress,
   loadSubscriberShellSnapshot,
   omitIdleSubagentShells,
   omitOlderSettledShells,
+  APP_SHELL_WINDOW,
+  type ShellApplicationEvent,
   shellStreamItemFromEnrichmentRefresh,
   shellStreamItemFromThreadShell,
   shellStreamItemsFromInitialSnapshot,
@@ -146,6 +150,23 @@ describe("subagent shell events", () => {
       shouldPublishShellApplicationEvent(stored("new-child", "thread.deleted"), subagents),
     ).toBe(true);
     expect(subagents.has("new-child")).toBe(true);
+  });
+
+  it("follows a thread to and from the captain that runs it", () => {
+    const subagents = new Set<string>();
+    const moved = (relationshipToParent: string | null) =>
+      ({
+        event: {
+          threadId: "thread",
+          type: "thread.metadata-updated",
+          payload: { lineage: { relationshipToParent } },
+        },
+      }) as ApplicationStoredEvent;
+    const transcript = stored("thread", "turn-item.updated");
+    expect(shouldPublishShellApplicationEvent(moved("subagent"), subagents)).toBe(true);
+    expect(shouldPublishShellApplicationEvent(transcript, subagents)).toBe(false);
+    expect(shouldPublishShellApplicationEvent(moved(null), subagents)).toBe(true);
+    expect(shouldPublishShellApplicationEvent(transcript, subagents)).toBe(true);
   });
 });
 
@@ -264,6 +285,74 @@ describe("omitIdleSubagentShells", () => {
   });
 });
 
+describe("an app's list", () => {
+  const working = (itemCount: number, overrides: Partial<OrchestrationV2ThreadShell> = {}) =>
+    shellFixture({
+      id: ThreadId.make("worker"),
+      activeRunId: RunId.make("run"),
+      itemCount,
+      visibleItemCount: itemCount,
+      ...overrides,
+    });
+  const updated = (thread: OrchestrationV2ThreadShell, sequence: number) =>
+    ({ kind: "thread.updated", sequence, location: "active", thread }) as const;
+
+  it.effect("gets the steps of a run at work only with other news, and never misses one", () =>
+    Effect.gen(function* () {
+      const other = (sequence: number) =>
+        updated(shellFixture({ id: ThreadId.make("other"), title: `News ${sequence}` }), sequence);
+      const sent = yield* Stream.make(
+        updated(working(1), 1),
+        updated(working(2), 2),
+        updated(working(3), 3),
+        other(4),
+        updated(working(4), 5),
+        updated(working(5, { activeRunId: null }), 6),
+        updated(working(6), 7),
+        updated(working(7), 8),
+      ).pipe(holdProgress, Stream.runCollect);
+      // Whoever resumes from 4 has the third step, and from 7 on the server replays the last one.
+      expect(Array.from(sent, (item) => "sequence" in item && item.sequence)).toEqual([
+        1, 3, 4, 6, 7,
+      ]);
+    }),
+  );
+
+  it.effect("takes changes together, but answers the user's own command at once", () =>
+    Effect.gen(function* () {
+      const events = yield* Queue.unbounded<ShellApplicationEvent>();
+      const groups: Array<ReadonlyArray<number>> = [];
+      yield* Stream.fromQueue(events).pipe(
+        groupShellEvents(APP_SHELL_WINDOW),
+        Stream.runForEach((group) =>
+          Effect.sync(() => groups.push(group.map(({ sequence }) => sequence))),
+        ),
+        Effect.forkScoped,
+      );
+      const change = (sequence: number, acknowledges = false): ShellApplicationEvent => ({
+        sequence,
+        event: { threadId: ThreadId.make("worker") },
+        ...(acknowledges && { acknowledgesCommand: true as const }),
+      });
+      yield* Queue.offerAll(events, [change(1), change(2)]);
+      yield* TestClock.adjust("1 second");
+      expect(groups).toEqual([]);
+      yield* TestClock.adjust("1 second");
+      expect(groups).toEqual([[1, 2]]);
+      yield* Queue.offerAll(events, [change(3), change(4, true)]);
+      yield* TestClock.adjust("1 millis");
+      yield* Queue.offer(events, {
+        aggregateKind: "project",
+        aggregateId: ProjectId.make("project"),
+        type: "project.created",
+        sequence: 5,
+      });
+      yield* TestClock.adjust("1 millis");
+      expect(groups).toEqual([[1, 2], [3, 4], [5]]);
+    }).pipe(Effect.scoped),
+  );
+});
+
 describe("guardShellChains", () => {
   const thread = (id: string, parent: string | null, live = false) =>
     shellFixture({
@@ -297,6 +386,7 @@ describe("guardShellChains", () => {
   const run = (
     items: ReadonlyArray<OrchestrationV2ShellStreamItem>,
     current: ReadonlyArray<OrchestrationV2ThreadShell> = [root, upper, middle, child, direct],
+    heldAncestors?: Parameters<typeof guardShellChains>[1],
   ) =>
     Effect.gen(function* () {
       let loads = 0;
@@ -306,6 +396,7 @@ describe("guardShellChains", () => {
             loads++;
             return snapshotOf(120, current).snapshot;
           }),
+          heldAncestors,
         ),
         Stream.runCollect,
       );
@@ -364,6 +455,37 @@ describe("guardShellChains", () => {
         loads: 1,
         sent: ["snapshot@4", "thread.removed", "snapshot@120", "child@121"],
       });
+    }),
+  );
+
+  it.effect("a resume sends no snapshot for chains the client says it holds", () =>
+    Effect.gen(function* () {
+      const held = [
+        [root.id, null],
+        [upper.id, root.id],
+        [middle.id, upper.id],
+      ] as const;
+      expect(yield* run([updated(child, 111)], undefined, held)).toEqual({
+        loads: 0,
+        sent: ["child@111"],
+      });
+      expect(yield* run([updated(child, 111)], undefined, held.slice(0, 2))).toEqual({
+        loads: 1,
+        sent: ["snapshot@120"],
+      });
+      // An ancestor taken away further up has to come back, also below a child already sent.
+      const sibling = { ...child, id: ThreadId.make("sibling") };
+      expect(
+        yield* run(
+          [
+            updated(child, 109),
+            { kind: "thread.removed", sequence: 110, location: "active", threadId: upper.id },
+            updated(sibling, 111),
+          ],
+          undefined,
+          held,
+        ),
+      ).toEqual({ loads: 1, sent: ["child@109", "thread.removed", "snapshot@120"] });
     }),
   );
 

@@ -48,6 +48,7 @@ import {
   spawnAndCollect,
   type ServerProviderDraft,
 } from "@t3tools/provider-core/server/snapshotProbe";
+import { claudeProcessExit } from "./ClaudeProcessExit.ts";
 import { resolveClaudeSdkExecutablePath } from "./Drivers/ClaudeExecutable.ts";
 import {
   claudeSignedOutMessage,
@@ -525,6 +526,10 @@ class ClaudeCapabilitiesProbeSdkError extends Schema.TaggedError<ClaudeCapabilit
   }
 }
 
+/** How Claude Code exited, without its stderr, which can hold secrets. */
+const claudeProbeExit = (error: { readonly _tag: string; readonly cause?: unknown }) =>
+  error._tag === "ClaudeCapabilitiesProbeSdkError" ? claudeProcessExit(error.cause) : undefined;
+
 const CLAUDE_LAUNCH_ARG_AUTH_ENV = [
   "ANTHROPIC_API_KEY",
   "ANTHROPIC_AUTH_TOKEN",
@@ -758,13 +763,30 @@ const probeClaudeCapabilities = (
     ),
     Effect.onError(() => abortProbe),
     Effect.tapError((error) =>
-      Effect.logWarning("Claude capability probe failed.", { errorTag: error._tag }),
+      Effect.logWarning("Claude capability probe failed.", {
+        errorTag: error._tag,
+        processExit: claudeProbeExit(error)?.status,
+      }),
     ),
     Effect.scoped,
   );
 };
 
 type ClaudeCapabilitiesProbeError = Effect.Error<ReturnType<typeof probeClaudeCapabilities>>;
+
+function claudeProbeFailureMessage(
+  failure: ClaudeCapabilitiesProbeError,
+  claudeSettings: ClaudeSettings,
+): string {
+  const exit = claudeProbeExit(failure);
+  if (!exit) return "Claude Agent CLI failed while checking account status.";
+  // `--version` already succeeded, so a launcher that fails here usually mishandles other arguments.
+  const hint =
+    claudeSettings.binaryPath === "claude"
+      ? ""
+      : " Check the custom binary path in this provider's settings.";
+  return `Claude Agent CLI failed while checking account status: ${exit.status}.${hint}`;
+}
 
 const runClaudeCommand = Effect.fn("runClaudeCommand")(function* (
   claudeSettings: ClaudeSettings,
@@ -1004,7 +1026,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         message: probeFailure
           ? Cause.isTimeoutError(probeFailure)
             ? `Timed out after ${resolveProviderProbeTimeoutMs("claude", CAPABILITIES_PROBE_TIMEOUT_MS, resolvedEnvironment) / 1_000}s while checking Claude account status.`
-            : "Claude Agent CLI failed while checking account status."
+            : claudeProbeFailureMessage(probeFailure, claudeSettings)
           : "Could not verify Claude authentication status from initialization result.",
       },
     });

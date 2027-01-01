@@ -94,6 +94,7 @@ import {
   antigravityApprovalPresentation,
   normalizeAntigravityToolCall,
 } from "../../provider/acp/AntigravityProtocol.ts";
+import { promptDeliveryOf } from "../promptDelivery.ts";
 
 const layerTest = AdapterHarness.testLayer();
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -1535,6 +1536,7 @@ describe("AcpAdapter", () => {
           (error as ProviderAdapter.ProviderAdapterTurnStartError).refusedBeforePrompt,
           true,
         );
+        assert.equal(promptDeliveryOf(error), "not_taken");
         assert.isAtLeast(reopenAttempts, 1);
         assert.isEmpty(acp.controller().prompts());
       }).pipe(Effect.provide(layerTest)),
@@ -5596,6 +5598,7 @@ describe("AcpAdapter", () => {
         .flatMap((block) => (block.type === "text" ? [block.text] : []))
         .join("\n");
       assert.include(text, `[Attached image "screenshot.png" is saved at: ${screenshotPath}]`);
+      assert.include(text, 'You cannot see the image "screenshot.png"');
       assert.include(text, `[Attached file "voice.wav" is saved at: ${recordingPath}]`);
       assert.include(text, `[Attached file "empty.wav" is saved at: ${emptyPath}]`);
     }).pipe(Effect.provide(layerTest)),

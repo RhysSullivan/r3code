@@ -14,6 +14,7 @@ import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as DeviceService from "../../../device/DeviceService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -344,6 +345,20 @@ const handlers = {
       }
       const hostId = yield* resolveHostId(state.hosts, input.hostId);
       const target = yield* pickDevice(state, { ...input, hostId });
+      // This folder switches simulators off for agents, who still get one that is already started.
+      // The user's own Device panel does not come through here.
+      if (target.platform === "ios" && !target.booted) {
+        const fs = yield* FileSystem.FileSystem;
+        const lending = `${(yield* HostProcess.Environment).HOME}/.local/state/ios-sim`;
+        if (yield* fs.exists(lending).pipe(Effect.orElseSucceed(() => false))) {
+          const hold = yield* fs.readFileString(`${lending}/HOLD`).pipe(Effect.option);
+          return yield* new DeviceToolUnavailableError({
+            reason: Option.isSome(hold)
+              ? `iOS simulators are on hold on this Mac. ${hold.value.trim()}`
+              : "iOS simulators are switched off for agents on this Mac. Check with automated tests and the web version at phone size, and report the phone check as not done.",
+          });
+        }
+      }
       // Resolve consent and agent connectivity before booting or registering a session.
       if (!(yield* devices.agentReadinessIfSupported(target.hostId))) {
         return yield* new DeviceToolUnavailableError({

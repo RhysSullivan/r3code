@@ -37,7 +37,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import {
   ProviderAdapterTurnStartError,
   type ProviderAdapterError,
-  type ProviderAdapterEvent,
+  type ProviderAdapterStreamEvent,
   type ProviderAdapterTurnInput,
   ProviderCompactionUnsupportedError,
   ProviderAdapterRuntimePolicy,
@@ -284,7 +284,7 @@ const runKiroScript = Effect.fn("runKiroScript")(function* (input: {
     send: AcpSessionRuntime.AcpSessionRuntime["Service"]["cancel"],
   ) => AcpSessionRuntime.AcpSessionRuntime["Service"]["cancel"];
   readonly drive: (session: {
-    readonly events: Stream.Stream<ProviderAdapterEvent, ProviderAdapterError>;
+    readonly events: Stream.Stream<ProviderAdapterStreamEvent, ProviderAdapterError>;
     readonly startTurn: Effect.Effect<void, ProviderAdapterError>;
     /** Starts turn `ordinal` (from 1) on `model`, with `options` if given. */
     readonly startTurnOn: (
@@ -449,14 +449,14 @@ AdapterContract.suite("KiroAdapter", {
   forkThread: kiroContractDriver.basicTurn,
 });
 
-const collectTurn = (events: Stream.Stream<ProviderAdapterEvent, ProviderAdapterError>) =>
+const collectTurn = (events: Stream.Stream<ProviderAdapterStreamEvent, ProviderAdapterError>) =>
   events.pipe(
     Stream.takeUntil((event) => event.type === "turn.terminal"),
     Stream.runCollect,
     Effect.map((collected) => Array.from(collected)),
   );
 
-const terminalStatus = (events: ReadonlyArray<ProviderAdapterEvent>) => {
+const terminalStatus = (events: ReadonlyArray<ProviderAdapterStreamEvent>) => {
   const terminal = events.find((event) => event.type === "turn.terminal");
   return terminal?.type === "turn.terminal" ? terminal.status : undefined;
 };
@@ -826,7 +826,7 @@ describe("KiroAdapter early Stop", () => {
     frame: { kind: "notification", method: "session/cancel", params: { sessionId: SESSION_ID } },
   };
   const cancelled = answer("session/prompt", { stopReason: "cancelled" });
-  const runningProviderTurnId = (event: ProviderAdapterEvent) =>
+  const runningProviderTurnId = (event: ProviderAdapterStreamEvent) =>
     event.type === "provider_turn.updated" && event.providerTurn.status === "running"
       ? event.providerTurn.id
       : undefined;

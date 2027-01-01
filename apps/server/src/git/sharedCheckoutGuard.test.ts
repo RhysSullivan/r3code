@@ -157,6 +157,7 @@ describe("assertCheckoutIdle", () => {
                   }),
                 ),
           detect,
+          isGitRepository: (cwd) => detect({ cwd }).pipe(Effect.map((handle) => handle !== null)),
           resolve: (resolveInput) =>
             detect(resolveInput).pipe(
               Effect.filterOrFail(

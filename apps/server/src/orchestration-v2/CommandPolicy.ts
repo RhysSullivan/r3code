@@ -9,6 +9,7 @@ import {
   type OrchestrationV2Run,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ThreadProjection,
+  isNativeMaintenanceCommand,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
@@ -76,19 +77,6 @@ export function isProviderSignOutPrompt(message: {
   readonly attachments: ReadonlyArray<ChatAttachment>;
 }): boolean {
   return message.attachments.length === 0 && message.text.trim().toLowerCase() === "/logout";
-}
-
-export function isNativeMaintenanceCommand(message: {
-  readonly text: string;
-  readonly attachments: ReadonlyArray<ChatAttachment>;
-  readonly context?:
-    | import("@t3tools/contracts/composerContext").OrchestrationMessageContext
-    | undefined;
-}): boolean {
-  return (
-    message.attachments.length === 0 &&
-    ["/compact", "/logout"].includes(message.text.trim().toLowerCase())
-  );
 }
 
 /**
@@ -188,6 +176,20 @@ export function canForkBusySourceNatively(
     capabilities.threads.canForkWhileSourceRunning === true &&
     (hasNativeTurnBoundary || !capabilities.turns.exposesNativeTurnId)
   );
+}
+
+/** The active run whose provider turn has not begun, and will take messages once it has. */
+export function startingRun(
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "providerTurns">,
+): OrchestrationV2Run | undefined {
+  const run = projection.runs.findLast(isActiveRun);
+  if (run === undefined || run.status === "waiting") return undefined;
+  return run.status !== "running" ||
+    projection.providerTurns.every(
+      (turn) => turn.runAttemptId !== run.activeAttemptId || turn.status === "pending",
+    )
+    ? run
+    : undefined;
 }
 
 /** The run a follow-up to a finished child binds to: the latest active one, else the last that ran. */

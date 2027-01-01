@@ -1,4 +1,7 @@
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- the same digest as the code under test.
+import * as NodeCrypto from "node:crypto";
+
+import * as NodeCryptoServices from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -25,6 +28,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -64,7 +68,7 @@ import * as ProjectionReplay from "../../testkit/ProjectionReplay.ts";
 const database = SqlitePersistence.layerMemory;
 const eventStoreProvided = EventStore.layer.pipe(Layer.provideMerge(database));
 const projectionStoreProvided = ProjectionStore.layer.pipe(
-  Layer.provide(NodeCrypto.layerDigest),
+  Layer.provide(NodeCryptoServices.layerDigest),
   Layer.provideMerge(database),
 );
 const stores = Layer.mergeAll(database, eventStoreProvided, projectionStoreProvided);
@@ -565,7 +569,7 @@ it.effect("steps of idle threads go and everything a person reads stays", () =>
     assert.deepEqual(yield* remaining, [kept, all, all, all, all, all]);
     yield* TestClock.adjust("28 days");
     yield* pruneSteps;
-    // A file restore reads a side chat's steps, a running thread is not idle, and a live fork of a
+    // A side chat keeps its steps, a running thread is not idle, and a live fork of a
     // deleted fork still shows the first thread's steps.
     assert.deepEqual(yield* remaining, [kept, kept, all, all, all, all]);
   }).pipe(Effect.provide(layerTest)),
@@ -665,6 +669,495 @@ it.effect("output from before a compaction shrinks two days later, once", () =>
     assert.isBelow(JSON.stringify(tool).length, 6_000);
     assert.equal((yield* pruneSteps).expiredOutputCount, 0);
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("an idle thread keeps its steps and inputs, and loses only long output", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const sql = yield* SqlClient.SqlClient;
+    const log = "line\n".repeat(4_000);
+    const content = "x".repeat(20_000);
+    const make = Effect.fnUntraced(function* (name: string, options: object) {
+      const threadId = ThreadId.make(`thread:idle:${name}`);
+      const tool = (id: string, ordinal: number, extra: object = {}) =>
+        makeDynamicToolItem(threadId, TurnItemId.make(`${name}:${id}`), now, {
+          ordinal,
+          input: { content },
+          output: { text: log },
+          ...extra,
+        });
+      const { toolName: _t, input: _i, output: _o, type: _y, ...base } = tool("command", 1);
+      const command = { ...base, type: "command_execution" as const, input: content, output: log };
+      const screenshot = { type: "image", mimeType: "image/png", data: "A".repeat(20_000) };
+      const picture = `iVBORw0KGgo${"A".repeat(20_000)}`;
+      const wrapped = JSON.stringify({ content: [{ type: "image", data: picture }] });
+      const items: ReadonlyArray<OrchestrationV2TurnItem> = [
+        command,
+        tool("tool", 2),
+        // From here on, everything stays as it is.
+        tool("failed", 3, { status: "failed" }),
+        tool("error", 4, { output: { isError: true, content: [{ type: "text", text: log }] } }),
+        tool("screenshot", 5, { output: { content: [screenshot] } }),
+        tool("short", 6, { output: { text: "ok" } }),
+        { ...command, id: TurnItemId.make(`${name}:exit`), ordinal: 7, exitCode: 2 },
+        {
+          ...base,
+          id: TurnItemId.make(`${name}:thinking`),
+          ordinal: 8,
+          type: "reasoning",
+          text: log,
+          streaming: false,
+        },
+        tool("wrapped", 9, { output: [{ type: "text", text: wrapped }] }),
+        {
+          ...command,
+          id: TurnItemId.make(`${name}:printed`),
+          ordinal: 10,
+          output: picture.replace(/.{76}/g, "$&\n"),
+        },
+        tool("small", 11, { output: [{ type: "text", text: `iVBORw0KGgoAAAA= ${log}` }] }),
+        tool("split", 13, { output: { text: `${log}iVBORw0\nKGgoAAAA=` } }),
+        tool("url-safe", 14, { output: { text: `${log}_9j_4AAQ` } }),
+        tool("escaped", 12, { output: { text: `{"data":"\\/9j\\/4AAQ"} ${log}` } }),
+        tool("escaped-code", 15, { output: { text: `{"data":"\\u002F9j\\u002F4AAQ"} ${log}` } }),
+        tool("in-link", 16, { output: { text: `data:image/jpeg;base64,%2F9j%2F4AAQ ${log}` } }),
+        tool("in-link-only", 17, { output: { text: `${log} %2f9j%2f4AAQ` } }),
+        tool("drawing", 18, {
+          output: { text: `<img src="data:image/svg+xml;utf8,<svg/>"> ${log}` },
+        }),
+        tool("told-error", 19, {
+          output: JSON.stringify({ isError: true, content: [{ type: "text", text: log }] }),
+        }),
+        tool("told-failure", 20, {
+          output: [{ type: "text", text: JSON.stringify({ log, error: { message: "no" } }) }],
+        }),
+      ];
+      yield* ingest([
+        threadCreatedEvent(`event:idle:${name}`, makeFixtureThread(threadId, now, options)),
+        ...items.map((item) => turnItemUpdatedEvent(`event:${item.id}`, item)),
+      ]);
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const read = Effect.map(
+        projections.getThreadProjection(threadId),
+        ({ turnItems }) => turnItems,
+      );
+      return { threadId, read, before: yield* read };
+    });
+    const parent = ThreadId.make("thread:idle:parent");
+    const lineage = (relationshipToParent: string, extra: object = {}) => ({
+      lineage: { parentThreadId: parent, rootThreadId: parent, relationshipToParent, ...extra },
+    });
+    const agent = yield* make("agent", lineage("subagent"));
+    const his = yield* make("his", {});
+    const taken = yield* make("taken", lineage("subagent"));
+    yield* sql`UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.takenOver', 
+        json('{"at":"x","lineage":{"parentThreadId":null,"relationshipToParent":null,"rootThreadId":"r"}}'))
+      WHERE thread_id = ${taken.threadId}`;
+    const kept = [
+      yield* make("side", lineage("fork", { sideChat: true })),
+      yield* make("asks", lineage("subagent")),
+      yield* make("works", lineage("subagent")),
+      yield* make("owes", lineage("subagent")),
+      yield* make("runs", lineage("subagent")),
+      yield* make("links", lineage("subagent")),
+      yield* make("watches", lineage("subagent")),
+      yield* make("reports", lineage("subagent")),
+    ];
+    const [, asks, works, owes, runs, links, watches, reports] = kept;
+    yield* sql`UPDATE orchestration_v2_projection_turn_items SET status = 'running'
+      WHERE turn_item_id = 'runs:failed'`;
+    yield* sql`UPDATE orchestration_v2_projection_turn_items
+      SET type = 'link_request', status = 'waiting' WHERE turn_item_id = 'links:failed'`;
+    yield* sql`UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.pullRequests', json('[{"watch":{"startedAt":"x"}}]'))
+      WHERE thread_id = ${watches!.threadId}`;
+    assert.isDefined(runs);
+    assert.isDefined(links);
+    yield* sql`UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.userNotification', json('{"waits":true}'))
+      WHERE thread_id = ${asks!.threadId}`;
+    yield* sql`INSERT INTO orchestration_v2_projection_provider_threads
+      (provider_thread_id, thread_id, provider, status, updated_at, payload_json, driver, provider_instance_id)
+      VALUES ('works', ${works!.threadId}, 'test', 'idle', 'x',
+        '{"pendingBackgroundTasks":[{"taskId":"build"}]}', 'test', 'test')`;
+    yield* sql`INSERT INTO orchestration_v2_projection_subagents
+      (subagent_id, thread_id, parent_node_id, provider, child_thread_id, origin, status, updated_at,
+        payload_json, driver, provider_instance_id, completion_delivery_state)
+      VALUES ('owes', ${parent}, 'node', 'test', ${owes!.threadId}, 'app_owned', 'completed', 'x',
+        '{}', 'test', 'test', 'pending'),
+        ('reports', ${parent}, 'node', 'test', ${reports!.threadId}, 'app_owned', 'completed', 'x',
+        '{}', 'test', 'test', NULL)`;
+    const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    const clear = (options: { readonly on?: boolean; readonly except?: string } = {}) =>
+      Effect.gen(function* () {
+        const steps = yield* sql<{ readonly turn_item_id: string; readonly payload_json: string }>`
+          SELECT turn_item_id, payload_json FROM orchestration_v2_projection_turn_items`;
+        return yield* maintenance.expireIdleOutput({
+          betweenPages: Effect.void,
+          keepGoing: Effect.succeed(options.on ?? true),
+          backedUp: new Set(
+            steps
+              .filter((step) => step.turn_item_id !== options.except && options.except !== "all")
+              .map((step) => NodeCrypto.hash("sha256", step.payload_json)),
+          ),
+        });
+      });
+    const payloads = (threadId: ThreadId) => sql<{ readonly payload_json: string }>`
+      SELECT payload_json FROM orchestration_v2_projection_turn_items
+      WHERE thread_id = ${threadId} ORDER BY ordinal`;
+    const keptBefore = yield* Effect.forEach(kept, ({ threadId }) => payloads(threadId));
+
+    yield* TestClock.adjust("47 hours");
+    assert.equal(yield* clear(), 0);
+    yield* TestClock.adjust("1 hour");
+    assert.equal(yield* clear({ on: false }), 0);
+    // What no backup holds stays, and goes once a later list has it.
+    assert.equal(yield* clear({ except: "all" }), 0);
+    assert.deepEqual(yield* agent.read, agent.before);
+    // A step that changes between being read and being written is not done either.
+    yield* sql`CREATE TRIGGER changed_meanwhile BEFORE UPDATE OF payload_json
+      ON orchestration_v2_projection_turn_items BEGIN SELECT RAISE(IGNORE); END`;
+    assert.equal(yield* clear(), 0);
+    yield* sql`DROP TRIGGER changed_meanwhile`;
+    assert.equal(yield* clear({ except: "agent:tool" }), 1);
+    assert.deepEqual((yield* agent.read)[1], agent.before[1]);
+    assert.equal(yield* clear(), 1);
+    const [command, tool, ...rest] = yield* agent.read;
+    assert.deepEqual(rest, agent.before.slice(2));
+    assert.deepInclude(command, { input: content });
+    assert.deepInclude(tool, { input: { content }, outputExpired: true });
+    assert.isBelow(JSON.stringify([command, tool]).length, 2 * content.length + 6_000);
+    assert.deepEqual(yield* his.read, his.before);
+    assert.deepEqual((yield* taken.read)[0], taken.before[0]);
+    assert.equal(yield* clear(), 0);
+    yield* TestClock.adjust("28 days");
+    assert.equal(yield* clear(), 4);
+    assert.deepEqual((yield* his.read).slice(2), his.before.slice(2));
+    assert.deepEqual(yield* Effect.forEach(kept, ({ threadId }) => payloads(threadId)), keptBefore);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("idle steps that share a place are all cleared, also after a stop between pages", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const sql = yield* SqlClient.SqlClient;
+    const parent = ThreadId.make("thread:many:parent");
+    const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    const add = Effect.fnUntraced(function* (name: string) {
+      const threadId = ThreadId.make(`thread:many:${name}`);
+      yield* ingest([
+        threadCreatedEvent(
+          `event:many:${name}`,
+          makeFixtureThread(threadId, now, {
+            lineage: {
+              parentThreadId: parent,
+              rootThreadId: parent,
+              relationshipToParent: "subagent",
+            },
+          }),
+        ),
+        ...Array.from({ length: 12 }, (_, index) => {
+          const id = TurnItemId.make(`${name}:${String(index).padStart(2, "0")}`);
+          return turnItemUpdatedEvent(
+            `event:${id}`,
+            makeDynamicToolItem(threadId, id, now, {
+              ordinal: index,
+              output: { text: "line\n".repeat(4_000) },
+            }),
+          );
+        }),
+      ]);
+      // The tenth and eleventh step share a place, right where the first page ends.
+      yield* sql`UPDATE orchestration_v2_projection_turn_items SET ordinal = 10
+        WHERE turn_item_id = ${`${name}:10`}`;
+    });
+    const clear = (checks: number) =>
+      Effect.gen(function* () {
+        let left = checks;
+        const steps = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json FROM orchestration_v2_projection_turn_items`;
+        return yield* maintenance.expireIdleOutput({
+          betweenPages: Effect.void,
+          keepGoing: Effect.sync(() => left-- > 0),
+          backedUp: new Set(steps.map((step) => NodeCrypto.hash("sha256", step.payload_json))),
+        });
+      });
+    yield* add("whole");
+    yield* TestClock.adjust("48 hours");
+    assert.equal(yield* clear(Infinity), 12);
+    yield* add("stopped");
+    yield* TestClock.adjust("48 hours");
+    const parts: Array<number> = [];
+    for (let checks = 1; checks <= 4; checks++) parts.push(yield* clear(checks));
+    parts.push(yield* clear(Infinity));
+    assert.include(parts, 10);
+    assert.equal(
+      parts.reduce((sum, count) => sum + count, 0),
+      12,
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a shorter event history cuts old progress and nothing a command or a wait reads", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    let version = 0;
+    const add = Effect.fnUntraced(function* (
+      name: string,
+      type: string,
+      more: { readonly command?: string; readonly at?: string; readonly payload?: object } = {},
+    ) {
+      const at = more.at ?? DateTime.formatIso(yield* DateTime.now);
+      const [row] = yield* sql<{ readonly sequence: number }>`
+        INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version,
+          event_type, occurred_at, command_id, actor_kind, payload_json, metadata_json,
+          application_event_version)
+        VALUES (${name}, 'thread', 'thread:log', ${version++}, ${type}, ${at},
+          ${more.command ?? null}, 'provider', ${JSON.stringify(more.payload ?? {})}, '{}', 2)
+        RETURNING sequence`;
+      return row!.sequence;
+    });
+    const left = Effect.map(
+      sql<{ readonly event_id: string }>`
+        SELECT event_id FROM orchestration_events WHERE stream_id = 'thread:log' ORDER BY sequence`,
+      (rows) => rows.map((row) => row.event_id),
+    );
+    const boundary = Effect.map(
+      sql<{ readonly last_sequence: number }>`
+        SELECT last_sequence FROM orchestration_v2_projection_metadata
+        WHERE projection_name = ${OrchestrationEventStore.EVENT_LOG_PRUNED_THROUGH}`,
+      (rows) => rows[0]?.last_sequence ?? 0,
+    );
+    const projected = sql`INSERT INTO orchestration_v2_projection_metadata
+      (projection_name, schema_version, last_sequence, updated_at)
+      VALUES ('thread-projections', 2, 1000000, 'x')
+      ON CONFLICT (projection_name) DO UPDATE SET last_sequence = 1000000`;
+    const pass = Effect.andThen(
+      projected,
+      maintenance.pruneEventStore(Effect.void, { historyHours: 6 }),
+    );
+    const anchor = yield* add("anchor", "turn-item.updated");
+    yield* add("progress", "node.updated");
+    yield* add("by-command", "turn-item.updated", { command: "command:1" });
+    yield* add("task", "subagent.updated", { payload: { promptSequence: anchor } });
+    yield* add("launched", "run.created");
+    const old = yield* add("reopened", "thread.unsettled");
+    yield* pass;
+    yield* TestClock.adjust("5 hours");
+    yield* add("recent", "node.updated");
+    // Imported history: appended now, dated long ago.
+    yield* add("imported", "node.updated", { at: "2020-01-01T00:00:00.000Z" });
+    yield* add("newest", "node.updated");
+    const all = yield* left;
+    yield* pass;
+    assert.deepEqual(yield* left, all);
+    yield* TestClock.adjust("1 hour");
+    yield* pass;
+    assert.deepEqual(
+      yield* left,
+      all.filter((name) => name !== "progress"),
+    );
+    assert.equal(yield* boundary, old);
+    // Switched off again, the rest still keeps its day and then goes.
+    yield* maintenance.pruneEventStore();
+    assert.include(yield* left, "launched");
+    yield* TestClock.adjust("19 hours");
+    yield* maintenance.pruneEventStore();
+    assert.notInclude(yield* left, "launched");
+    assert.include(yield* left, "newest");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("the newest entry stays by version, by number and by time, with what it borrows", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    const start = yield* DateTime.now;
+    const add = Effect.fnUntraced(function* (
+      name: string,
+      type: string,
+      version: number,
+      more: { readonly hour?: number; readonly borrows?: number } = {},
+    ) {
+      const at = DateTime.formatIso(DateTime.add(start, { hours: more.hour ?? 0 }));
+      const payload = more.borrows === undefined ? {} : { promptSequence: more.borrows };
+      const [row] = yield* sql<{ readonly sequence: number }>`
+        INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version,
+          event_type, occurred_at, actor_kind, payload_json, metadata_json, application_event_version)
+        VALUES (${name}, 'thread', 'thread:log', ${version}, ${type}, ${at}, 'provider',
+          ${JSON.stringify(payload)}, '{}', 2)
+        RETURNING sequence`;
+      return row!.sequence;
+    });
+    const left = Effect.map(
+      sql<{ readonly event_id: string }>`
+        SELECT event_id FROM orchestration_events WHERE stream_id = 'thread:log' ORDER BY sequence`,
+      (rows) => rows.map((row) => row.event_id),
+    );
+    const pass = Effect.andThen(
+      sql`INSERT INTO orchestration_v2_projection_metadata
+        (projection_name, schema_version, last_sequence, updated_at)
+        VALUES ('thread-projections', 2, 1000000, 'x')
+        ON CONFLICT (projection_name) DO UPDATE SET last_sequence = 1000000`,
+      maintenance.pruneEventStore(Effect.void, { historyHours: 6 }),
+    );
+    // Not how a log is written, so nothing may depend on it.
+    const timePrompt = yield* add("time-prompt", "turn-item.updated", 1);
+    const numberPrompt = yield* add("number-prompt", "turn-item.updated", 2);
+    yield* add("by-version", "node.updated", 9);
+    yield* add("by-time", "turn-item.updated", 3, { hour: 1, borrows: timePrompt });
+    yield* add("progress", "node.updated", 4);
+    yield* add("by-number", "turn-item.updated", 5, { borrows: numberPrompt });
+    yield* pass;
+    yield* TestClock.adjust("6 hours");
+    yield* pass;
+    const kept = ["time-prompt", "number-prompt", "by-version", "by-time", "by-number"];
+    assert.deepEqual(yield* left, kept);
+    yield* pass;
+    assert.deepEqual(yield* left, kept);
+    // Times are compared as times, only the thread's own rows count, and one row is enough.
+    const row = (
+      name: string,
+      stream: string,
+      version: number,
+      at: string,
+      more: { readonly kind?: string; readonly app?: number; readonly borrows?: number } = {},
+    ) => {
+      const type = more.borrows === undefined ? "node.updated" : "turn-item.updated";
+      const payload = more.borrows === undefined ? {} : { promptSequence: more.borrows };
+      return Effect.map(
+        sql<{ readonly sequence: number }>`
+          INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version,
+            event_type, occurred_at, actor_kind, payload_json, metadata_json, application_event_version)
+          VALUES (${name}, ${more.kind ?? "thread"}, ${stream}, ${version}, ${type}, ${at},
+            'provider', ${JSON.stringify(payload)}, '{}', ${more.app ?? 2})
+          RETURNING sequence`,
+        (rows) => rows[0]!.sequence,
+      );
+    };
+    yield* row("later", "thread:part", 1, "2020-01-01T10:00:00.500Z");
+    yield* row("earlier", "thread:part", 2, "2020-01-01T10:00:00Z");
+    yield* row("utc", "thread:zone", 1, "2020-01-01T10:00:00.000Z");
+    yield* row("offset", "thread:zone", 2, "2020-01-01T11:00:00.000+02:00");
+    yield* row("own", "thread:shared", 1, "2020-01-01T10:00:00.000Z");
+    yield* row("own-earlier", "thread:shared", 2, "2020-01-01T09:00:00.000Z");
+    // Pages of rows, each later than all that follow it and with a prompt of its own.
+    const first = DateTime.makeUnsafe("2020-01-01T12:00:00.000Z");
+    for (let index = 0; index < 120; index += 1) {
+      const at = DateTime.formatIso(DateTime.subtract(first, { minutes: index }));
+      const borrows = yield* row(
+        `prompt:${index}`,
+        "thread:back",
+        2 * index + 1,
+        "2019-01-01T00:00:00.000Z",
+      );
+      yield* row(`back:${index}`, "thread:back", 2 * index + 2, at, { borrows });
+    }
+    for (const stream of ["thread:part", "thread:zone", "thread:shared", "thread:back"]) {
+      yield* row(`head:${stream}`, stream, 1000, "2019-01-01T00:00:00.000Z");
+    }
+    yield* row("project", "thread:shared", 1, "2030-01-01T00:00:00.000Z", { kind: "project" });
+    yield* row("legacy", "thread:shared", 3, "2030-01-01T00:00:00.000Z", { app: 1 });
+    yield* pass;
+    yield* TestClock.adjust("6 hours");
+    yield* pass;
+    const others = yield* sql<{ readonly event_id: string }>`
+      SELECT event_id FROM orchestration_events
+      WHERE stream_id IN ('thread:part', 'thread:zone', 'thread:shared', 'thread:back')
+        AND event_id NOT LIKE 'head:%' ORDER BY sequence`;
+    assert.deepEqual(
+      others.map((other) => other.event_id),
+      ["later", "utc", "own", "prompt:0", "back:0", "project", "legacy"],
+    );
+    // The daily cut of everything takes no notice of times, as before.
+    yield* TestClock.adjust("19 hours");
+    yield* maintenance.pruneEventStore();
+    assert.deepEqual(yield* left, ["number-prompt", "by-version", "by-number"]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "a cut-off pass, an older daily mark and new entries never cost more than old progress",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      let version = 0;
+      const add = Effect.fnUntraced(function* (
+        name: string,
+        type: string,
+        more: { readonly command?: string; readonly at?: string; readonly payload?: object } = {},
+      ) {
+        const at = more.at ?? DateTime.formatIso(yield* DateTime.now);
+        const [row] = yield* sql<{ readonly sequence: number }>`
+        INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version,
+          event_type, occurred_at, command_id, actor_kind, payload_json, metadata_json,
+          application_event_version)
+        VALUES (${name}, 'thread', 'thread:log', ${version++}, ${type}, ${at},
+          ${more.command ?? null}, 'provider', ${JSON.stringify(more.payload ?? {})}, '{}', 2)
+        RETURNING sequence`;
+        return row!.sequence;
+      });
+      const left = Effect.map(
+        sql<{ readonly event_id: string }>`
+        SELECT event_id FROM orchestration_events WHERE stream_id = 'thread:log' ORDER BY sequence`,
+        (rows) => rows.map((row) => row.event_id),
+      );
+      const boundary = Effect.map(
+        sql<{ readonly last_sequence: number }>`
+        SELECT last_sequence FROM orchestration_v2_projection_metadata
+        WHERE projection_name = ${OrchestrationEventStore.EVENT_LOG_PRUNED_THROUGH}`,
+        (rows) => rows[0]?.last_sequence ?? 0,
+      );
+      const projected = sql`INSERT INTO orchestration_v2_projection_metadata
+      (projection_name, schema_version, last_sequence, updated_at)
+      VALUES ('thread-projections', 2, 1000000, 'x')
+      ON CONFLICT (projection_name) DO UPDATE SET last_sequence = 1000000`;
+      const pass = Effect.andThen(
+        projected,
+        maintenance.pruneEventStore(Effect.void, { historyHours: 6 }),
+      );
+      const day = yield* add("day", "run.created");
+      yield* maintenance.pruneEventStore();
+      yield* TestClock.adjust("18 hours");
+      const anchor = yield* add("anchor", "turn-item.updated");
+      yield* add("progress", "node.updated");
+      const launched = yield* add("launched", "run.created");
+      yield* pass;
+      yield* TestClock.adjust("7 hours");
+      yield* add("newest", "node.updated");
+      // Cut off right after its first deletion, while thousands of entries arrive, the last of
+      // which borrows a prompt.
+      let calls = 0;
+      const busy = Effect.gen(function* () {
+        calls += 1;
+        if (!(yield* left).includes("progress")) return yield* Effect.interrupt;
+        if (calls > 3) return;
+        yield* sql`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500)
+        INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version,
+          event_type, occurred_at, actor_kind, payload_json, metadata_json,
+          application_event_version)
+        SELECT ${`fill:${calls}:`} || i, 'thread', ${`thread:fill:${calls}`}, i, 'node.updated',
+          'x', 'provider', '{}', '{}', 2 FROM n`;
+        if (calls === 3)
+          yield* add("borrower", "turn-item.updated", { payload: { promptSequence: anchor } });
+      }).pipe(Effect.orDie);
+      yield* projected;
+      const cut = yield* Effect.exit(maintenance.pruneEventStore(busy, { historyHours: 6 }));
+      assert.isTrue(Exit.isFailure(cut));
+      assert.equal(yield* boundary, launched);
+      for (const historyHours of [undefined, 6]) {
+        yield* maintenance.pruneEventStore(
+          Effect.void,
+          historyHours === undefined ? {} : { historyHours },
+        );
+        assert.deepEqual(yield* left, ["anchor", "launched", "newest", "borrower"]);
+        assert.equal(yield* boundary, launched);
+      }
+      assert.isBelow(day, launched);
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("clients see the same thread after finished step nodes are dropped", () =>

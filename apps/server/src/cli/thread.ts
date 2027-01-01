@@ -10,6 +10,7 @@ import {
   TrimmedNonEmptyString,
 } from "@t3tools/contracts/baseSchemas";
 import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { isNativeMaintenanceCommand } from "@t3tools/contracts/orchestrationV2";
 import {
   OrchestratorMcpFailure,
   OrchestratorMcpThreadListResult,
@@ -17,6 +18,7 @@ import {
   OrchestratorMcpThreadReadResult,
   OrchestratorMcpThreadSendResult,
   OrchestratorMcpThreadWaitResult,
+  OrchestratorMcpDelegateTaskResult,
   type OrchestratorMcpThreadDetail,
   type OrchestratorMcpThreadListRow,
   type OrchestratorMcpThreadRun,
@@ -46,12 +48,12 @@ import * as GlobalFlag from "effect/cli/GlobalFlag";
 import * as ServerConfig from "../config.ts";
 import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
 import { CLI_CLIENT_NAME } from "../mcp/McpInvocationContext.ts";
-import { isNativeMaintenanceCommand } from "../orchestration-v2/CommandPolicy.ts";
 import { expandHomePath } from "../os-jank.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
+import { SCRIPT_TOKEN_ENV } from "./scriptCommands.ts";
 
 /**
  * Short enough that a run which stops to ask the user something is noticed
@@ -229,7 +231,13 @@ const rpcErrorDetail = (error: { readonly code: number; readonly message: string
     : `The server refused the request: ${message}`;
 };
 
-const makeThreadTools = (session: McpToolSession, origin: string) => {
+/** The credential of the scheduled script that runs this command, if one does. */
+const scriptToken = Effect.map(HostProcess.Environment, (env) => {
+  const token = env[SCRIPT_TOKEN_ENV]?.trim();
+  return token === undefined || token === "" ? undefined : token;
+});
+
+const makeThreadTools = (session: McpToolSession, origin: string, isScript: boolean) => {
   const unexpected = (tool: string) =>
     new ThreadToolFailedError({
       tool,
@@ -251,7 +259,12 @@ const makeThreadTools = (session: McpToolSession, origin: string) => {
             : // Effect's MCP server words an unknown or hidden tool exactly this way.
               cause.rpcError.code === -32602 &&
                 cause.rpcError.message === `Tool '${tool}' not found`
-              ? new ThreadToolMissingError({ tool })
+              ? isScript
+                ? new ThreadToolFailedError({
+                    tool,
+                    detail: `A scheduled script cannot use ${tool}.`,
+                  })
+                : new ThreadToolMissingError({ tool })
               : new ThreadToolFailedError({ tool, detail: rpcErrorDetail(cause.rpcError) }),
         ),
       );
@@ -276,7 +289,8 @@ export const ThreadToolSessionConnector = Context.Reference<typeof mcpToolSessio
 
 /**
  * Signs in as a short-lived MCP client of the running server, the same way an
- * outside agent does, and revokes that session when the command ends.
+ * outside agent does, and revokes that session when the command ends. In a
+ * scheduled script it signs in as that script, with its thread's rights.
  */
 export const withThreadTools = Effect.fn("cli.thread.withThreadTools")(function* <A, E, R>(
   flags: {
@@ -296,6 +310,22 @@ export const withThreadTools = Effect.fn("cli.thread.withThreadTools")(function*
     return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
   }
   const origin = runtimeState.value.origin;
+  const connect = Effect.fn("cli.thread.connect")(function* (token: string) {
+    const connectSession = yield* ThreadToolSessionConnector;
+    return yield* connectSession({
+      endpoint: new URL("/mcp", origin).href,
+      authorization: `Bearer ${token}`,
+      clientName: CLI_CLIENT_NAME,
+    }).pipe(Effect.mapError((cause) => new ThreadServerUnreachableError({ origin, cause })));
+  });
+  const token = yield* scriptToken;
+  if (token !== undefined) {
+    return yield* connect(token).pipe(
+      Effect.flatMap((session) => run(makeThreadTools(session, origin, true))),
+      Effect.scoped,
+      Effect.provideService(References.MinimumLogLevel, minimumLogLevel),
+    );
+  }
   // Loads the database code, which help and a stopped server never need.
   const EnvironmentAuth = yield* Effect.promise(() => import("../auth/EnvironmentAuth.ts"));
   return yield* Effect.gen(function* () {
@@ -312,13 +342,8 @@ export const withThreadTools = Effect.fn("cli.thread.withThreadTools")(function*
       (session) =>
         environmentAuth.revokeSession(session.sessionId).pipe(Effect.ignore({ log: true })),
     );
-    const connectSession = yield* ThreadToolSessionConnector;
-    const session = yield* connectSession({
-      endpoint: new URL("/mcp", origin).href,
-      authorization: `Bearer ${issued.token}`,
-      clientName: CLI_CLIENT_NAME,
-    }).pipe(Effect.mapError((cause) => new ThreadServerUnreachableError({ origin, cause })));
-    return yield* run(makeThreadTools(session, origin));
+    const session = yield* connect(issued.token);
+    return yield* run(makeThreadTools(session, origin, false));
   }).pipe(
     Effect.scoped,
     Effect.provideService(References.MinimumLogLevel, minimumLogLevel),
@@ -1119,6 +1144,10 @@ const decodeThreadId = (value: string) =>
 const refusesExcludeLocalSubagents = (error: { readonly _tag: string; readonly message: string }) =>
   error._tag === "ThreadToolFailedError" && error.message.includes('"excludeLocalSubagents"');
 
+const refusesListUnder = (error: { readonly _tag: string; readonly message: string }) =>
+  error._tag === "ThreadToolFailedError" &&
+  /Unknown arguments? [^.]*"listUnder"/.test(error.message);
+
 const threadListCommand = Command.make("list", {
   ...projectLocationFlags,
   project: Flag.String("project").pipe(
@@ -1180,6 +1209,78 @@ const threadListCommand = Command.make("list", {
   ),
 );
 
+/** The server stops a script after 60 seconds, so its wait ends before that. */
+const SCRIPT_WAIT_MS = 45_000;
+
+/**
+ * What a scheduled script starts is a task of the thread that wrote it: it shows there, has no more
+ * rights than that thread, and its result wakes that thread unless the script waited for it.
+ */
+const startFromScript = Effect.fn("cli.thread.startFromScript")(function* (
+  tools: ThreadTools,
+  input: {
+    readonly task: string;
+    readonly title: string;
+    readonly worktree: boolean;
+    readonly modelSelection:
+      | {
+          readonly instanceId: string;
+          readonly model: string;
+          readonly options?: ReadonlyArray<{
+            readonly id: string;
+            readonly value: string | boolean;
+          }>;
+        }
+      | undefined;
+    readonly wait: boolean;
+    readonly json: boolean;
+  },
+) {
+  const { modelSelection } = input;
+  const task = yield* tools.call(
+    "delegate_task",
+    {
+      task: input.task,
+      title: input.title,
+      mode: input.wait ? "wait" : "async",
+      ...(input.wait ? { timeoutMs: SCRIPT_WAIT_MS } : {}),
+      ...(input.worktree ? { isolation: "worktree" } : {}),
+      ...(modelSelection === undefined
+        ? {}
+        : {
+            target: {
+              providerInstanceId: modelSelection.instanceId,
+              model: modelSelection.model,
+              ...(modelSelection.options === undefined ? {} : { options: modelSelection.options }),
+            },
+          }),
+    },
+    OrchestratorMcpDelegateTaskResult,
+  );
+  const reply = task.latestTerminalSummary ?? task.summary;
+  if (input.json) {
+    yield* printJson({ threadId: task.childThreadId, status: task.status, reply });
+  } else if (!input.wait) {
+    yield* Console.log(task.childThreadId ?? task.taskId);
+  } else if (task.status === "completed" && reply !== null) {
+    yield* Console.log(reply);
+  }
+  if (!input.wait || task.status === "completed") return;
+  return yield* new ThreadUsageError({
+    detail: task.waitTimedOut
+      ? "The agent is still working. Its result goes to the thread that wrote this script."
+      : `The agent ended with status ${task.status}${reply === null ? "." : `: ${reply}`}`,
+  });
+});
+
+/** An environment id never holds a slash, and a thread id may. */
+const threadReference = (name: string) => {
+  const slash = name.indexOf("/");
+  return slash === -1
+    ? { threadId: name }
+    : { environmentId: name.slice(0, slash), threadId: name.slice(slash + 1) };
+};
+
 const threadStartCommand = Command.make("start", {
   ...projectLocationFlags,
   project: Argument.String("project").pipe(
@@ -1217,6 +1318,13 @@ const threadStartCommand = Command.make("start", {
     Flag.withDescription("Run in the project folder, even when new threads default to a worktree."),
     Flag.withDefault(false),
   ),
+  for: Flag.String("for").pipe(
+    Flag.withSchema(NonBlankString),
+    Flag.withDescription(
+      "The thread this one is started for, as <threadId> or <environmentId>/<threadId>. Thread lists show it under that thread's chat. Defaults to the thread whose agent runs this command.",
+    ),
+    Flag.optional,
+  ),
   outputSchema: outputSchemaFlag,
   wait: waitFlag,
   json: jsonFlag,
@@ -1235,20 +1343,40 @@ const threadStartCommand = Command.make("start", {
       yield* withThreadTools(
         flags,
         Effect.fn("cli.thread.start")(function* (tools) {
+          if ((yield* scriptToken) !== undefined) {
+            return yield* startFromScript(tools, {
+              task: message,
+              title: launch.title,
+              worktree: workspaceStrategy?.type === "worktree",
+              modelSelection,
+              wait: flags.wait,
+              json: flags.json,
+            });
+          }
           const project = yield* resolveProject(tools, flags.project);
-          const launched = yield* tools.call(
-            "t3_thread_launch",
-            {
-              projectId: project.id,
-              title,
-              ...(flags.generateTitle || launch.generateTitle ? { generateTitle: true } : {}),
-              message,
-              ...output,
-              ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
-              ...(modelSelection === undefined ? {} : { modelSelection }),
-            },
-            ThreadLaunchResult,
-          );
+          const ownThread = (yield* HostProcess.Environment).T3CODE_THREAD_ID;
+          const listUnder = Option.isSome(flags.for)
+            ? threadReference(flags.for.value)
+            : ownThread
+              ? { threadId: ownThread }
+              : undefined;
+          const args = {
+            projectId: project.id,
+            title,
+            ...(flags.generateTitle || launch.generateTitle ? { generateTitle: true } : {}),
+            message,
+            ...output,
+            ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
+            ...(modelSelection === undefined ? {} : { modelSelection }),
+          };
+          const launched = yield* listUnder === undefined
+            ? tools.call("t3_thread_launch", args, ThreadLaunchResult)
+            : tools.call("t3_thread_launch", { ...args, listUnder }, ThreadLaunchResult).pipe(
+                // A server that doesn't know the list yet started nothing. The work matters more.
+                Effect.catchIf(refusesListUnder, () =>
+                  tools.call("t3_thread_launch", args, ThreadLaunchResult),
+                ),
+              );
           if (flags.wait && launched.runId !== null) {
             if (!flags.json) yield* Console.error(`Thread ${launched.threadId}`);
             return yield* finishRun(tools, {
@@ -1266,102 +1394,6 @@ const threadStartCommand = Command.make("start", {
 );
 
 const PendingRequestList = Schema.Struct({ requestIds: Schema.Array(RuntimeRequestId) });
-const PendingQuestions = Schema.Struct({
-  requestId: RuntimeRequestId,
-  questions: Schema.Array(
-    Schema.Struct({
-      id: Schema.String,
-      options: Schema.Array(
-        Schema.Struct({ label: Schema.String, value: Schema.optional(Schema.String) }),
-      ),
-      multiSelect: Schema.optional(Schema.Boolean),
-      minSelections: Schema.optional(Schema.Number),
-      allowCustomAnswer: Schema.optional(Schema.Boolean),
-    }),
-  ),
-});
-const PendingRequestAnswered = Schema.Struct({ sequence: NonNegativeInt });
-
-/**
- * Resolve a named option before falling back to custom text. A checkbox must be sent
- * as a list so ACP forms don't treat it as "Other".
- */
-function messageAnswer(
-  question: (typeof PendingQuestions.Type)["questions"][number],
-  message: string,
-) {
-  if (question.multiSelect === true && (question.minSelections ?? 1) > 1) return null;
-  const allowsCustomAnswer = question.allowCustomAnswer !== false;
-  if (question.options.length === 0) return allowsCustomAnswer ? message : null;
-  const options = question.options.map(({ label, value }) => ({ label, value: value ?? label }));
-  // Provider values are exact: two options can differ only in whitespace.
-  const exact = options.some(({ value }) => value === message);
-  const text = message.trim();
-  const named = exact
-    ? [message]
-    : [
-        ...new Set(
-          options
-            .filter(({ label, value }) => label.trim() === text || value.trim() === text)
-            .map(({ value }) => value),
-        ),
-      ];
-  const [value, ...others] = named;
-  if (value === undefined || others.length > 0) return allowsCustomAnswer ? message : null;
-  return question.multiSelect === true ? [value] : value;
-}
-
-/**
- * A run waiting on a question never reaches a message queued behind it, so the
- * message answers the question instead, as the app's composer does.
- */
-const answerPendingQuestion = Effect.fn("cli.thread.answerPendingQuestion")(function* (
-  tools: ThreadTools,
-  threadId: ThreadId,
-  message: string,
-  fresh: boolean,
-) {
-  const { requestIds } = yield* tools.call(
-    "t3_pending_request",
-    { action: "list", threadId },
-    PendingRequestList,
-  );
-  const [requestId, ...others] = requestIds;
-  if (requestId === undefined) return null;
-  if (fresh) {
-    return yield* new ThreadUsageError({
-      detail: `Thread ${threadId} is waiting on a question, so --fresh can't start a new session. Answer the question first (send without --fresh, or in T3 Code).`,
-    });
-  }
-  if (others.length > 0) {
-    return yield* new ThreadUsageError({
-      detail: `Thread ${threadId} is waiting on ${requestIds.length} questions. Answer them in T3 Code.`,
-    });
-  }
-  const { questions } = yield* tools.call(
-    "t3_pending_request",
-    { action: "read", threadId, requestId },
-    PendingQuestions,
-  );
-  if (questions.length > 1) {
-    return yield* new ThreadUsageError({
-      detail: `Thread ${threadId} is waiting on ${questions.length} questions. Answer them in T3 Code.`,
-    });
-  }
-  const answers = questions.map((question) => [question.id, messageAnswer(question, message)]);
-  if (answers.some(([, answer]) => answer === null)) {
-    return yield* new ThreadUsageError({
-      detail: `Thread ${threadId} is waiting on a question this message does not answer. Answer it in T3 Code.`,
-    });
-  }
-  yield* tools.call(
-    "t3_pending_request",
-    { action: "respond", threadId, requestId, answers: Object.fromEntries(answers) },
-    PendingRequestAnswered,
-  );
-  return requestId;
-});
-
 const threadSendCommand = Command.make("send", {
   ...projectLocationFlags,
   thread: threadArgument,
@@ -1377,7 +1409,7 @@ const threadSendCommand = Command.make("send", {
   json: jsonFlag,
 }).pipe(
   Command.withDescription(
-    "Send a message to a thread. A busy thread gets it as its next turn; nothing is interrupted. A thread waiting on a question gets it as the answer.",
+    "Send a message to a thread. A busy thread gets it as its next turn; nothing is interrupted. It never answers a question the thread asked: the user does that in T3 Code.",
   ),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
@@ -1389,22 +1421,17 @@ const threadSendCommand = Command.make("send", {
         Effect.fn("cli.thread.send")(function* (tools) {
           // Work already running when this is sent is not this message's to wait for.
           const followWakes = flags.wait ? yield* threadIsIdle(tools, threadId) : false;
-          const requestId = yield* answerPendingQuestion(tools, threadId, message, flags.fresh);
-          if (requestId !== null) {
-            if (flags.wait) {
-              const { thread } = yield* tools.call(
-                "t3_thread_read",
-                { threadId, limit: 1, runLimit: 1 },
-                OrchestratorMcpThreadReadResult,
-              );
-              const runId = thread.activeRunId ?? thread.latestRunId;
-              if (runId !== null) {
-                return yield* finishRun(tools, { threadId, runId, json: flags.json, followWakes });
-              }
-            }
-            return yield* flags.json
-              ? printJson({ threadId, requestId, delivery: "answered" })
-              : Console.log("Answered.");
+          // The question is for the user. This command cannot tell a person from an agent or a
+          // script, so what it sends is a separate message and never the answer.
+          const { requestIds } = yield* tools.call(
+            "t3_pending_request",
+            { action: "list", threadId },
+            PendingRequestList,
+          );
+          if (flags.fresh && requestIds.length > 0) {
+            return yield* new ThreadUsageError({
+              detail: `Thread ${threadId} is waiting on a question, so --fresh can't start a new session. Answer the question in T3 Code first.`,
+            });
           }
           const sent = yield* tools.call(
             "t3_thread_send",
@@ -1425,9 +1452,13 @@ const threadSendCommand = Command.make("send", {
               followWakes,
             });
           }
-          yield* flags.json
-            ? printJson(sent)
-            : Console.log(sent.delivery === "queued" ? "Queued." : "Sent.");
+          if (flags.json) return yield* printJson(sent);
+          yield* Console.log(sent.delivery === "queued" ? "Queued." : "Sent.");
+          if (requestIds.length > 0) {
+            yield* Console.error(
+              "The thread is waiting on a question for the user. This message does not answer it. Answer it in T3 Code.",
+            );
+          }
         }),
       );
     }).pipe(reportThreadErrors),

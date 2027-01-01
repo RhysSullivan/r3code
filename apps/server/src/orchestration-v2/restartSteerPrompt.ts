@@ -7,6 +7,8 @@ import {
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
+  isWrittenByUser,
+  type ThreadStarter,
   withMessageSenderNote,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderAdapterSessionRuntime } from "@t3tools/provider-core/server/ProviderAdapter";
@@ -16,6 +18,7 @@ import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Effect from "effect/Effect";
 
 import { hasClaudeSkillMention } from "../provider/Drivers/ClaudeSkillDispatch.ts";
+import { withCaptainNote } from "./captain.ts";
 import { isSlashCommandMessage } from "./ContextHandoffDelivery.ts";
 import { withMessageReferences } from "./NotificationMailbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -27,6 +30,7 @@ type PromptPart = Parameters<typeof withMessageSenderNote>[0] &
 const promptPartText = (
   part: PromptPart,
   previousCreatedBy: PromptPart["createdBy"] | undefined,
+  receiver: ThreadStarter | undefined,
 ) => {
   const text = withMessageSenderNote(
     part,
@@ -34,11 +38,15 @@ const promptPartText = (
       text: part.text,
       records: part.context?.records ?? [],
     }),
+    receiver,
   );
   return part.createdBy === "user" && previousCreatedBy === "agent"
     ? `User message:\n${text}`
     : text;
 };
+
+export const MAY_HAVE_BEEN_READ_NOTE =
+  "[T3 Code: this message was cut off on its way to you, so you may already have it. If you do, do not act on it again.]";
 
 const canJoinPrompt = (message: OrchestrationV2ConversationMessage) =>
   message.delegatedCompletion === undefined &&
@@ -90,11 +98,23 @@ export const joinWaitingSteers = Effect.fn("ProviderTurnStartService.joinWaiting
         (session.driver === "claudeAgent" && hasClaudeSkillMention(message.text))
       )
         break;
-      const text = promptPartText(
+      const ownText = promptPartText(
         withMessageReferences(message, session, false),
         previous.createdBy,
+        thread,
       );
-      const joined = [promptText, text].filter((part) => part !== "").join("\n\n");
+      // An agent's message that opened the turn told the captain to stay quiet; the user's needs an answer.
+      const text =
+        thread.captain == null || !isWrittenByUser(message)
+          ? ownText
+          : withCaptainNote(ownText, message);
+      const joined = [
+        promptText,
+        text,
+        queued.mayHaveBeenRead === true ? MAY_HAVE_BEEN_READ_NOTE : "",
+      ]
+        .filter((part) => part !== "")
+        .join("\n\n");
       const files = [...attachments, ...message.attachments];
       if (
         joined.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS ||
@@ -117,6 +137,7 @@ export const restartSteerPrompt = Effect.fn("ProviderTurnStartService.restartSte
     readonly providerMessage: OrchestrationV2ConversationMessage;
     readonly manualResume: boolean;
     readonly session: ProviderAdapterSessionRuntime;
+    readonly receiver?: ThreadStarter;
   }) {
     const { attempt, providerMessage } = input;
     const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -153,7 +174,9 @@ export const restartSteerPrompt = Effect.fn("ProviderTurnStartService.restartSte
         : [];
     const promptMessages = [...carriedSteers, providerMessage];
     const promptText = promptMessages
-      .map((part, index) => promptPartText(part, promptMessages[index - 1]?.createdBy))
+      .map((part, index) =>
+        promptPartText(part, promptMessages[index - 1]?.createdBy, input.receiver),
+      )
       .join("\n\n");
     const promptAttachments = promptMessages.flatMap((part) => part.attachments);
     return {

@@ -196,7 +196,11 @@ const CLIENT_SHELL_SUBSCRIPTION = {
 } satisfies Required<
   Omit<
     OrchestrationV2SubscribeShellInput,
-    "afterSequence" | "eventLogId" | "httpSnapshotFallback" | "knownProjectIdentities"
+    | "afterSequence"
+    | "eventLogId"
+    | "heldAncestors"
+    | "httpSnapshotFallback"
+    | "knownProjectIdentities"
   >
 >;
 const CLIENT_SERVER_CONFIG_OPT_INS = {
@@ -1013,7 +1017,7 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
                 directFileAttachments: connection.directFileAttachments,
               }),
               Ws.layerServerLifecycleAndTelemetryWsRpc(connection.session.sessionId),
-              Ws.layerOrchestrationReadWsRpc,
+              Ws.layerOrchestrationReadWsRpc({ isApp: false }),
               Ws.layerOrchestrationDispatchWsRpc({
                 currentSession: connection.session,
                 clientAnalyticsProps: connection.clientAnalyticsProps,

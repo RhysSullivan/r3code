@@ -5,6 +5,7 @@
   "settings": {
     "addProjectBaseDirectory": { "value": "", "locked": true },
     "agentFeedback": { "value": { "mode": "off" }, "locked": true },
+    "agentGroupsEnabled": { "value": false, "locked": true },
     "autoResumeLimitedThreads": { "value": false, "locked": true },
     "autoUpdateProviders": { "value": false, "locked": true },
     "automaticGitFetchInterval": { "value": 30000, "locked": true },
@@ -16,6 +17,7 @@
     "backgroundCompactionEnabled": { "value": false, "locked": true },
     "branchNameInstructions": { "value": "", "locked": true },
     "branchNamePrefix": { "value": "corp", "locked": false },
+    "captainsEnabled": { "value": false, "locked": true },
     "branchNamingMode": { "value": "static", "locked": true },
     "cloudSpeechCredentials": {
       "value": { "openai": "", "xai": "", "openrouter": "", "elevenlabs": "" },
@@ -64,8 +66,10 @@
     "idleCompaction": { "value": "off", "locked": true },
     "keepAwakeWhileAgentsWork": { "value": true, "locked": true },
     "mcpServers": { "value": {}, "locked": true },
+    "newThreadsStartHere": { "value": true, "locked": true },
     "newWorktreesStartFromOrigin": { "value": true, "locked": true },
     "offeredSourceControlProviders": { "value": {}, "locked": true },
+    "phoneQuietHours": { "value": { "from": "22:00", "to": "07:00" }, "locked": true },
     "previousWorktreesDirectories": { "value": [], "locked": true },
     "projectSettingsFolded": { "value": false, "locked": true },
     "promptSuggestionsEnabled": { "value": true, "locked": true },
@@ -144,6 +148,14 @@
     },
     "usagePriceOverrides": { "value": {}, "locked": true },
     "workflowSkippedRunsKept": { "value": 500, "locked": true },
+    "workerEnvironmentId": { "value": null, "locked": true },
+    "workerEnvironmentNotes": { "value": { "environment-worker": "It has: app." }, "locked": true },
+    "workerEnvironmentPaused": { "value": { "environment-worker": "It is full." }, "locked": true },
+    "workerEnvironmentTaskNotes": {
+      "value": { "environment-worker": "Push a branch." },
+      "locked": true
+    },
+    "workerEnvironmentWeights": { "value": { "environment-worker": 50 }, "locked": true },
     "workflowsEnabled": { "value": false, "locked": true },
     "worktreeCleanup": { "value": { "mode": "off" }, "locked": true },
     "worktreeSubmodules": { "value": "recursive", "locked": true },

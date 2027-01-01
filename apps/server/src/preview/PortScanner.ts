@@ -96,6 +96,11 @@ export class PortDiscovery extends Context.Service<
       threadIds: ReadonlySet<ThreadId>,
       scope?: ListenerScope,
     ) => Effect.Effect<boolean>;
+    /** The agent commands of `threadId` that own a listening server, by the variable naming each. */
+    readonly agentServerCommands: (input: {
+      readonly threadId: ThreadId;
+      readonly variable: string;
+    }) => Effect.Effect<ReadonlySet<string>>;
   }
 >()("t3/preview/PortScanner/PortDiscovery") {}
 
@@ -1559,6 +1564,22 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     );
   });
 
+  const agentServerPids = Effect.fn("PortDiscovery.agentServerPids")(function* (
+    threadIds: ReadonlySet<ThreadId>,
+  ): Effect.fn.Return<ReadonlyArray<number>> {
+    if (threadIds.size === 0 || !listenerDiscovery) return [];
+    const owned = ({ owners }: Effect.Success<typeof readServerOwners>) =>
+      [...owners].flatMap(([pid, owner]) =>
+        owner.terminal === null && owner.agent != null && threadIds.has(owner.agent.threadId)
+          ? [pid]
+          : [],
+      );
+    const scan = yield* readServerOwners;
+    const pids = owned(scan);
+    // As below: a shared scan never says "no server" alone.
+    return !scan.shared || pids.length > 0 ? pids : owned(yield* readServerOwners);
+  });
+
   const hasAgentServerForThreads: PortDiscovery["Service"]["hasAgentServerForThreads"] = Effect.fn(
     "PortDiscovery.hasAgentServerForThreads",
   )(function* (threadIds, scope) {
@@ -1883,6 +1904,15 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     yield* signalGroup("SIGKILL");
   });
 
+  const agentServerCommands: PortDiscovery["Service"]["agentServerCommands"] = Effect.fn(
+    "PortDiscovery.agentServerCommands",
+  )(function* ({ threadId, variable }) {
+    const pids = yield* agentServerPids(new Set([threadId]));
+    if (pids.length === 0) return new Set<string>();
+    const variables = yield* readEnvironmentVariables(pids, [variable]);
+    return new Set([...variables.values()].flatMap((values) => values.get(variable) ?? []));
+  });
+
   const stopServer: PortDiscovery["Service"]["stopServer"] = (input) =>
     // Subscribers see the server leave now rather than on the next poll.
     signalUntilStopped(input).pipe(Effect.andThen(pollIfRetained));
@@ -1897,6 +1927,7 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     watchAgentCommandStops,
     stopServer,
     hasAgentServerForThreads,
+    agentServerCommands,
   });
 }).pipe(Effect.withSpan("PortDiscovery.make"));
 

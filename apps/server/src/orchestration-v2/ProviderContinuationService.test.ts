@@ -140,6 +140,73 @@ describe("ProviderContinuationService", () => {
     }).pipe(Effect.provide(harnessLayer("continuation-message-text")), Effect.scoped),
   );
 
+  it.effect("a wake waits until what its provider reported before it is stored", () =>
+    Effect.gen(function* () {
+      yield* createThread(threadId);
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const messageCommitted = yield* awaitEvent(
+        (event) => event.type === "message.updated" && event.threadId === threadId,
+      );
+      const fenceSent = yield* Deferred.make<ProviderAdapter.ProviderAdapterEventsFence>();
+      const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+      yield* requests.offer({
+        threadId,
+        providerThreadId,
+        driver,
+        detail: "Background task completed.",
+        sendFence: (fence) => Deferred.succeed(fenceSent, fence),
+      });
+      const fence = yield* Deferred.await(fenceSent);
+      yield* TestClock.adjust("9 seconds");
+      assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).messages, 0);
+      fence.reached();
+      yield* Fiber.join(messageCommitted);
+      assert.lengthOf((yield* orchestrator.getThreadProjection(threadId)).messages, 1);
+    }).pipe(Effect.provide(harnessLayer("continuation-fence")), Effect.scoped),
+  );
+
+  it.effect("a wake whose fence never comes through starts after ten seconds", () =>
+    Effect.gen(function* () {
+      yield* createThread(threadId);
+      const messageCommitted = yield* awaitEvent(
+        (event) => event.type === "message.updated" && event.threadId === threadId,
+      );
+      const fenceSent = yield* Deferred.make<void>();
+      const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+      yield* requests.offer({
+        threadId,
+        providerThreadId,
+        driver,
+        detail: "Background task completed.",
+        sendFence: () => Deferred.succeed(fenceSent, undefined),
+      });
+      yield* Deferred.await(fenceSent);
+      yield* TestClock.adjust("10 seconds");
+      yield* Fiber.join(messageCommitted);
+    }).pipe(Effect.provide(harnessLayer("continuation-fence-lost")), Effect.scoped),
+  );
+
+  it.effect("a wake of a provider whose events have ended waits one second, not ten", () =>
+    Effect.gen(function* () {
+      yield* createThread(threadId);
+      const messageCommitted = yield* awaitEvent(
+        (event) => event.type === "message.updated" && event.threadId === threadId,
+      );
+      const refused = yield* Deferred.make<void>();
+      const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+      yield* requests.offer({
+        threadId,
+        providerThreadId,
+        driver,
+        detail: "Background task completed.",
+        sendFence: () => Deferred.succeed(refused, undefined).pipe(Effect.as(false)),
+      });
+      yield* Deferred.await(refused);
+      yield* TestClock.adjust("1 second");
+      yield* Fiber.join(messageCommitted);
+    }).pipe(Effect.provide(harnessLayer("continuation-fence-refused")), Effect.scoped),
+  );
+
   it.effect("shortens an over-limit buffered wake and still refuses an over-limit prompt", () =>
     Effect.gen(function* () {
       yield* createThread(threadId);

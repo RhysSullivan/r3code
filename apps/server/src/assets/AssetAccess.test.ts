@@ -295,6 +295,29 @@ it.layer(layerOrchestrator, { excludeTestServices: true })("AssetAccess", (it) =
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect("serves a Claude Project's icon, and none for a project without that image", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const imagePath = `${yield* fs.makeTempDirectoryScoped()}/icon.png`;
+      yield* fs.writeFile(imagePath, screenshotPng);
+      const resource = {
+        _tag: "topic-project-icon",
+        slug: "arcade",
+        revision: "0123456789abcdef",
+      } as const;
+      const missing = yield* issueAssetUrl({ resource }).pipe(Effect.flip);
+      expect(missing._tag).toBe("AssetWorkspaceAssetNotFoundError");
+
+      const { relativeUrl } = yield* issueAssetUrl({ resource, topicProjectIconPath: imagePath });
+      const [token = "", name = ""] = relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length).split("/");
+      expect(name).toContain(resource.revision);
+      const asset = yield* resolveAsset(token, name);
+      expect(asset).toMatchObject({ kind: "file", path: yield* fs.realPath(imagePath) });
+      if (asset?.kind !== "file") return;
+      expect((yield* assetFileResponse(asset)).headers["content-type"]).toBe("image/png");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("issues exact URLs for media and browser documents outside the workspace", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

@@ -26,7 +26,8 @@ import type { ScheduledTask } from "@t3tools/contracts/scheduledTask";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { formatAssistantCitationHref } from "@t3tools/shared/assistantCitations";
-import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
+import { htmlRenderFromToolItem, MESSAGE_USER_MAX_LENGTH } from "@t3tools/shared/toolOutput";
+import { threadHtmlRenderAttachmentIds } from "../../attachmentStore.ts";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -68,6 +69,7 @@ import * as PreviewBrowser from "../../preview/PreviewBrowser.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
 import * as AnalyticsService from "../../telemetry/AnalyticsService.ts";
+import * as PeerMessagesTestkit from "../../peer/PeerMessages.testkit.ts";
 import * as McpHttpServer from "../McpHttpServer.ts";
 import * as McpInvocationContext from "../McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../McpToolAccess.testkit.ts";
@@ -407,6 +409,111 @@ it.effect("returns an HTML render reference that Codex and Claude tool rows both
   ),
 );
 
+it.effect("a captain shows a page its thread rendered as a copy of its own", () => {
+  const workerId = fullAccessThreadId;
+  const captainScope = { ...scope, capabilities: new Set(["orchestration", "captain"] as const) };
+  const strangerId = ThreadId.make("mcp-core-stranger-thread");
+  const rendered: Array<object> = [];
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const call = (
+      as: McpInvocationContext.McpInvocationScope,
+      name: string,
+      args: Record<string, unknown>,
+    ) =>
+      server
+        .callTool({ name, arguments: args })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, as),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+    const show = (args: object = {}) =>
+      call(captainScope, "show_thread_visual", { threadId: workerId, ...args });
+    expect(declaredFailure(yield* show())).toMatchObject({
+      message: expect.stringContaining("has not rendered a page"),
+    });
+
+    for (const title of ["Revenue", "Costs"]) {
+      const page = yield* call(
+        { ...scope, thread: { ...scope.thread!, threadId: workerId } },
+        "html_render",
+        {
+          html: `<p>${title}</p>`,
+          title,
+          height: 240,
+        },
+      );
+      rendered.push({
+        type: "dynamic_tool",
+        toolName: "mcp__t3-code__html_render",
+        output: page.structuredContent,
+      });
+    }
+    const pageOf = (result: McpSchema.CallToolResult) =>
+      htmlRenderFromToolItem({
+        toolName: "mcp__t3-code__show_thread_visual",
+        output: result.structuredContent,
+      });
+    // A thread it does not run, such as another project's chat, is not the captain's to show.
+    expect(declaredFailure(yield* show({ threadId: strangerId }))).toMatchObject({
+      code: "capability_denied",
+    });
+    const latest = pageOf(yield* show());
+    expect(latest).toMatchObject({ title: "Costs", height: 240 });
+    // The captain's own file, so deleting the worker's thread leaves its chat whole.
+    expect(
+      threadHtmlRenderAttachmentIds(threadId, [
+        { toolName: "show_thread_visual", output: { htmlRender: latest } },
+      ]),
+    ).toEqual([latest!.attachmentId]);
+    expect(pageOf(yield* show({ title: "Revenue" }))).toMatchObject({ title: "Revenue" });
+    expect(declaredFailure(yield* show({ title: "Profit" }))).toMatchObject({
+      message: expect.stringContaining('"Revenue", "Costs"'),
+    });
+    expect(
+      yield* call(scope, "show_thread_visual", { threadId: workerId }).pipe(Effect.flip),
+    ).toMatchObject({ _tag: "InvalidParams" });
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerHtmlToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provide(McpProviderSessions.layer),
+        Layer.provide(ThreadViewers.layer),
+        Layer.provide(PreviewBrowser.layer),
+        Layer.provide(
+          layerCoreSupport({
+            prefix: "t3-mcp-show-visual-",
+            seedThreads: [threadId, workerId, strangerId].map((id) => ({
+              ...McpToolAccessTestkit.liveThreadShell(id, {
+                activeRunId: RunId.make(`run-${id}`),
+              }),
+              ...(id === workerId
+                ? {
+                    lineage: {
+                      parentThreadId: threadId,
+                      relationshipToParent: "subagent" as const,
+                      rootThreadId: threadId,
+                    },
+                  }
+                : {}),
+            })),
+            wrapThreads: (real) => ({
+              getProjectThreadRecords: ((input, fields, filter) =>
+                real
+                  .getProjectThreadRecords(input, fields, filter)
+                  .pipe(
+                    Effect.map((records) =>
+                      filter?.shownOutputOnly ? { ...records, turnItems: rendered } : records,
+                    ),
+                  )) as typeof real.getProjectThreadRecords,
+            }),
+          }),
+        ),
+      ),
+    ),
+  );
+});
+
 it.effect("reports the route and shape of failed thread reads without the supplied ids", () =>
   Effect.gen(function* () {
     const events = yield* Queue.unbounded<Readonly<Record<string, unknown>>>();
@@ -592,8 +699,11 @@ it.effect("captures send_to_user results for providers that drop MCP outputs", (
   }).pipe(
     Effect.provide(
       McpHttpServer.layerMessageToolkit.pipe(
+        Layer.provide(PeerMessagesTestkit.layerWithoutLinks),
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provideMerge(McpProviderSessions.layer),
+        Layer.provide(ThreadViewers.layer),
+        Layer.provide(PreviewBrowser.layer),
         Layer.provide(
           layerCoreSupport({ seedThreads: [McpToolAccessTestkit.liveThreadShell(threadId)] }),
         ),
@@ -601,6 +711,172 @@ it.effect("captures send_to_user results for providers that drop MCP outputs", (
     ),
   ),
 );
+
+it.effect("holds a captain's message until it has seen what the user just wrote", () => {
+  const captainScope = { ...scope, capabilities: new Set(["orchestration", "captain"] as const) };
+  const message = "Both PRs are ready to merge.";
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    // A captain reads each result before it writes again.
+    const say = (as: McpInvocationContext.McpInvocationScope, args: object = {}) =>
+      TestClock.adjust("2 seconds").pipe(
+        Effect.andThen(server.callTool({ name: "message_user", arguments: { message, ...args } })),
+        Effect.provideService(McpInvocationContext.McpInvocationContext, as),
+        Effect.provideService(McpSchema.McpServerClient, client),
+      );
+    const held = yield* say(captainScope);
+    expect(held.isError).toBe(true);
+    expect(JSON.stringify(held.content)).toContain("actually, don't ship the migration");
+    // The unread message is still on its way; refusing it twice would silence the captain.
+    const sent = yield* say(captainScope);
+    expect(sent.isError).not.toBe(true);
+    expect(sent.structuredContent).toMatchObject({ sentMessage: message });
+
+    const offered = server.tools.find(({ tool }) => tool.name === "message_user")!.tool;
+    expect(Object.keys(offered.inputSchema.properties as object)).toEqual([
+      "message",
+      "visual",
+      "about",
+      "mention",
+    ]);
+
+    // Captains briefed before `question` was retired still send it. The user reads all of it.
+    const delivers = Effect.fnUntraced(function* (args: object, sentMessage: string, note: RegExp) {
+      const result = yield* say(captainScope, args);
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toEqual({
+        sentMessage,
+        message: expect.stringMatching(note),
+      });
+    });
+    const asksInText = /ask in `message` and leave out `question`/;
+    const question = { text: "Ship it today?", choices: ["Yes, both", "Only the first"] };
+    const asked = "Ship it today? (Yes, both / Only the first)";
+    yield* delivers({ question }, `${message}\n\n${asked}`, asksInText);
+    yield* delivers({ question: JSON.stringify(question) }, `${message}\n\n${asked}`, asksInText);
+    for (const text of ["Ship it today?", '"Ship it today?"']) {
+      yield* delivers({ question: text }, `${message}\n\nShip it today?`, asksInText);
+    }
+    yield* delivers({ message: null, question }, asked, asksInText);
+    yield* delivers({ message: "", question }, asked, asksInText);
+    const already = `${message} **Ship it\ntoday**? Yes, both, or only the first.`;
+    yield* delivers({ message: already, question }, already, asksInText);
+    yield* delivers({ urgent: true, addition: "x" }, message, /Ignored "urgent", "addition": /);
+    const many = Object.fromEntries(Array.from({ length: 7 }, (_, at) => [`extra${at}`, at]));
+    yield* delivers(many, message, /"extra4" and 2 more: /);
+    // Nothing but the chat shows a question that is sent like that.
+    const alone = "The page is done.\n\nCan I put it online today?";
+    yield* delivers({ message: alone }, alone, /It asks them something and is not in their Notif/);
+    // What a chat with the older tool sends when it has nothing for Activity.
+    yield* delivers({ workDone: null }, message, /^Sent to the user\. If work remains/);
+    yield* delivers({ question: { choices: ["Yes"] } }, message, /Ignored "question": /);
+
+    // Clients drop a message this long, so the captain has to hear that it did not arrive.
+    const tooLong = yield* say(captainScope, { message: "x".repeat(11_990), question });
+    expect(tooLong.isError).toBe(true);
+    expect(JSON.stringify(tooLong.content)).toContain("Not sent");
+    expect(
+      yield* say(captainScope, { message: null, text: message }).pipe(Effect.flip),
+    ).toMatchObject({ message: expect.stringContaining('Unknown argument "text"') });
+
+    // Every other thread's words are already on screen, so it is never offered the tool.
+    expect(yield* say(scope).pipe(Effect.flip)).toMatchObject({ _tag: "InvalidParams" });
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerMessageToolkit.pipe(
+        Layer.provide(PeerMessagesTestkit.layerWithoutLinks),
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provideMerge(McpProviderSessions.layer),
+        Layer.provide(ThreadViewers.layer),
+        Layer.provide(PreviewBrowser.layer),
+        Layer.provide(
+          layerCoreSupport({
+            seedThreads: [McpToolAccessTestkit.liveThreadShell(threadId)],
+            wrapThreads: (real) => ({
+              getThreadRecords: ((id, fields, filter) =>
+                filter?.turnItemStatuses?.includes("pending") === true
+                  ? Effect.succeed({
+                      turnItems: [
+                        {
+                          type: "user_message",
+                          createdBy: "user",
+                          messageId: "message:unread",
+                          text: "actually, don't ship the migration",
+                        },
+                      ],
+                    } as never)
+                  : real.getThreadRecords(id, fields, filter)) as typeof real.getThreadRecords,
+            }),
+          }),
+        ),
+      ),
+    ),
+  );
+});
+
+it.effect("holds back what a captain wrote after a message that was refused", () => {
+  const captainScope = { ...scope, capabilities: new Set(["orchestration", "captain"] as const) };
+  return Effect.gen(function* () {
+    const server = yield* McpServer.McpServer;
+    const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+    const say = (message: string, callId?: string) =>
+      server.callTool({ name: "message_user", arguments: { message } }).pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, captainScope),
+        Effect.provideService(McpSchema.McpServerClient, {
+          ...client,
+          requestMetadata: callId === undefined ? {} : { "claudecode/toolUseId": callId },
+        }),
+        Effect.match({
+          onFailure: () => "refused",
+          onSuccess: (result) =>
+            result.isError !== true
+              ? "sent"
+              : JSON.stringify(result.content).includes("held back")
+                ? "held back"
+                : "refused",
+        }),
+      );
+    const tooLong = "x".repeat(MESSAGE_USER_MAX_LENGTH + 1);
+
+    // Claude's adapter knows which calls the model wrote before it saw a result.
+    for (const [callId, step] of [
+      ["first", "step-1"],
+      ["second", "step-1"],
+      ["third", "step-1"],
+      ["first-again", "step-2"],
+      ["second-again", "step-2"],
+    ] as const) {
+      yield* mcpSessions.recordToolCallStep(threadId, callId, step);
+    }
+    expect(yield* say(tooLong, "first")).toBe("refused");
+    yield* TestClock.adjust("20 seconds");
+    expect(yield* say("The second half.", "second")).toBe("held back");
+    yield* TestClock.adjust("20 seconds");
+    expect(yield* say("The third part.", "third")).toBe("held back");
+    expect(yield* say("The first half.", "first-again")).toBe("sent");
+    expect(yield* say("The second half.", "second-again")).toBe("sent");
+
+    // Of any other agent only the time tells.
+    expect(
+      yield* Effect.all([say(tooLong), say("The second half.")], { concurrency: "unbounded" }),
+    ).toEqual(["refused", "held back"]);
+    yield* TestClock.adjust("2 seconds");
+    expect(yield* say("The first half.")).toBe("sent");
+  }).pipe(
+    Effect.provide(
+      McpHttpServer.layerMessageToolkit.pipe(
+        Layer.provide(PeerMessagesTestkit.layerWithoutLinks),
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provideMerge(McpProviderSessions.layer),
+        Layer.provide(ThreadViewers.layer),
+        Layer.provide(PreviewBrowser.layer),
+        Layer.provide(
+          layerCoreSupport({ seedThreads: [McpToolAccessTestkit.liveThreadShell(threadId)] }),
+        ),
+      ),
+    ),
+  );
+});
 
 it.effect("rejects an unknown organize target instead of archiving the calling thread", () => {
   const dispatched: Array<unknown> = [];
@@ -1101,13 +1377,15 @@ it.effect.each([
 
 it.effect(
   "t3_background_wait marks work from a turn Claude started before T3 started its run and reports unmatched tasks as task_not_found",
-  () =>
-    Effect.gen(function* () {
+  () => {
+    const delegatedId = ThreadId.make("waiting-delegate");
+    return Effect.gen(function* () {
       const server = yield* McpServer.McpServer;
-      const callWait = (taskIds: ReadonlyArray<string>) =>
+      const callWait = (taskIds: ReadonlyArray<string>, by = threadId) =>
         server.callTool({ name: "t3_background_wait", arguments: { taskIds } }).pipe(
           Effect.provideService(McpInvocationContext.McpInvocationContext, {
             ...scope,
+            thread: { ...scope.thread!, threadId: by },
             capabilities: new Set<McpInvocationContext.McpCapability>([
               "orchestration",
               "background-wait",
@@ -1117,6 +1395,12 @@ it.effect(
         );
       const result = yield* callWait(["checks"]);
       expect(result.structuredContent).toEqual({ matched: ["checks"], unmatched: [] });
+      // A delegated thread hears that what it says now stays unread until the wait ends.
+      const delegated = yield* callWait(["checks"], delegatedId);
+      expect(delegated.structuredContent).toMatchObject({
+        matched: ["checks"],
+        note: expect.stringContaining(`threadId ${threadId}`),
+      });
       const analytics: { code?: string } = {};
       const missing = yield* callWait(["missing"]).pipe(
         Effect.provideService(ToolFailures.ToolCallFailure, analytics),
@@ -1132,7 +1416,17 @@ it.effect(
     }).pipe(
       Effect.provide(
         layerOrchestratorServer({
-          seedThreads: [McpToolAccessTestkit.liveThreadShell(threadId, { activeRunId: null })],
+          seedThreads: [
+            McpToolAccessTestkit.liveThreadShell(threadId, { activeRunId: null }),
+            {
+              ...McpToolAccessTestkit.liveThreadShell(delegatedId, { activeRunId: null }),
+              lineage: {
+                parentThreadId: threadId,
+                relationshipToParent: "subagent",
+                rootThreadId: threadId,
+              },
+            },
+          ],
           wrapThreads: () => ({
             awaitBackgroundTasks: ({ threadId, taskIds }) =>
               taskIds.includes("checks")
@@ -1149,7 +1443,8 @@ it.effect(
           }),
         }),
       ),
-    ),
+    );
+  },
 );
 
 it.effect("discovers workflow stop targets and requires orchestration capability", () => {

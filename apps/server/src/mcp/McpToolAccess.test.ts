@@ -42,6 +42,7 @@ import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolAccessTestkit from "./McpToolAccess.testkit.ts";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 const EPOCH = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
 const here = EnvironmentId.make("environment");
@@ -637,6 +638,7 @@ const makeLinkedProbeServer = () => {
     }),
   );
   const layerPeerForwarding = PeerForwarding.layer.pipe(
+    Layer.provide(FetchHttpClient.layer),
     Layer.provide(layerPeerClient),
     Layer.provide(layerThreads),
   );

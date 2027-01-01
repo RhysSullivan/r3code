@@ -51,7 +51,10 @@ function tryResolveClaudeModelCatalog(
     if (Option.isNone(profile) || Option.isNone(adapter)) return null;
     const model = ModelCatalog.catalogServerModel(resolved, entry);
     models.push({
-      model: { ...model, capabilities: withUltracodeToggle(model.capabilities) },
+      model: {
+        ...model,
+        capabilities: withHighDefaultEffort(model.slug, withUltracodeToggle(model.capabilities)),
+      },
       runtime: profile.value.claudeCode ?? {},
       compatibility: adapter.value.claudeCode ?? {},
     });
@@ -59,6 +62,38 @@ function tryResolveClaudeModelCatalog(
 
   return {
     models,
+  };
+}
+
+/**
+ * The manifest defaults these to medium, so a run that names no effort was silently downgraded.
+ * Set here, not in the manifest, because servers replace the bundled manifest with upstream's.
+ */
+const HIGH_DEFAULT_EFFORT_MODELS: ReadonlySet<string> = new Set([
+  "claude-opus-5-6",
+  "claude-opus-5-5",
+]);
+
+function withHighDefaultEffort(
+  slug: string,
+  capabilities: ModelCapabilities | null,
+): ModelCapabilities | null {
+  if (!capabilities || !HIGH_DEFAULT_EFFORT_MODELS.has(slug)) return capabilities;
+  return {
+    ...capabilities,
+    optionDescriptors: (capabilities.optionDescriptors ?? []).map((descriptor) =>
+      descriptor.id === "effort" &&
+      descriptor.type === "select" &&
+      descriptor.options.some((option) => option.id === "high")
+        ? {
+            ...descriptor,
+            ...(descriptor.currentValue === undefined ? {} : { currentValue: "high" }),
+            options: descriptor.options.map(({ isDefault: _isDefault, ...option }) =>
+              option.id === "high" ? { ...option, isDefault: true } : option,
+            ),
+          }
+        : descriptor,
+    ),
   };
 }
 

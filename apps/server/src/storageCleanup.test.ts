@@ -11,6 +11,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as ChildProcess from "effect/process/ChildProcess";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -49,6 +50,9 @@ import * as TaskFolders from "./workspace/TaskFolders.ts";
 import { approveLayoutCommands, layerTaskFoldersWithGit } from "./workspace/TaskFolders.testkit.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
+import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "./vcs/VcsProcess.ts";
+import { folderInUse } from "./workspace/processUse.ts";
 import * as Settings from "./serverSettings.ts";
 import * as PendingSettleScripts from "./orchestration-v2/PendingSettleScripts.ts";
 import * as ThreadCommandExecutor from "./orchestration-v2/ThreadCommandExecutor.ts";
@@ -433,7 +437,8 @@ const cleanupFixture = (
     }> = [];
     let snapshotReads = 0;
     let terminals: TerminalSummary[] = [];
-    let taskFolders: Pick<TaskFolders.TaskFolders["Service"], "find" | "remove"> = {
+    let taskFolders: Pick<TaskFolders.TaskFolders["Service"], "find" | "remove" | "restore"> = {
+      restore: () => Effect.void,
       find: () => Effect.succeed(null),
       remove: () => Effect.succeed({ removed: [], kept: [] }),
     };
@@ -441,6 +446,18 @@ const cleanupFixture = (
     const notices: Array<{ threadId: ThreadId; message: string }> = [];
     const threadCommands = yield* ThreadCommandExecutor.make;
     const activated = yield* Deferred.make<void>();
+    const { workflow, processes } = yield* Effect.all({
+      workflow: GitWorkflowService.GitWorkflowService,
+      processes: VcsProcess.VcsProcess,
+    }).pipe(
+      Effect.provide(
+        GitWorkflowService.layerGitOnly.pipe(
+          Layer.provide(VcsDriverRegistry.layer),
+          Layer.provideMerge(VcsProcess.layer),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    );
     const context = yield* Layer.build(StorageCleanup.layer).pipe(
       Effect.provideService(GitVcsDriver.GitVcsDriver, {
         ...git,
@@ -522,7 +539,9 @@ const cleanupFixture = (
             return { sequence: 0, storedEvents: [] };
           }),
       } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+      Effect.provideService(VcsProcess.VcsProcess, processes),
       Effect.provideService(GitWorkflowService.GitWorkflowService, {
+        ...workflow,
         currentBranch: (cwd: string) =>
           command(cwd, ["branch", "--show-current"]).pipe(
             Effect.map((result) => result.stdout.trim() || null),
@@ -623,10 +642,13 @@ const cleanupFixture = (
         find: (target: string) => taskFolders.find(target),
         remove: (input: Parameters<TaskFolders.TaskFolders["Service"]["remove"]>[0]) =>
           taskFolders.remove(input),
+        restore: ((input) =>
+          taskFolders.restore(input)) satisfies TaskFolders.TaskFolders["Service"]["restore"],
       } as unknown as TaskFolders.TaskFolders["Service"]),
     );
     return {
       service: Context.get(context, StorageCleanup.StorageCleanup),
+      processes,
       repo,
       setTaskFolders: (service: typeof taskFolders) => {
         taskFolders = service;
@@ -1432,6 +1454,298 @@ it.live("removes a task folder's clean worktrees and keeps the one with uncommit
       ]);
       expect(yield* fs.exists(adminDir)).toBe(false);
       expect(yield* fs.readFileString(`${api.path}/tracked.txt`)).toBe("original\n");
+    }),
+  ),
+);
+
+/** A copy of two repositories, `api` and `web`, whose thread settled two days ago. */
+const cautiousFixture = Effect.gen(function* () {
+  const fixture = yield* cleanupFixture();
+  const { fs, command, setTaskFolders, setThreads, setSettings, setProjectRoots } = fixture;
+  // A plain project folder, as a workspace of many repositories is.
+  const workspace = yield* fs.realPath(
+    yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-workspace-" }),
+  );
+  setProjectRoots([workspace]);
+  const repository = Effect.fnUntraced(function* (name: string) {
+    const folder = `${workspace}/${name}`;
+    yield* fs.makeDirectory(folder);
+    yield* command(folder, ["init", "-b", "main"]);
+    yield* command(folder, ["config", "user.email", "cleanup@example.test"]);
+    yield* command(folder, ["config", "user.name", "Cleanup test"]);
+    yield* fs.makeDirectory(`${folder}/sub`);
+    yield* fs.writeFileString(`${folder}/sub/file.txt`, "sub\n");
+    yield* fs.writeFileString(`${folder}/tracked.txt`, "original\n");
+    yield* fs.writeFileString(`${folder}/.gitignore`, ".env\n");
+    yield* command(folder, ["add", "."]);
+    yield* command(folder, ["commit", "-m", "initial"]);
+    return { name, path: folder };
+  });
+  const api = yield* repository("api");
+  const web = yield* repository("web");
+  yield* fs.makeDirectory(`${workspace}/.rifts/live`, { recursive: true });
+  yield* fs.writeFileString(`${workspace}/.rifts/live/work.txt`, "live work\n");
+  const context = yield* Layer.build(
+    layerTaskFoldersWithGit({
+      refreshIndexBeforeReturning: true,
+      workspaceRoot: workspace,
+      trackedFolders: [api, web],
+      thread: null,
+    }).pipe(Layer.provide(NodeCrypto.layer)),
+  );
+  const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+  const { taskFolder } = yield* taskFolders.create({
+    plan: (yield* taskFolders.plan({ projectId: ProjectId.make("project-1") }))!,
+    branch: "task",
+    projectStart: { refName: "HEAD", baseRefName: "HEAD" },
+    startFromOrigin: false,
+    projectCommands: "permitted",
+  });
+  const { root } = taskFolder;
+  setTaskFolders(taskFolders);
+  setThreads([
+    shell({
+      branch: "task",
+      worktreePath: root,
+      settledOverride: "settled",
+      settledAt: at(-2 * DAY_MS),
+    }),
+  ]);
+  const setCutoff = (worktreeCreatedAfter: string | null) =>
+    setSettings({
+      worktreeCleanup: {
+        mode: "custom",
+        rules: {
+          worktreeKeepWhen: "any-local-files",
+          worktreeAfterDays: null,
+          worktreeSettledAfterDays: 1,
+          worktreeOnMerge: false,
+          worktreeOnDelete: false,
+          worktreeUnchanged: false,
+          worktreeCautious: true,
+          worktreeCreatedAfter,
+        },
+      },
+    });
+  setCutoff(null);
+  const expectKeptWhole = Effect.fnUntraced(function* (reason: string) {
+    const entries = (yield* fixture.service.runNow).entries.filter((entry) =>
+      entry.path?.startsWith(root),
+    );
+    expect(entries.map((entry) => [entry.outcome, entry.path])).toEqual([["kept", root]]);
+    expect(entries[0]!.reason).toContain(reason);
+    for (const file of [
+      ...["api", "web"].flatMap((name) => [`${name}/tracked.txt`, `${name}/sub/file.txt`]),
+      ".rifts/live/work.txt",
+    ])
+      expect(yield* fs.exists(`${root}/${file}`), file).toBe(true);
+  });
+  const expectRemoved = Effect.gen(function* () {
+    const report = yield* fixture.service.runNow;
+    expect(report.entries.filter((entry) => entry.outcome !== "removed")).toEqual([]);
+    expect(yield* fs.exists(root)).toBe(false);
+    expect(yield* fs.readFileString(`${workspace}/.rifts/live/work.txt`)).toBe("live work\n");
+    for (const { path } of [api, web])
+      expect(yield* fs.readFileString(`${path}/tracked.txt`)).toBe("original\n");
+  });
+  return { ...fixture, workspace, api, web, root, setCutoff, expectKeptWhole, expectRemoved };
+});
+
+it.live("a cautious cleanup removes a copy of several repositories whole, or not at all", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { fs, command, root, setCutoff, expectKeptWhole, expectRemoved } =
+        yield* cautiousFixture;
+      yield* fs.writeFileString(`${root}/web/tracked.txt`, "unsaved\n");
+      yield* expectKeptWhole("Has uncommitted changes");
+      yield* command(`${root}/web`, ["commit", "-am", "unpushed"]);
+      yield* expectKeptWhole("not merged or pushed");
+      yield* command(`${root}/web`, ["reset", "--hard", "main"]);
+
+      yield* fs.writeFileString(`${root}/api/.env`, "secret\n");
+      yield* expectKeptWhole("ignored files (.env)");
+      yield* fs.remove(`${root}/api/.env`);
+
+      yield* fs.writeFileString(`${root}/notes.md`, "beside the repositories\n");
+      yield* expectKeptWhole("files that exist only in this folder");
+      yield* fs.remove(`${root}/notes.md`);
+
+      setCutoff("2999-01-01T00:00:00.000Z");
+      yield* expectKeptWhole("before cleanup covers it");
+      setCutoff("2000-01-01T00:00:00.000Z");
+      yield* expectRemoved;
+    }),
+  ),
+);
+
+it.live("a cautious cleanup keeps a copy that anything uses, or whose use is unknown", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const { root, expectKeptWhole, expectRemoved } = yield* cautiousFixture;
+      const mapped = `
+import mmap, os, sys
+with open(sys.argv[1], "rb") as f: held = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+os.closerange(3, 64) # Python keeps the file open beside the mapping.
+print("ready", flush=True); sys.stdin.read()`;
+      const wait = "echo ready && read -r end";
+      const sudo = ["-n", "sh", "-c"];
+      const cases = [
+        ["In use by sh", "sh", ["-c", wait], root],
+        ["In use by python3", "/usr/bin/python3", ["-c", mapped, `${root}/api/tracked.txt`], "/"],
+        ["In use by sh", "sudo", [...sudo, `cd '${root}/web' && ${wait}`], "/"],
+        [
+          "In use by a mount of",
+          "sudo",
+          ["-n", "unshare", "-m", "sh", "-c", `mount --bind '${root}' /mnt && cd / && ${wait}`],
+          "/",
+        ],
+        // It knows the copy only by another name.
+        [
+          "In use by sh",
+          "sudo",
+          [
+            "-n",
+            "unshare",
+            "-m",
+            "sh",
+            "-c",
+            `mount --bind '${path.dirname(root)}' /mnt && cd '/mnt/${path.basename(root)}/web' && ${wait}`,
+          ],
+          "/",
+        ],
+      ] as const;
+      for (const [reason, program, args, cwd] of cases)
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            // Some run as root, which this process may not signal. They end when their input does.
+            const checked = yield* Deferred.make<Uint8Array>();
+            const child = yield* ChildProcess.make(program, args, {
+              cwd,
+              stdin: Stream.fromEffect(Deferred.await(checked)),
+            });
+            // One that could not start uses nothing, and the copy would rightly go. Then this names the reason.
+            const said = yield* child.all.pipe(
+              Stream.decodeText(),
+              Stream.splitLines,
+              Stream.takeUntil((line) => line === "ready"),
+              Stream.runCollect,
+            );
+            expect(said, `${program} ${args.join(" ")}`).toContain("ready");
+            yield* expectKeptWhole(reason);
+            yield* Deferred.succeed(checked, new TextEncoder().encode("end\n"));
+            yield* child.exitCode;
+          }),
+        );
+      yield* expectRemoved;
+    }),
+  ),
+);
+
+it.live("use that cannot be checked counts as use", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { fs, processes } = yield* cleanupFixture();
+      const folder = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-use-" });
+      expect(yield* folderInUse(processes, folder)).toBeNull();
+      expect(yield* folderInUse(processes, folder, ["false"])).toContain("could not be checked");
+      expect(
+        yield* folderInUse(processes, folder).pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+        ),
+      ).toContain("cannot be checked");
+    }),
+  ),
+);
+
+it.live("a cautious cleanup asks the remote what it has now", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { fs, command, root, web, workspace, expectKeptWhole, expectRemoved } =
+        yield* cautiousFixture;
+      const hub = `${workspace}/hub.git`;
+      const copy = `${root}/web`;
+      yield* command(workspace, ["init", "--bare", "-b", "main", hub]);
+      yield* command(web.path, ["remote", "add", "origin", hub]);
+      yield* command(web.path, ["push", "origin", "main"]);
+      yield* fs.writeFileString(`${copy}/tracked.txt`, "work\n");
+      yield* command(copy, ["commit", "-am", "work"]);
+      yield* command(copy, ["push", "origin", "HEAD:refs/heads/work"]);
+      // Deleted on the server. The remote-tracking ref here still names it.
+      yield* command(workspace, ["--git-dir", hub, "update-ref", "-d", "refs/heads/work"]);
+      const tracking = (yield* command(copy, ["rev-parse", "refs/remotes/origin/work"])).stdout;
+      yield* expectKeptWhole("not merged or pushed");
+      yield* fs.rename(hub, `${hub}-away`);
+      yield* expectKeptWhole("Could not ask origin");
+      yield* fs.rename(`${hub}-away`, hub);
+      // Now merged there, below a commit that this machine has never seen.
+      const other = `${workspace}/other`;
+      yield* command(copy, ["push", "origin", "HEAD:refs/heads/work"]);
+      yield* command(workspace, ["clone", "-b", "work", hub, other]);
+      yield* command(other, [
+        "-c",
+        "user.name=o",
+        "-c",
+        "user.email=o@example.test",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "later",
+      ]);
+      yield* command(other, ["push", "origin", "HEAD:refs/heads/main", ":refs/heads/work"]);
+      const refs = (yield* command(web.path, ["for-each-ref", "refs/remotes"])).stdout;
+      // One remote's yes does not make up for another that does not answer, whichever is asked first.
+      for (const silent of ["aaa", "zzz"]) {
+        yield* command(web.path, ["remote", "add", silent, `${workspace}/nowhere.git`]);
+        yield* expectKeptWhole(`Could not ask ${silent}`);
+        yield* command(web.path, ["remote", "remove", silent]);
+      }
+      yield* expectRemoved;
+      // Asking changed no ref of the live checkout.
+      expect((yield* command(web.path, ["for-each-ref", "refs/remotes"])).stdout).toBe(refs);
+      expect(refs).toContain(tracking.trim());
+    }),
+  ),
+);
+
+it.live("a cautious removal that fails or is killed halfway leaves a whole copy", () =>
+  runCleanupTest(
+    Effect.gen(function* () {
+      const { fs, command, root, api, web, expectKeptWhole, expectRemoved } =
+        yield* cautiousFixture;
+      // On a branch and a commit of their own, both safe in the live checkouts.
+      yield* command(`${root}/api`, ["switch", "-c", "side"]);
+      yield* command(`${root}/web`, ["checkout", "--detach"]);
+      const look = Effect.forEach(["api", "web"], (name) =>
+        Effect.all([
+          command(`${root}/${name}`, ["status", "--porcelain", "--branch"]),
+          command(`${root}/${name}`, ["rev-parse", "HEAD"]),
+        ]).pipe(Effect.map((results) => results.map((result) => result.stdout))),
+      );
+      const before = yield* look;
+
+      yield* command(api.path, ["worktree", "lock", `${root}/api`]);
+      yield* expectKeptWhole("locked");
+      yield* command(api.path, ["worktree", "unlock", `${root}/api`]);
+
+      // The second checkout cannot be deleted, after the first one went.
+      for (const name of ["api", "web"]) {
+        yield* fs.chmod(`${root}/${name}/sub`, 0o555);
+        yield* expectKeptWhole("");
+        yield* fs.chmod(`${root}/${name}/sub`, 0o755);
+        expect(yield* look).toEqual(before);
+      }
+
+      // Killed after the first checkout: something then stops the rest.
+      yield* command(api.path, ["worktree", "remove", `${root}/api`]);
+      yield* command(api.path, ["branch", "-f", "task", "side"]);
+      yield* fs.writeFileString(`${root}/web/late.txt`, "late\n");
+      yield* expectKeptWhole("uncommitted changes");
+      yield* fs.remove(`${root}/web/late.txt`);
+
+      // Killed after the first checkout, and nothing stops the rest.
+      yield* command(web.path, ["worktree", "remove", `${root}/web`]);
+      yield* expectRemoved;
     }),
   ),
 );
@@ -3104,6 +3418,7 @@ describe("storage cleanup reports and local file policies", () => {
                 return null;
               }).pipe(Effect.orDie),
             remove: () => Effect.succeed({ removed: [], kept: [] }),
+            restore: () => Effect.void,
           });
           const report = yield* fixture.service.runNow;
           expect(report.entries.find((entry) => entry.threadId === "thread-1")).toMatchObject({

@@ -224,7 +224,7 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
         occurredAt: now,
         payload: {
           ...task,
-          completionDelivery: { state: "disposed", observedByRunId: null },
+          completionDelivery: { state: "disposed", observedByRunId: null, callerGone: true },
           updatedAt: now,
         },
       });

@@ -18,6 +18,7 @@ import {
 import {
   type OrchestrationV2Run,
   type ThreadGroup,
+  threadRunsFor,
   withMessageSenderNote,
 } from "@t3tools/contracts/orchestrationV2";
 import type { OrchestratorMcpThreadListResult } from "@t3tools/contracts/orchestratorMcp";
@@ -28,6 +29,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
@@ -147,6 +149,7 @@ const makeTestLayer = () => {
               worktreePath: null,
               ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
               ...(input.launchedFrom === undefined ? {} : { launchedFrom: input.launchedFrom }),
+              ...(input.startedFor === undefined ? {} : { startedFor: input.startedFor }),
               ...(input.delegatedFrom === undefined ? {} : { delegatedFrom: input.delegatedFrom }),
               ...(input.workflowRun === undefined ? {} : { workflowRun: input.workflowRun }),
               createdBy: input.createdBy,
@@ -412,6 +415,104 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
       };
       const step = yield* launch(laptop, "Step of the laptop's run", { workflowRun });
       assert.deepEqual((yield* projections.getThread(step)).workflowRun, workflowRun);
+    }),
+  );
+
+  it.effect("is listed under the chat it was started for, until someone moves it", () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const startedFor = (threadId: ThreadId) =>
+        projections.getThreadShell(threadId).pipe(Effect.map((shell) => shell?.startedFor));
+      const there = {
+        environmentId: EnvironmentId.make("environment-laptop"),
+        threadId: ThreadId.make("thread:laptop-worker"),
+        title: "Worker",
+      };
+      const chat = { ...there, threadId: ThreadId.make("thread:laptop-chat"), title: "Chat" };
+      const from = (named: Partial<McpInvocationContext.McpClientCaller>) => ({
+        ...trusted,
+        client: { ...trusted.client!, ...named },
+      });
+      const worker = from({ senderThread: there, listedChat: chat });
+
+      // An older version there names no chat: its thread leads on to it there.
+      const older = yield* launch(from({ senderThread: there }), "From an older version");
+      assert.deepEqual(yield* startedFor(older), there);
+      const launched = yield* launch(worker, "For the chat there");
+      assert.deepEqual(yield* startedFor(launched), chat);
+      // So is a fork its agent makes.
+      const now = yield* DateTime.now;
+      const runId = RunId.make("run:forked");
+      yield* (yield* EventSink.EventSinkV2).write({
+        events: [
+          {
+            id: EventId.make("event:run:forked"),
+            type: "run.created",
+            threadId: launched,
+            runId,
+            occurredAt: now,
+            payload: {
+              id: runId,
+              threadId: launched,
+              ordinal: 1,
+              providerInstanceId: instanceId,
+              modelSelection: { instanceId, model: "gpt-5" },
+              providerThreadId: null,
+              userMessageId: MessageId.make("message:forked"),
+              rootNodeId: null,
+              activeAttemptId: null,
+              status: "completed",
+              requestedAt: now,
+              startedAt: now,
+              completedAt: now,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+        ],
+      });
+      const forked = yield* call(worker, "t3_thread_transfer", {
+        action: "fork",
+        threadId: launched,
+        sourcePoint: { type: "run", runId },
+      });
+      assert.isFalse(forked.isError, JSON.stringify(forked.content));
+      const { targetThreadId } = forked.structuredContent as { targetThreadId: ThreadId };
+      assert.deepEqual(yield* startedFor(targetThreadId), chat);
+      // Asked for as a chat of its own, and an outside program that names nobody.
+      assert.isUndefined(yield* startedFor(yield* launch(worker, "Own", { listUnder: null })));
+      const stray = yield* launch(claudeCode, "From a script");
+      assert.isUndefined(yield* startedFor(stray));
+      const own = yield* usersOwnThread;
+      const listUnder = { threadId: own };
+      const named = yield* launch(claudeCode, "From a script that says for whom", { listUnder });
+      assert.deepEqual(yield* startedFor(named), { threadId: own, title: "The user's own" });
+
+      const organize = (threadId: ThreadId, args: Record<string, unknown>) =>
+        call(claudeCode, "t3_thread_organize", { threadId, ...args });
+      const under = { environmentId: boxEnvironmentId, threadId: own };
+      assert.isFalse((yield* organize(stray, { action: "list_under", under })).isError);
+      assert.deepEqual(yield* startedFor(stray), { threadId: own, title: "The user's own" });
+      assert.isFalse((yield* organize(stray, { action: "list_alone" })).isError);
+      assert.isNull(yield* startedFor(stray));
+
+      assert.equal(
+        failureCode(yield* organize(stray, { action: "list_under" })),
+        "invalid_request",
+      );
+      // What another thread runs stays with it, also if a captain took it over a moment ago.
+      const task = yield* launch(worker, "A task", { delegatedFrom: there });
+      for (const place of [{ action: "list_under", under }, { action: "list_alone" }]) {
+        const kept = failureOf(yield* organize(task, place));
+        assert.include(kept?.message, "Another thread runs this one");
+      }
+      // A link below full access moves only what it started.
+      const refused = yield* call(laptop, "t3_thread_organize", {
+        threadId: own,
+        action: "list_under",
+        under: { threadId: launched },
+      });
+      assert.isTrue(refused.isError);
     }),
   );
 
@@ -840,6 +941,100 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
     }),
   );
 
+  it.effect("a captain there takes over a thread within the link's access, and gains no say", () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("thread:operator");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:operator"),
+        threadId,
+        projectId,
+        title: "Operator",
+        modelSelection: { instanceId, model: "gpt-5" },
+        runtimeMode: "auto",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const captain = {
+        environmentId: EnvironmentId.make("environment-laptop"),
+        threadId: ThreadId.make("thread:laptop-captain"),
+        title: "Laptop captain",
+      };
+      const by = (
+        scope: McpInvocationContext.McpInvocationScope,
+        action: "take_over" | "give_back",
+        senderThread: typeof captain | undefined = captain,
+      ) =>
+        call({ ...scope, client: { ...scope.client!, senderThread } }, "t3_captain_thread", {
+          threadId,
+          action,
+        });
+      const parent = projections
+        .getThreadShell(threadId)
+        .pipe(Effect.map((shell) => shell?.delegatedFrom));
+      const before = (yield* threads.getThreadProjection(threadId)).thread;
+
+      // Not over a link below full access, not for an outside agent, and not for nobody.
+      assert.equal(failureCode(yield* by(laptop, "take_over")), "capability_denied");
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(by(claudeCode, "take_over"))));
+      assert.equal(
+        failureCode(yield* call(trusted, "t3_captain_thread", { threadId, action: "take_over" })),
+        "capability_denied",
+      );
+      assert.isUndefined(yield* parent);
+      // Nor one that the narrower link started itself.
+      const own = yield* launch(laptop, "The laptop's own");
+      const ownTaken = yield* call(
+        { ...laptop, client: { ...laptop.client!, senderThread: captain } },
+        "t3_captain_thread",
+        { threadId: own, action: "take_over" },
+      );
+      assert.match(failureOf(ownTaken)?.message ?? "", /only over a link with full access/);
+
+      const taken = yield* by(trusted, "take_over");
+      assert.equal(taken.isError, false, JSON.stringify(taken.content));
+      assert.deepEqual(yield* parent, { ...captain, takenOver: true });
+      const { thread } = yield* threads.getThreadProjection(threadId);
+      assert.isFalse(threadRunsFor(thread, captain));
+      assert.deepEqual(thread.lineage, before.lineage);
+
+      const other = { ...captain, threadId: ThreadId.make("thread:laptop-other") };
+      assert.equal((yield* by(trusted, "take_over", other)).isError, true);
+      assert.equal(failureCode(yield* by(trusted, "give_back", other)), "invalid_request");
+      assert.deepEqual(yield* parent, { ...captain, takenOver: true });
+
+      const given = yield* by(trusted, "give_back");
+      assert.equal(given.isError, false, JSON.stringify(given.content));
+      const after = (yield* threads.getThreadProjection(threadId)).thread;
+      assert.isUndefined(after.delegatedFrom);
+      assert.isNull(after.takenOver ?? null);
+      assert.deepEqual(after.lineage, before.lineage);
+
+      // The user can take it back without that environment, and undo that.
+      yield* by(trusted, "take_over");
+      const assign = (id: string, captainThreadId: ThreadId | null) =>
+        orchestrator.dispatch({
+          type: "thread.captain.assign",
+          commandId: CommandId.make(`operator:${id}`),
+          threadId,
+          captainThreadId,
+          ...(captainThreadId === null
+            ? { expectedCaptainThreadId: captain.threadId }
+            : { linkedCaptain: { environmentId: captain.environmentId, title: captain.title } }),
+        });
+      yield* assign("back", null);
+      assert.isUndefined(yield* parent);
+      yield* assign("undo", captain.threadId);
+      assert.deepEqual(yield* parent, { ...captain, takenOver: true });
+    }),
+  );
+
   it.effect("records an agent's answer to a live question as the agent's, not the user's", () =>
     Effect.gen(function* () {
       const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -860,6 +1055,12 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
         interactionMode: "default",
         branch: null,
         worktreePath: null,
+        linkOrigin: { sessionId: laptop.client!.sessionId, label: "Laptop" },
+        delegatedFrom: {
+          environmentId: EnvironmentId.make("environment-laptop"),
+          threadId: ThreadId.make("thread:laptop-asker"),
+          title: "Laptop asker",
+        },
         createdBy: "user",
         creationSource: "web",
       });
@@ -938,13 +1139,29 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
         threadId: ThreadId.make("thread:laptop-asker"),
         title: "Laptop asker",
       };
-      const answering = { ...trusted, client: { ...trusted.client!, senderThread: sender } };
-      const answered = yield* call(answering, "t3_pending_request", {
-        action: "respond",
-        threadId,
-        requestId,
-        answers: { colour: "Green" },
-      });
+      const answer = (client: typeof trusted.client) =>
+        call({ ...trusted, client }, "t3_pending_request", {
+          action: "respond",
+          threadId,
+          requestId,
+          answers: { colour: "Green" },
+        });
+      // A script or the CLI, then an agent that does not run this thread.
+      for (const client of [
+        trusted.client,
+        {
+          ...trusted.client!,
+          senderThread: { ...sender, threadId: ThreadId.make("thread:laptop-other") },
+        },
+      ]) {
+        const refused = yield* answer(client);
+        assert.equal(refused.isError, true);
+        assert.match(JSON.stringify(refused.content), /This question is for the user/);
+        const { messages, runtimeRequests } = yield* projections.getThreadProjection(threadId);
+        assert.equal(runtimeRequests[0]?.status, "pending");
+        assert.deepEqual(messages, []);
+      }
+      const answered = yield* answer({ ...trusted.client!, senderThread: sender });
       assert.equal(answered.isError, false, JSON.stringify(answered.content));
 
       const { messages, turnItems } = yield* projections.getThreadProjection(threadId);
@@ -954,6 +1171,7 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
       assert.equal(reply?.text, "Which colour?\nGreen");
       assert.equal(reply?.createdBy, "agent");
       assert.equal(reply?.creationSource, "mcp");
+      assert.deepEqual(reply?.linkedSender, sender);
     }),
   );
 });

@@ -5,6 +5,7 @@ import {
   ProviderThreadId,
   RunAttemptId,
   RunId,
+  ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import type {
@@ -21,14 +22,17 @@ import * as DateTime from "effect/DateTime";
 
 import {
   cancelledTurnItemWork,
+  continuationStartRetryDelayMs,
   delegatedDeliveryFailedBeforePrompt,
   delegatedDeliveryStartRetry,
+  isRestartContinuationSource,
   isRestartNoteContinuation,
   pendingRestartCancelledBackgroundWork,
   pendingStoppedDelegatedTasks,
   pendingStoppedPullRequestWatches,
   previousTurnInterruptedOnFailure,
   restartContinuationNote,
+  restartContinuationPrompt,
   stoppedDelegatedTasksNote,
   stoppedPullRequestWatchesNote,
 } from "./RestartBackgroundNote.ts";
@@ -57,6 +61,42 @@ const turnFor = (source: OrchestrationV2Run) => ({
   runAttemptId: source.activeAttemptId,
   providerThreadId: source.providerThreadId!,
   status: "completed" as const,
+});
+
+const threadWith = (relationshipToParent: "subagent" | null) => ({
+  lineage: {
+    rootThreadId: ThreadId.make("thread:root"),
+    parentThreadId: relationshipToParent === null ? null : ThreadId.make("thread:root"),
+    relationshipToParent,
+  },
+});
+
+it("wakes a chat for any command a restart cancelled, but a delegated thread only for awaited work", () => {
+  const wakes = (
+    thread: ReturnType<typeof threadWith>,
+    work: OrchestrationV2Run["restartCancelledBackgroundWork"],
+  ) => {
+    const source = run(1, claudeThread, { restartCancelledBackgroundWork: work });
+    return isRestartContinuationSource(thread, source, [turnFor(source)]);
+  };
+  const shell = { kind: "shell" as const, label: "npm run dev" };
+  assert.isTrue(wakes(threadWith(null), [shell]));
+  assert.isFalse(wakes(threadWith("subagent"), [shell]));
+  assert.isTrue(wakes(threadWith("subagent"), [{ ...shell, awaited: true }]));
+  assert.isFalse(wakes(threadWith(null), []));
+});
+
+it("says in one short prompt that T3 restarted, what was cancelled and to resume", () => {
+  const advice =
+    "Check what is still needed and resume your work. Before you repeat a command that changes something, make sure it did not already take effect.";
+  assert.equal(
+    restartContinuationPrompt([]),
+    `T3 Code restarted. Some of what you were doing may have been cancelled.\n${advice}`,
+  );
+  assert.equal(
+    restartContinuationPrompt([{ kind: "shell", label: "npm test (id b1)" }]),
+    `T3 Code restarted. Some of what you were doing may have been cancelled, including:\n- shell: npm test (id b1)\n\n${advice}`,
+  );
 });
 
 it("keeps the note for the provider thread that lost the work across a provider switch", () => {
@@ -390,6 +430,7 @@ it("computes per-task bounded backoff for delegated completion wakes that fail b
       rootNodeId: null,
       startedAt: DateTime.makeUnsafe(ordinal * 1_000),
       completedAt: DateTime.makeUnsafe(ordinal * 1_000),
+      promptDelivery: "not_taken",
     });
   const deliveryMessage = (
     ordinal: number,
@@ -425,6 +466,10 @@ it("computes per-task bounded backoff for delegated completion wakes that fail b
 
   // Prompt never accepted -> 5s, 30s, then stop.
   assert.isTrue(delegatedDeliveryFailedBeforePrompt(attempt1, []));
+  // A start nobody answered may have arrived, so no turn on record proves nothing.
+  assert.isFalse(
+    delegatedDeliveryFailedBeforePrompt({ ...attempt1, promptDelivery: "unknown" }, []),
+  );
   assert.deepEqual(
     delegatedDeliveryStartRetry(attempt1, parent.id, [taskA], {
       runs: [parent, attempt1],
@@ -528,4 +573,27 @@ it("computes per-task bounded backoff for delegated completion wakes that fail b
     }),
     { retryTaskIds: new Set([taskB, taskC]), delayMs: 30_000 },
   );
+});
+
+it("tries a refused restart continuation again after one and three minutes, then stops", () => {
+  const cut = run(1, codexThread, { status: "cancelled" });
+  const continuation = (ordinal: number, of: OrchestrationV2Run) =>
+    run(ordinal, codexThread, {
+      status: "failed",
+      startedAt: DateTime.makeUnsafe(ordinal * 1_000),
+      completedAt: DateTime.makeUnsafe(ordinal * 1_000),
+      restartContinuationOfRunId: of.id,
+      promptDelivery: "not_taken",
+    });
+  const first = continuation(2, cut);
+  const second = continuation(3, first);
+  const third = continuation(4, second);
+  const delayOf = (failed: OrchestrationV2Run) =>
+    continuationStartRetryDelayMs(failed, {
+      runs: [cut, first, second, third],
+      providerTurns: [],
+      turnItems: [],
+    });
+  assert.deepEqual([first, second, third].map(delayOf), [60_000, 180_000, undefined]);
+  assert.isUndefined(delayOf({ ...first, promptDelivery: "unknown" }));
 });

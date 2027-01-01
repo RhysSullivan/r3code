@@ -1,3 +1,4 @@
+import * as NodeOS from "node:os";
 import * as DocumentText from "../provider/DocumentText.ts";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -5,6 +6,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
 import {
   CommandId,
+  type EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -19,6 +21,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   ORCHESTRATION_V2_BACKGROUND_WORK_RUNNING_CODE,
@@ -80,6 +83,8 @@ import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolv
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import { ServerActivation } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { PlanRoom, PlanRoomProxy } from "../mcp/planRoom.ts";
+import * as LinkedFiles from "./LinkedFiles.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
@@ -125,6 +130,7 @@ interface BoxThread {
   readonly delegatedFrom: Ref.Ref<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>;
   /** The model and modes it was launched with. */
   readonly launchedWith: Ref.Ref<LaunchedWith | null>;
+  readonly launchedIn: Ref.Ref<ProjectId | null>;
   /** The first message the thread there was launched with. */
   readonly message: Ref.Ref<string | null>;
   readonly status: Ref.Ref<OrchestrationV2Run["status"]>;
@@ -140,6 +146,7 @@ interface BoxThread {
   readonly executedModel: Ref.Ref<string | null>;
   /** The run each wait asked for, in order. */
   readonly waitedFor: Ref.Ref<ReadonlyArray<RunId | undefined>>;
+  readonly firstWait: Deferred.Deferred<number>;
   /** The thread's run ends with a task of its own still running, whose result wakes it again. */
   readonly nested: Ref.Ref<boolean>;
   /** Completed once a wait there blocks on that task. */
@@ -185,6 +192,7 @@ const makeBoxThread = Effect.gen(function* () {
     ),
     delegatedFrom: yield* Ref.make<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>(null),
     launchedWith: yield* Ref.make<LaunchedWith | null>(null),
+    launchedIn: yield* Ref.make<ProjectId | null>(null),
     message: yield* Ref.make<string | null>(null),
     status: yield* Ref.make<OrchestrationV2Run["status"]>("running"),
     reply: yield* Ref.make<string | null>("Working…"),
@@ -194,6 +202,7 @@ const makeBoxThread = Effect.gen(function* () {
     nestedRunId: yield* Ref.make(boxWakeRunId),
     executedModel: yield* Ref.make<string | null>(null),
     waitedFor: yield* Ref.make<ReadonlyArray<RunId | undefined>>([]),
+    firstWait: yield* Deferred.make<number>(),
     nested: yield* Ref.make(false),
     nestedWaiting: yield* Deferred.make<void>(),
     nestedSettled: yield* Deferred.make<void>(),
@@ -224,6 +233,17 @@ const boxRepository = {
   },
 } as const;
 
+/** A plain folder that both machines have, with one repository in it. */
+const plainFolder = `${NodeOS.tmpdir()}/t3-remote-delegation-${process.pid}`;
+const makePlainFolder = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  yield* Effect.acquireRelease(
+    fs.makeDirectory(`${plainFolder}/tool-kit/.git`, { recursive: true }),
+    () => fs.remove(plainFolder, { recursive: true }).pipe(Effect.ignore),
+  );
+  yield* fs.makeDirectory(`${plainFolder}/notes`);
+}).pipe(Effect.provide(NodeServices.layer));
+
 /** The box's projects: more than a page, with an archived clone first and this repository's last. */
 const boxProjects: ReadonlyArray<Project> = [
   {
@@ -241,7 +261,15 @@ const boxProjects: ReadonlyArray<Project> = [
   ...Array.from({ length: 120 }, (_, index) => ({
     id: ProjectId.make(`project:box-other-${index}`),
     title: `other ${index}`,
-    workspaceRoot: `/srv/other-${index}`,
+    workspaceRoot: index === 7 ? plainFolder : `/srv/other-${index}`,
+    ...(index === 7
+      ? {
+          trackedFolders: ["tool-kit", "notes"].map((name) => ({
+            path: `${plainFolder}/${name}`,
+            name,
+          })),
+        }
+      : {}),
     repositoryIdentity: null,
     defaultModelSelection: null,
     scripts: [],
@@ -263,6 +291,10 @@ const boxProjects: ReadonlyArray<Project> = [
 ];
 
 interface BoxOptions {
+  /** Instead of its one Claude. */
+  readonly providers?: ReadonlyArray<ServerProvider>;
+  /** Switched off in the box's project, which only a launch there tells. */
+  readonly refuses?: ProviderInstanceId | undefined;
   readonly defaultThreadEnvMode?: "local" | "worktree";
   readonly workspaceRoot?: string;
   /** Receives the box's own orchestration, which holds the claims it lists. */
@@ -300,7 +332,7 @@ const boxToolkitLayer = (thread: BoxThread, options?: BoxOptions) => {
       const linkOrigin = yield* Ref.get(thread.linkOrigin);
       return {
         ...liveThreadShell(threadId, { runtimeMode: "full-access" }),
-        projectId: boxProject,
+        projectId: (yield* Ref.get(thread.launchedIn)) ?? boxProject,
         ...(linkOrigin === null ? {} : { linkOrigin }),
       };
     });
@@ -440,6 +472,7 @@ const boxToolkitLayer = (thread: BoxThread, options?: BoxOptions) => {
     waitForThread: (input) =>
       Effect.gen(function* () {
         yield* Ref.update(thread.waitedFor, (seen) => [...seen, input.runId]);
+        yield* Deferred.succeed(thread.firstWait, input.timeoutMs);
         // A thread with no run has nothing to wait for.
         if (yield* Ref.get(thread.runless)) {
           return { threadId: input.threadId, run: null, timedOut: false };
@@ -794,9 +827,20 @@ const boxToolkitLayer = (thread: BoxThread, options?: BoxOptions) => {
       ThreadLaunch.ThreadLaunchService.of({
         ...real,
         launch: (input) =>
-          Ref.get(thread.runless).pipe(
+          Effect.suspend(() =>
+            input.modelSelection !== undefined &&
+            input.modelSelection.instanceId === options?.refuses
+              ? Effect.fail(
+                  new ThreadManagement.ThreadManagementProviderInstanceDisabledError({
+                    projectId: input.projectId,
+                    instanceId: input.modelSelection.instanceId,
+                  }),
+                )
+              : Ref.get(thread.runless),
+          ).pipe(
             Effect.flatMap((runless) =>
               Ref.set(thread.launched, input.threadId!).pipe(
+                Effect.andThen(Ref.set(thread.launchedIn, input.projectId)),
                 Effect.andThen(Ref.set(thread.linkOrigin, input.linkOrigin ?? null)),
                 Effect.andThen(Ref.set(thread.delegatedFrom, input.delegatedFrom ?? null)),
                 Effect.andThen(Ref.set(thread.message, input.initialMessage?.text ?? null)),
@@ -876,8 +920,15 @@ const boxToolkitLayer = (thread: BoxThread, options?: BoxOptions) => {
         ),
       ),
     ),
-    Layer.provide(ProviderRegistryMock.layer([boxClaude])),
-    Layer.provide(ProviderAdapterRegistry.layerFromAdapters([boxClaudeAdapter])),
+    Layer.provide(ProviderRegistryMock.layer(options?.providers ?? [boxClaude])),
+    Layer.provide(
+      ProviderAdapterRegistry.layerFromAdapters([
+        boxClaudeAdapter,
+        { ...boxClaudeAdapter, instanceId: opusHere.instanceId },
+        { ...boxClaudeAdapter, instanceId: neonHere.instanceId, driver: neonHere.driver },
+        adapter,
+      ]),
+    ),
     Layer.provide(
       Layer.effect(
         ProjectService.ProjectService,
@@ -927,9 +978,51 @@ const boxClaude: ServerProvider = {
   checkedAt: "2026-09-13T00:00:00.000Z",
   models: [
     { slug: "claude-sonnet-4-6", name: "Claude Sonnet", isCustom: false, capabilities: null },
+    {
+      slug: "claude-medium",
+      name: "Claude Medium",
+      isCustom: false,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "effort",
+            label: "Effort",
+            type: "select",
+            options: ["low", "medium", "high"].map((id) => ({
+              id,
+              label: id,
+              isDefault: id === "medium",
+            })),
+          },
+        ],
+      },
+    },
   ],
   slashCommands: [],
   skills: [],
+};
+
+const codex: ServerProvider = {
+  ...boxClaude,
+  instanceId,
+  driver,
+  models: [
+    {
+      slug: modelSelection.model,
+      name: "GPT-5.4",
+      isCustom: false,
+      capabilities: {
+        optionDescriptors: [
+          {
+            id: "reasoningEffort",
+            label: "Effort",
+            type: "select",
+            options: ["low", "high"].map((id) => ({ id, label: id, isDefault: id === "low" })),
+          },
+        ],
+      },
+    },
+  ],
 };
 
 const adapter = {
@@ -955,19 +1048,36 @@ const makeLaptop = (
   kept?: Context.Context<Layer.Success<ReturnType<typeof layerLinkingEnvironment>>>,
   /** Runs as each follow attempt here starts, on its follower's fiber. */
   beforeFollow: Effect.Effect<void, Orchestrator.OrchestratorV2Error> = Effect.void,
+  /** Its folder is a plain one, and its workers may start elsewhere by default. */
+  machine: {
+    readonly plainFolder?: string;
+    readonly workersOn?: EnvironmentId | undefined;
+    readonly providers?: ReadonlyArray<ServerProvider>;
+    readonly wrapProjectionStore?: ProviderReplayHarness.ProviderReplayLayerOptions["wrapProjectionStore"];
+  } = {},
 ) =>
   Effect.gen(function* () {
-    const linking = kept ?? (yield* layerLinkingEnvironment(laptop).pipe(Layer.build));
+    const adaptersHere = [
+      adapter,
+      ...[opusHere, neonHere].map(({ instanceId, driver }) => ({ ...adapter, instanceId, driver })),
+    ];
+    const settings = ServerSettings.layerTest({ workerEnvironmentId: machine.workersOn ?? null });
+    const linking =
+      kept ??
+      (yield* layerLinkingEnvironment(laptop, undefined, undefined, settings).pipe(Layer.build));
     const layerDatabase = Layer.succeedContext(database);
     const layerOrchestrator = Layer.mergeAll(
       layerDatabase,
       ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layer), Layer.provide(layerDatabase)),
       ProviderReplayHarness.layerWithRegistry(
         { name: "remote-delegation-laptop" },
-        ProviderAdapterRegistry.layerFromAdapters([adapter]),
+        ProviderAdapterRegistry.layerFromAdapters(adaptersHere),
         {
           databaseLayer: layerDatabase,
           runEffectWorker: false,
+          ...(machine.wrapProjectionStore
+            ? { wrapProjectionStore: machine.wrapProjectionStore }
+            : {}),
           continuationRequests: Layer.succeed(
             ProviderContinuationRequests.ProviderContinuationRequests,
             {
@@ -980,12 +1090,25 @@ const makeLaptop = (
     );
     const layerThreads = ThreadManagement.layer.pipe(
       Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
-      Layer.provideMerge(Layer.merge(layerOrchestrator, ServerSettings.layerTest())),
+      Layer.provideMerge(
+        Layer.merge(
+          layerOrchestrator,
+          // Antigravity is off until someone switches it on.
+          ServerSettings.layerTest({
+            providerInstances: {
+              [neonHere.instanceId]: { driver: neonHere.driver, enabled: true },
+            },
+          }),
+        ),
+      ),
     );
     const laptopProject: Project = {
       id: ProjectId.make("project:laptop"),
       title: "app",
-      workspaceRoot: "/home/me/app",
+      workspaceRoot: machine.plainFolder ?? "/home/me/app",
+      ...(machine.plainFolder === undefined
+        ? {}
+        : { trackedFolders: [{ path: `${machine.plainFolder}/notes`, name: "notes" }] }),
       // A cold enrichment cache: the project itself reports no identity yet.
       repositoryIdentity: null,
       defaultModelSelection: null,
@@ -1022,7 +1145,7 @@ const makeLaptop = (
               }),
             ),
           ),
-          Layer.provideMerge(PeerForwarding.layer),
+          Layer.provideMerge(Layer.merge(PeerForwarding.layer, LinkedFiles.layer)),
           Layer.provide(
             Layer.effect(
               ProjectService.ProjectService,
@@ -1048,6 +1171,12 @@ const makeLaptop = (
           ),
         ),
       ),
+      Layer.provide(
+        ProviderRegistryMock.layer(
+          machine.providers ?? (machine.workersOn === undefined ? [] : [codex]),
+        ),
+      ),
+      Layer.provide(ProviderAdapterRegistry.layerFromAdapters(adaptersHere)),
       Layer.provide(McpToolkitSupport.layerMcpToolkitSupport),
       Layer.provide(FetchHttpClient.layer),
       Layer.provide(Layer.succeedContext(linking)),
@@ -1065,6 +1194,7 @@ const makeLaptop = (
     const server = Context.get(here, McpServer.McpServer);
     return {
       links: Context.get(linking, PeerLinks.PeerLinks),
+      settings: Context.get(linking, ServerSettings.ServerSettingsService),
       orchestrator: Context.get(here, Orchestrator.OrchestratorV2),
       remote: Context.get(here, RemoteDelegation.RemoteDelegation),
       threads: Context.get(here, ThreadManagement.ThreadManagementService),
@@ -1106,6 +1236,7 @@ const parentScope: McpInvocationContext.McpInvocationScope = {
 const seedParent = (
   laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>,
   parentModelSelection: ModelSelection = modelSelection,
+  captain = false,
 ) =>
   Effect.gen(function* () {
     const now = yield* DateTime.now;
@@ -1118,6 +1249,7 @@ const seedParent = (
       threadId: parentThreadId,
       projectId: ProjectId.make("project:laptop"),
       title: "Laptop parent",
+      ...(captain ? { captain, captainForProject: true } : {}),
       modelSelection: parentModelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
@@ -1295,8 +1427,10 @@ const captureThreadReads = (
 const setupDelegation = (options?: {
   readonly access?: AuthMcpClientAccess;
   readonly parentModelSelection?: ModelSelection;
+  readonly captain?: boolean;
   readonly startRemote?: boolean;
   readonly box?: BoxOptions;
+  readonly here?: Parameters<typeof makeLaptop>[4];
 }) =>
   Effect.gen(function* () {
     const thread = yield* makeBoxThread;
@@ -1305,10 +1439,10 @@ const setupDelegation = (options?: {
       ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
     >([]);
     const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-    const a = yield* makeLaptop(database, offers);
+    const a = yield* makeLaptop(database, offers, undefined, undefined, options?.here);
     if (options?.startRemote) yield* a.remote.start();
     yield* linkTo(a.links, b, options?.access ?? "full-access");
-    yield* seedParent(a, options?.parentModelSelection);
+    yield* seedParent(a, options?.parentModelSelection, options?.captain);
     return { thread, b, offers, database, a };
   });
 
@@ -1385,11 +1519,15 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
       // A running task there needs its local row, not the parent's run or transfer history.
       expect(historyReads).toEqual([]);
 
+      // The internal follower stays subscribed past the public tool's wait budget.
+      expect(yield* Deferred.await(thread.firstWait)).toBe(600_000);
+      yield* TestClock.adjust("50 seconds");
       yield* Ref.set(thread.reply, "All 412 tests pass on the box.");
       yield* Ref.set(thread.status, "completed");
       yield* Deferred.succeed(thread.finished, undefined);
       const task = yield* taskResult(a, delegated.taskId);
       expect(task).toMatchObject({ status: "completed", result: "All 412 tests pass on the box." });
+      expect(yield* Ref.get(thread.waitedFor)).toEqual([boxRunId]);
       // The parent's live run claims the result, as for a child here.
       const parentRun = (yield* a.orchestrator.getThreadProjection(parentThreadId)).runs.find(
         (run) => run.id === parentRunId,
@@ -1439,6 +1577,61 @@ it.effect("a task delegated to the box wakes the laptop's parent when it ends th
         state: "acknowledged",
         observedByRunId: parentRunId,
       });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a remote result cannot reopen a parent that finished during delivery planning", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const read = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      let delivering = false;
+      const { thread, a } = yield* setupDelegation({
+        here: {
+          wrapProjectionStore: (store) => ({
+            ...store,
+            getThreadRecords: (id, fields, filter) =>
+              store
+                .getThreadRecords(id, fields, filter)
+                .pipe(
+                  Effect.tap(() =>
+                    delivering && id === parentThreadId && filter?.runIds?.[0] === parentRunId
+                      ? Deferred.succeed(read, undefined).pipe(
+                          Effect.andThen(Deferred.await(resume)),
+                        )
+                      : Effect.void,
+                  ),
+                ),
+          }),
+        },
+      });
+      const delegated = yield* delegateToBox(a);
+      const parent = (yield* a.orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+      delivering = true;
+      yield* Ref.set(thread.reply, "All green.");
+      yield* Ref.set(thread.status, "completed");
+      yield* Deferred.succeed(thread.finished, undefined);
+      yield* Deferred.await(read);
+      const now = yield* DateTime.now;
+      yield* a.sink.write({
+        events: [
+          {
+            id: EventId.make("event:parent-finished-during-delivery"),
+            type: "run.updated",
+            threadId: parentThreadId,
+            runId: parentRunId,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: { ...parent, status: "completed", completedAt: now },
+          },
+        ],
+      });
+      yield* Deferred.succeed(resume, undefined);
+      yield* taskResult(a, delegated.taskId);
+      const after = (yield* a.orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+      expect(after.status).toBe("completed");
+      expect(after.delegatedCompletion?.delivery?.taskIds).toEqual([delegated.taskId]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -1575,6 +1768,53 @@ it.effect.each([
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect.each([
+  { name: "an omitted effort", target: {}, gets: "high" },
+  { name: "another option named", target: { options: { fast: true } }, gets: "high" },
+  { name: "an ordinary thread", target: {}, gets: "low", captain: false },
+])("a captain's task over a link, with $name, runs at $gets", ({ target, gets, captain = true }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { thread, a } = yield* setupDelegation({
+        parentModelSelection: {
+          ...modelSelection,
+          options: [{ id: "reasoningEffort", value: "low" }],
+        },
+        captain,
+      });
+      const result = yield* a.call("delegate_task", {
+        task: "Run the suite on the box.",
+        target: { environmentId: box.environmentId, ...target },
+      });
+      expect(result.isError, JSON.stringify(result.content)).toBe(false);
+      const { options } = (yield* Ref.get(thread.launchedWith))!.modelSelection;
+      expect(options?.find(({ id }) => id === "reasoningEffort")?.value).toBe(gets);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([
+  { name: "no options", options: undefined, gets: [{ id: "effort", value: "high" }] },
+  { name: "empty options", options: {}, gets: [] },
+])("a task naming another model there with $name keeps to the same rule", ({ options, gets }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { thread, a } = yield* setupDelegation();
+      const result = yield* a.call("delegate_task", {
+        task: "Run the suite on the box.",
+        target: {
+          environmentId: box.environmentId,
+          providerInstanceId: boxClaude.instanceId,
+          model: "claude-medium",
+          ...(options === undefined ? {} : { options }),
+        },
+      });
+      expect(result.isError, JSON.stringify(result.content)).toBe(false);
+      expect((yield* Ref.get(thread.launchedWith))?.modelSelection.options).toEqual(gets);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("a task naming another driver there runs on it with the options saved there", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -1629,6 +1869,30 @@ it.effect("follows an open task again after the laptop restarts", () =>
       yield* after.remote.start();
       const task = yield* taskResult(after, delegated.taskId);
       expect(task).toMatchObject({ status: "completed", result: "Finished while you were away." });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("still gets the report of a task whose chat the user deleted meanwhile", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { thread, a } = yield* setupDelegation();
+      const delegated = yield* delegateToBox(a);
+      yield* Deferred.await(thread.firstWait);
+      yield* a.orchestrator.dispatch({
+        type: "thread.delete",
+        commandId: CommandId.make("command:delete:laptop-parent"),
+        threadId: parentThreadId,
+      });
+      yield* Ref.set(thread.reply, "Finished after you deleted the chat.");
+      yield* Ref.set(thread.status, "completed");
+      yield* Deferred.succeed(thread.finished, undefined);
+      const task = yield* taskResult(a, delegated.taskId);
+      expect(task).toMatchObject({
+        status: "completed",
+        result: "Finished after you deleted the chat.",
+        completionDelivery: { state: "disposed" },
+      });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -1704,8 +1968,8 @@ it.effect("a task's result is its own run's whole last reply, not a later run's"
       expect(result.isError, JSON.stringify(result.content)).toBe(false);
       const { taskId } = result.structuredContent as { taskId: NodeId };
       // The role reaches the thread there, as it does a child here.
-      expect(yield* Ref.get(thread.message)).toBe(
-        "Act as the review sub-agent for this task.\n\nReview the diff.",
+      expect(yield* Ref.get(thread.message)).toMatch(
+        /^Act as the review sub-agent for this task\. .+\n\nReview the diff\.$/u,
       );
 
       // A reply longer than one read, then a later run's reply on the same thread.
@@ -2205,6 +2469,14 @@ it.effect("stopping the parent stops follow-up work on a task there that has its
         status: "completed",
         result: "All green.",
       });
+      // What a client reads here while the box is away.
+      const reportOf = (threadId: string) =>
+        a.projections.getRemoteDelegatedTaskReport({
+          environmentId: box.environmentId,
+          threadId: ThreadId.make(threadId),
+        });
+      expect(yield* reportOf(delegated.remoteChild.threadId)).toBe("All green.");
+      expect(yield* reportOf("thread:someone-elses")).toBe(null);
 
       // The parent sends the thread there a follow-up, which starts a run there as a new task.
       const sent = yield* a.call("t3_thread_send", {
@@ -2455,6 +2727,13 @@ const followUpsBehindEachOther = Effect.fnUntraced(function* (
       threadId: remoteThreadId,
       projectId: boxProject,
       title: "Suite on the box",
+      // As the launch there records it: only the agent that delegated a thread may answer in it.
+      linkOrigin: { sessionId: "session:laptop", label: "Laptop", access: "full-access" },
+      delegatedFrom: {
+        environmentId: laptop.environmentId,
+        threadId: parentThreadId,
+        title: "Laptop parent",
+      },
       modelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
@@ -2898,6 +3177,36 @@ it.effect(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+it.effect("a message queued behind the original remote run keeps its own task", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { thread, a } = yield* setupDelegation({ startRemote: true });
+      const delegated = yield* delegateToBox(a);
+      const sent = yield* a.call("t3_thread_send", {
+        environmentId: box.environmentId,
+        threadId: delegated.remoteChild.threadId,
+        mode: "queue",
+        message: "Run the other suite afterwards.",
+      });
+      expect(sent.structuredContent).toMatchObject({
+        delivery: "queued",
+        taskId: expect.any(String),
+      });
+      const queued = (sent.structuredContent as { taskId: NodeId }).taskId;
+      yield* Ref.set(thread.reply, "First suite passed.");
+      yield* Ref.set(thread.status, "completed");
+      yield* Deferred.succeed(thread.finished, undefined);
+      expect((yield* taskResult(a, delegated.taskId))?.result).toBe("First suite passed.");
+      const parent = yield* a.orchestrator.getThreadProjection(parentThreadId);
+      expect(parent.subagents.find((task) => task.id === queued)).toMatchObject({
+        status: "pending",
+        result: null,
+        remoteChild: { runId: boxQueuedRunId },
+      });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
 it.effect("a follow-up queued there is pending here until its run starts there", () =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -3172,6 +3481,932 @@ it.effect("delegations stay in the peer project root unless worktree isolation i
       });
     }),
   ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, NodeServices.layer))),
+);
+
+/** A task whose agent names no machine, as most do. */
+const delegateUnnamed = (
+  laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>,
+  args: Record<string, unknown> = {},
+) => laptopEnv.call("delegate_task", { task: "Run the full suite.", ...args });
+
+it.effect("a task that names no machine starts on the one set for workers", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      yield* makePlainFolder;
+      const { thread, a } = yield* setupDelegation({
+        captain: true,
+        parentModelSelection: {
+          ...modelSelection,
+          options: [{ id: "reasoningEffort", value: "low" }],
+        },
+        // Neither side's folder is a repository; only the folder is the same.
+        here: { plainFolder, workersOn: box.environmentId },
+      });
+      const capabilities = yield* a.call("orchestrator_capabilities", {});
+      expect(capabilities.structuredContent).toMatchObject({
+        workersStartOn: { environmentId: box.environmentId, label: "Box" },
+      });
+
+      yield* a.settings.updateSettings({
+        workerEnvironmentTaskNotes: { [box.environmentId]: "Push a branch and report." },
+      });
+      const task = "Run the full suite of tool-kit.";
+      const result = yield* delegateUnnamed(a, { task });
+      expect(result.isError, JSON.stringify(result.content)).toBe(false);
+      expect(result.structuredContent).toMatchObject({
+        childThreadId: null,
+        remoteChild: { environmentId: box.environmentId, label: "Box" },
+      });
+      expect(result.structuredContent).not.toHaveProperty("startedHere");
+      // It gets what a task here would: the captain's model, at a worker's effort.
+      expect((yield* Ref.get(thread.launchedWith))?.modelSelection).toMatchObject({
+        ...modelSelection,
+        options: [{ id: "reasoningEffort", value: "high" }],
+      });
+      expect(yield* Ref.get(thread.launchedIn)).toBe("project:box-other-7");
+      expect(yield* Ref.get(thread.message)).toContain("Push a branch and report.");
+
+      // Sent twice at once, with a key as long as one may be, it is still one task.
+      const send = delegateUnnamed(a, { task, clientRequestId: "k".repeat(256) });
+      const [first, twin] = yield* Effect.all([send, send], { concurrency: 2 });
+      expect(first.isError, JSON.stringify(first.content)).toBe(false);
+      expect(twin.structuredContent).toMatchObject({
+        taskId: (first.structuredContent as { taskId: string }).taskId,
+      });
+
+      // One that names no repository of the folder stays, and so does one about a folder without Git.
+      for (const [unfit, reason] of [
+        ["Run the full suite.", "names no repository that is there"],
+        ["Read notes/report.txt.", "notes, which is not there"],
+      ] as const) {
+        const stayed = yield* delegateUnnamed(a, { task: unfit });
+        expect(stayed.isError, JSON.stringify(stayed.content)).toBe(false);
+        expect(stayed.structuredContent).toMatchObject({
+          childThreadId: expect.any(String),
+          startedHere: expect.stringContaining(reason),
+        });
+      }
+
+      // Naming this machine keeps a task here.
+      const kept = yield* delegateUnnamed(a, { target: { environmentId: laptop.environmentId } });
+      expect(kept.isError, JSON.stringify(kept.content)).toBe(false);
+      expect(kept.structuredContent).toMatchObject({ childThreadId: expect.any(String) });
+      expect(kept.structuredContent).not.toHaveProperty("startedHere");
+
+      // A worker here hands its own tasks on the same way.
+      const worker = (kept.structuredContent as { childThreadId: ThreadId }).childThreadId;
+      const handedOn = yield* a.call(
+        "delegate_task",
+        { task },
+        { ...parentScope, thread: { ...parentScope.thread!, threadId: worker } },
+      );
+      expect(handedOn.isError, JSON.stringify(handedOn.content)).toBe(false);
+      expect(handedOn.structuredContent).toMatchObject({
+        remoteChild: { environmentId: box.environmentId, label: "Box" },
+      });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+const proxy = "https://proxy.test:8443";
+const opus = "claude-opus-5-6";
+/** A provider behind a proxy, with what is known here of its plan. */
+const behind = (
+  provider: ServerProvider,
+  endpoint: string | undefined,
+  usedPercent?: number,
+): ServerProvider => ({
+  ...provider,
+  auth: { status: "authenticated", ...(endpoint === undefined ? {} : { endpoint }) },
+  ...(usedPercent === undefined
+    ? {}
+    : {
+        usageLimits: {
+          checkedAt: "1970-01-01T00:00:00.000Z",
+          windows: [
+            {
+              id: "weekly",
+              kind: "weekly",
+              label: "Week",
+              usedPercent,
+              resetsAt: "1970-01-03T00:00:00.000Z",
+            },
+          ],
+        },
+      }),
+});
+const offering = (provider: ServerProvider, slug: string): ServerProvider => ({
+  ...provider,
+  models: [{ slug, name: slug, isCustom: false, capabilities: null }],
+});
+const opusHere = offering(
+  { ...boxClaude, instanceId: ProviderInstanceId.make("claudeAgent") },
+  opus,
+);
+const neonHere = offering(
+  {
+    ...boxClaude,
+    instanceId: ProviderInstanceId.make("antigravity"),
+    driver: ProviderDriverKind.make("antigravity"),
+  },
+  "gemini-4-neon",
+);
+const opusThere = offering(boxClaude, opus);
+const effort = (id: string, isDefault: string): ProviderOptionDescriptor => ({
+  id,
+  label: "Effort",
+  type: "select",
+  options: ["low", "high"].map((level) => ({
+    id: level,
+    label: level,
+    isDefault: level === isDefault,
+  })),
+});
+const withOptions = (
+  provider: ServerProvider,
+  ...optionDescriptors: ReadonlyArray<ProviderOptionDescriptor>
+): ServerProvider => ({
+  ...provider,
+  models: provider.models.map((model) => ({ ...model, capabilities: { optionDescriptors } })),
+});
+const thinkingOpus = withOptions(opusThere, effort("effort", "low"));
+const switched = { instanceId: opusThere.instanceId, model: opus };
+const usedUpNoteFor = (model: string, wanted: string = modelSelection.model) =>
+  `${wanted} is used up until its limit resets, so you, ${model}, do this instead.`;
+
+interface RelayCase {
+  /** What the relay says is used up. */
+  readonly relay?: ReadonlyArray<string>;
+  /** The proxy behind it, as set here. */
+  readonly relayProxy?: string | null;
+  /** How full the plan is by the numbers known here alone. */
+  readonly used?: number;
+  /** Instead of Codex, Claude and Gemini. */
+  readonly here?: ReadonlyArray<ServerProvider>;
+  readonly there?: ReadonlyArray<ServerProvider>;
+  /** The box never says what it has. */
+  readonly silent?: boolean;
+}
+
+/** Sends a task to a box whose providers the relay may speak for, and counts how often the box is asked. */
+const sendPastRelay = Effect.fn(function* ({
+  relay = ["codex"],
+  relayProxy = proxy,
+  used,
+  here = [behind(codex, proxy, used), behind(opusHere, proxy), neonHere],
+  there = [behind(codex, proxy), behind(opusThere, proxy)],
+  silent = false,
+  refuses,
+  workersOn,
+  target,
+}: RelayCase & {
+  readonly refuses?: ProviderInstanceId | undefined;
+  readonly workersOn?: EnvironmentId;
+  readonly target?: Record<string, unknown>;
+}) {
+  const native = yield* FetchHttpClient.Fetch;
+  const asked = Promise.withResolvers<void>();
+  let questions = 0;
+  const answers: Array<string> = [];
+  const fetch: typeof globalThis.fetch = (input, init) => {
+    const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : "";
+    if (!body.includes('"orchestrator_capabilities"')) return native(input, init);
+    questions += 1;
+    if (!silent) {
+      return native(input, init).then(async (response) => {
+        answers.push(await response.clone().text());
+        return response;
+      });
+    }
+    asked.resolve();
+    return new Promise(() => {});
+  };
+  return yield* Effect.gen(function* () {
+    const { thread, a } = yield* setupDelegation({
+      here: { workersOn, providers: here },
+      box: { providers: there, refuses },
+    });
+    const sending = yield* delegateUnnamed(a, target === undefined ? {} : { target }).pipe(
+      Effect.forkScoped,
+    );
+    if (silent) {
+      yield* Effect.promise(() => asked.promise);
+      yield* TestClock.adjust("6 seconds");
+    }
+    const result = yield* Fiber.join(sending);
+    expect(result.isError, JSON.stringify(result.content)).toBe(false);
+    expect(answers.join()).not.toContain("secret");
+    const { subagents } = yield* a.orchestrator.getThreadProjection(parentThreadId);
+    expect(subagents).toHaveLength(1);
+    return {
+      result: result.structuredContent,
+      task: subagents[0]!,
+      launched: (yield* Ref.get(thread.launchedWith))?.modelSelection,
+      message: yield* Ref.get(thread.message),
+      questions,
+    };
+  }).pipe(
+    Effect.provideService(FetchHttpClient.Fetch, fetch),
+    Effect.provideService(PlanRoom, Effect.succeed(new Set(relay))),
+    Effect.provideService(PlanRoomProxy, Effect.succeed(relayProxy ?? undefined)),
+  );
+});
+
+it.effect.each<
+  RelayCase & {
+    readonly name: string;
+    readonly refuses?: ProviderInstanceId;
+    /** What the caller names beside the machine. */
+    readonly target?: Record<string, unknown>;
+    /** What it runs on there instead of what was asked for. */
+    readonly gets?: Partial<ModelSelection>;
+    /** Whether the box is asked what it has. */
+    readonly asks?: false;
+  }
+>([
+  {
+    name: "is of a used-up provider",
+    // Only the proxy's origin counts, and nothing else of its address may leave.
+    there: [
+      behind(codex, "https://name:secret@proxy.test:8443/v1?key=secret"),
+      behind(opusThere, proxy),
+    ],
+    gets: switched,
+  },
+  { name: "is used up on its own", relay: [modelSelection.model], gets: switched },
+  {
+    name: "is used up, with options cleared",
+    there: [behind(codex, proxy), behind(thinkingOpus, proxy)],
+    target: { options: {} },
+    gets: { ...switched, options: [] },
+  },
+  {
+    name: "is used up, with an effort named",
+    there: [behind(codex, proxy), behind(thinkingOpus, proxy)],
+    target: { options: { reasoningEffort: "low" } },
+    gets: { ...switched, options: [{ id: "effort", value: "low" }] },
+  },
+  {
+    name: "is used up, with only a speed named, which the stand-in lacks",
+    there: [behind(codex, proxy), behind(thinkingOpus, proxy)],
+    target: { options: { serviceTier: "priority" } },
+    gets: { ...switched, options: [{ id: "effort", value: "high" }] },
+  },
+  {
+    name: "is used up, with an option named that the stand-in lacks",
+    there: [
+      behind(withOptions(codex, { id: "fast", label: "Fast", type: "boolean" }), proxy),
+      behind(thinkingOpus, proxy),
+    ],
+    target: { options: { fast: true } },
+  },
+  {
+    name: "is used up, but its name is an alias of another one there",
+    there: [
+      behind(
+        {
+          ...codex,
+          models: codex.models.map((model) => ({
+            ...model,
+            slug: "gpt-5.5",
+            aliases: [modelSelection.model],
+          })),
+        },
+        proxy,
+      ),
+      behind(opusThere, proxy),
+    ],
+  },
+  {
+    name: "is used up, and offered only there",
+    relay: ["claude"],
+    here: [behind(codex, proxy)],
+    there: [behind(opusThere, proxy), behind(offering(codex, "gpt-6.3-astra"), proxy)],
+    target: { providerInstanceId: opusThere.instanceId, model: opus },
+    gets: { instanceId: codex.instanceId, model: "gpt-6.3-astra" },
+  },
+  {
+    name: "is offered only there, while nothing is used up",
+    relay: [],
+    here: [behind(codex, proxy)],
+    target: { providerInstanceId: opusThere.instanceId, model: opus },
+    asks: false,
+  },
+  { name: "has room", relay: [], asks: false },
+  { name: "has room by the relay, but not by the numbers here", relay: [], used: 100, asks: false },
+  { name: "has room, while the stand-in is used up", relay: ["claude"] },
+  {
+    name: "is used up, on an instance only there, while another provider here offers it too",
+    relay: ["claude"],
+    here: [behind(offering(codex, opus), proxy)],
+    there: [behind(opusThere, proxy), behind(offering(codex, "gpt-6.3-astra"), proxy)],
+    target: { providerInstanceId: opusThere.instanceId, model: opus },
+    gets: { instanceId: codex.instanceId, model: "gpt-6.3-astra" },
+  },
+  {
+    name: "is used up there, where its provider does not list its models yet",
+    there: [behind({ ...codex, models: [] }, proxy), behind(opusThere, proxy)],
+    gets: switched,
+  },
+  {
+    name: "is used up there, where the stand-in does not list its models yet",
+    there: [behind(codex, proxy), behind({ ...opusThere, models: [] }, proxy)],
+    gets: switched,
+  },
+  { name: "is used up, but no proxy is set", relayProxy: null, asks: false },
+  {
+    name: "is used up here, but has a plan of its own there",
+    there: [behind(codex, "https://other.test:8443"), behind(opusThere, proxy)],
+  },
+  {
+    name: "is used up here, but the box has a proxy of its own at the same local address",
+    relayProxy: "http://127.0.0.1:8443",
+    there: [behind(codex, "http://127.0.0.1:8443"), behind(opusThere, "http://127.0.0.1:8443")],
+  },
+  {
+    name: "is used up here, but the box names no proxy, as an older server does",
+    there: [behind(codex, undefined), behind(opusThere, undefined)],
+  },
+  { name: "is used up, but the stand-in is missing there", there: [behind(codex, proxy)] },
+  {
+    name: "is used up, but the stand-in there has a plan of its own",
+    there: [behind(codex, proxy), behind(opusThere, "https://other.test:8443")],
+  },
+  { name: "is used up, and so is the stand-in", relay: ["codex", "claude"] },
+  {
+    name: "is used up, but the stand-in is switched off there",
+    there: [behind(codex, proxy), { ...behind(opusThere, proxy), enabled: false }],
+  },
+  {
+    name: "is used up, but the project there refuses the stand-in",
+    refuses: opusThere.instanceId,
+  },
+  { name: "is used up, but the box does not say what it has in time", silent: true },
+])(
+  "a task never leaves the machine it names, whose model $name",
+  ({ target, gets, asks = true, ...given }) =>
+    Effect.gen(function* () {
+      const { result, task, launched, message, questions } = yield* sendPastRelay({
+        ...given,
+        // Workers start here by default, where Gemini has room, and still it stays there.
+        target: { environmentId: box.environmentId, ...target },
+      });
+      expect(result).toMatchObject({
+        childThreadId: null,
+        remoteChild: { environmentId: box.environmentId },
+      });
+      const wanted = {
+        instanceId: target?.providerInstanceId ?? modelSelection.instanceId,
+        model: String(target?.model ?? modelSelection.model),
+      };
+      expect(launched).toMatchObject(gets ?? wanted);
+      expect(task).toMatchObject({ modelSelection: launched });
+      expect(message?.includes(usedUpNoteFor(gets?.model ?? opus, wanted.model))).toBe(
+        gets !== undefined,
+      );
+      expect(questions).toBe(asks ? 1 : 0);
+    }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each<
+  RelayCase & {
+    readonly name: string;
+    /** What it runs on there, or here once nothing there has room. */
+    readonly there: ReadonlyArray<ServerProvider>;
+    readonly gets: Partial<ModelSelection>;
+    readonly target?: Record<string, unknown>;
+    /** Why it starts here instead. */
+    readonly startsHere?: string;
+    readonly asks?: false;
+  }
+>([
+  {
+    name: "is used up there",
+    there: [behind(codex, proxy), behind(opusThere, proxy)],
+    gets: switched,
+  },
+  {
+    name: "and its stand-in are used up there",
+    relay: ["codex", "claude"],
+    there: [behind(codex, proxy), behind(opusThere, proxy)],
+    gets: { instanceId: neonHere.instanceId, model: "gemini-4-neon" },
+    startsHere: "is used up on Box, and nothing there can stand in for it",
+  },
+  {
+    name: "has room there, whatever the numbers here say",
+    relay: [],
+    used: 100,
+    there: [behind(codex, proxy), behind(opusThere, proxy)],
+    gets: modelSelection,
+    asks: false,
+  },
+  {
+    name: "is used up here, but has a plan of its own there",
+    there: [behind(codex, "https://other.test:8443"), behind(opusHere, proxy)],
+    gets: modelSelection,
+  },
+  {
+    name: "is used up, and no proxy is set",
+    relayProxy: null,
+    there: [behind(codex, proxy), behind(opusHere, proxy)],
+    gets: { instanceId: opusHere.instanceId, model: opus },
+    asks: false,
+  },
+  {
+    name: "is used up, and the box does not say what it has in time",
+    silent: true,
+    there: [behind(codex, "https://other.test:8443"), behind(opusHere, proxy)],
+    gets: { instanceId: opusHere.instanceId, model: opus },
+    startsHere: "is used up, and Box did not say in time what else it has",
+  },
+  {
+    name: "is used up by the numbers here, on a provider that the relay does not know",
+    here: [behind(codex, proxy), behind(opusHere, proxy), behind(neonHere, undefined, 100)],
+    there: [behind(neonHere, undefined), behind(opusHere, proxy)],
+    target: { providerInstanceId: neonHere.instanceId, model: "gemini-4-neon" },
+    gets: { instanceId: neonHere.instanceId, model: "gemini-4-neon" },
+    asks: false,
+  },
+])(
+  "a task sent to the machine set for workers, whose model $name",
+  ({ name: _, gets, startsHere, asks = true, ...given }) =>
+    Effect.gen(function* () {
+      const { result, task, launched, message, questions } = yield* sendPastRelay({
+        ...given,
+        workersOn: box.environmentId,
+      });
+      expect(task).toMatchObject({ modelSelection: gets });
+      if (startsHere !== undefined) {
+        expect(launched).toBeUndefined();
+        expect(result).toMatchObject({
+          childThreadId: expect.any(String),
+          startedHere: `Started on this machine, because ${modelSelection.model} ${startsHere}.`,
+        });
+      } else {
+        expect(launched).toMatchObject(gets);
+        expect(result).toMatchObject({ remoteChild: { environmentId: box.environmentId } });
+        expect(message?.includes("do this instead.")).toBe(
+          gets.model !== (given.target?.model ?? modelSelection.model),
+        );
+      }
+      expect(questions).toBe(asks ? 1 : 0);
+    }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a retried review finds the one that runs, whatever has room by now", () =>
+  Effect.gen(function* () {
+    const relay = yield* Ref.make<ReadonlySet<string>>(new Set());
+    const noGemini = behind(neonHere, undefined, 100);
+    yield* Effect.gen(function* () {
+      const { a } = yield* setupDelegation({
+        here: {
+          workersOn: box.environmentId,
+          providers: [behind(codex, proxy), behind(opusHere, proxy), noGemini],
+        },
+        box: { providers: [behind(codex, proxy), behind(opusThere, proxy)] },
+      });
+      for (const target of [{}, { target: { environmentId: box.environmentId } }]) {
+        yield* Ref.set(relay, new Set());
+        const review = (clientRequestId: string) =>
+          a.call("delegate_task", {
+            task: "Review the change.",
+            role: "review",
+            clientRequestId,
+            ...target,
+          });
+        const key = `review-${Object.keys(target).length}`;
+        const first = yield* review(key);
+        expect(first.isError, JSON.stringify(first.content)).toBe(false);
+        yield* Ref.set(relay, new Set(["codex"]));
+        const again = yield* review(key);
+        expect(again.structuredContent).toMatchObject({
+          taskId: (first.structuredContent as { taskId: string }).taskId,
+        });
+        const another = yield* review(`${key}-new`);
+        expect(JSON.stringify(another.content)).toContain("Nothing was started");
+      }
+    }).pipe(
+      Effect.provideService(PlanRoom, Ref.get(relay)),
+      Effect.provideService(PlanRoomProxy, Effect.succeed(proxy)),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "a review fails on the machine it names, once the project there refuses its stand-in",
+  () =>
+    Effect.gen(function* () {
+      const { a, thread } = yield* setupDelegation({
+        parentModelSelection: { instanceId: neonHere.instanceId, model: "gemini-4-neon" },
+        here: { providers: [behind(codex, proxy), behind(opusHere, proxy), neonHere] },
+        box: {
+          providers: [behind(codex, proxy), behind(opusThere, proxy)],
+          refuses: opusThere.instanceId,
+        },
+      });
+      const review = yield* a.call("delegate_task", {
+        task: "Review the change.",
+        role: "review",
+        target: { environmentId: box.environmentId, providerInstanceId: codex.instanceId },
+      });
+      expect(review.isError).toBe(true);
+      expect(yield* Ref.get(thread.launchedWith)).toBeNull();
+    }).pipe(
+      Effect.provideService(PlanRoom, Effect.succeed(new Set(["codex"]))),
+      Effect.provideService(PlanRoomProxy, Effect.succeed(proxy)),
+      Effect.scoped,
+      Effect.provide(NodeHttpServer.layerTest),
+    ),
+);
+
+it.effect("a review goes to no machine where only the author's family has room", () =>
+  Effect.gen(function* () {
+    // With Codex used up, either family may have written the change, and Box has only those two.
+    const { a, thread } = yield* setupDelegation({
+      here: {
+        workersOn: box.environmentId,
+        providers: [behind(codex, proxy), behind(opusHere, proxy), neonHere],
+      },
+      box: { providers: [behind(codex, proxy), behind(opusThere, proxy)] },
+    });
+    const review = { task: "Review the change.", role: "review" };
+    const named = yield* a.call("delegate_task", {
+      ...review,
+      target: { environmentId: box.environmentId },
+    });
+    expect(named.isError).toBe(true);
+    expect(JSON.stringify(named.content)).toContain("on that machine");
+    const unnamed = yield* a.call("delegate_task", review);
+    expect(unnamed.isError, JSON.stringify(unnamed.content)).toBe(false);
+    expect(yield* Ref.get(thread.launchedWith)).toBeNull();
+    const { subagents } = yield* a.orchestrator.getThreadProjection(parentThreadId);
+    expect(subagents.map((task) => task.model)).toEqual(["gemini-4-neon"]);
+  }).pipe(
+    Effect.provideService(PlanRoom, Effect.succeed(new Set(["codex"]))),
+    Effect.provideService(PlanRoomProxy, Effect.succeed(proxy)),
+    Effect.scoped,
+    Effect.provide(NodeHttpServer.layerTest),
+  ),
+);
+
+it.effect(
+  "an agent does not learn where the providers of a linked machine send their requests",
+  () =>
+    Effect.gen(function* () {
+      const { a } = yield* setupDelegation({ box: { providers: [behind(codex, proxy)] } });
+      const listed = yield* a.call("orchestrator_capabilities", {
+        environmentId: box.environmentId,
+      });
+      expect(listed.structuredContent).toMatchObject({
+        providers: [{ providerInstanceId: codex.instanceId }],
+      });
+      expect(JSON.stringify(listed)).not.toContain("proxy.test");
+    }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
+);
+
+const ownPlan = "https://other.test:8443";
+const named = { target: { environmentId: box.environmentId } };
+const noReply = () => new Response(null, { status: 502 });
+/** An answer to the launch that says nothing of the thread it started. */
+const emptyReply = () =>
+  Response.json({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "{}" }] } });
+
+it.effect.each<{
+  readonly name: string;
+  readonly send: Record<string, unknown>;
+  readonly reply: () => Response;
+  /** Where Codex' requests go there. */
+  readonly codexAt?: string;
+  /** The launch itself was lost, not only its reply. */
+  readonly neverRan?: true;
+  readonly gets: string;
+}>([
+  { name: "a lost reply of a named machine", send: named, reply: noReply, gets: opus },
+  { name: "an unusable reply of a named machine", send: named, reply: emptyReply, gets: opus },
+  { name: "a lost reply of the machine set for workers", send: {}, reply: noReply, gets: opus },
+  {
+    name: "a launch that never reached the machine set for workers, with a plan of its own",
+    send: {},
+    reply: noReply,
+    codexAt: ownPlan,
+    neverRan: true,
+    gets: modelSelection.model,
+  },
+])(
+  "the key in the error after $name finds the task or starts it once",
+  ({ send, reply, codexAt = proxy, neverRan = false, gets }) =>
+    Effect.gen(function* () {
+      const native = yield* FetchHttpClient.Fetch;
+      const relay = yield* Ref.make<ReadonlySet<string>>(new Set(["codex"]));
+      let lost = true;
+      let launches = 0;
+      const fetch: typeof globalThis.fetch = async (input, init) => {
+        const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : "";
+        if (!body.includes('"t3_thread_launch"')) return native(input, init);
+        launches += 1;
+        if (lost && neverRan) return reply();
+        const response = await native(input, init);
+        return lost ? reply() : response;
+      };
+      yield* Effect.gen(function* () {
+        const { thread, a } = yield* setupDelegation({
+          here: {
+            workersOn: "target" in send ? undefined : box.environmentId,
+            providers: [codex, opusHere, neonHere],
+          },
+          box: { providers: [behind(codex, codexAt), behind(opusThere, proxy)] },
+        });
+        const failed = yield* delegateUnnamed(a, send);
+        expect(failed.isError).toBe(true);
+        // It may run there, so nothing else is started as well.
+        expect(launches).toBe(1);
+        const running = yield* Ref.get(thread.launched);
+        expect(running === null).toBe(neverRan);
+        const model = Ref.get(thread.launchedWith).pipe(
+          Effect.map((launch) => launch?.modelSelection?.model),
+        );
+        if (!neverRan) expect(yield* model).toBe(gets);
+        const key = /clientRequestId \\*"([^"\\]+)/.exec(JSON.stringify(failed.content))?.[1];
+        expect(key).toBeDefined();
+        lost = false;
+        // Meanwhile nothing there has room any more, and still that is where it runs.
+        if (!neverRan) yield* Ref.set(relay, new Set(["codex", "claude"]));
+        const found = yield* delegateUnnamed(a, { ...send, clientRequestId: key });
+        const started = yield* Ref.get(thread.launched);
+        // The machine there answers a key it knows with the thread it has, whatever model comes along.
+        if (neverRan) expect(yield* model).toBe(gets);
+        else expect(started).toBe(running);
+        expect(found.structuredContent).toMatchObject({ remoteChild: { threadId: started } });
+      }).pipe(
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+        Effect.provideService(PlanRoom, Ref.get(relay)),
+        Effect.provideService(PlanRoomProxy, Effect.succeed(proxy)),
+        Effect.provideService(RemoteDelegation.FollowRetrySchedule, Schedule.recurs(0)),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a task starts here when the machine for workers surely did not take it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { thread, b, a } = yield* setupDelegation({ here: { workersOn: box.environmentId } });
+      yield* Ref.set(b.descriptor, descriptorOf("environment-elsewhere", "Elsewhere"));
+      const key = { clientRequestId: "once" };
+      const result = yield* delegateUnnamed(a, key);
+      expect(result.isError, JSON.stringify(result.content)).toBe(false);
+      const started = result.structuredContent as { childThreadId: string; startedHere: string };
+      expect(started.startedHere).toContain("because Box could not take it");
+
+      // The same call again, now that the box answers, is still the task here.
+      yield* Ref.set(b.descriptor, box);
+      const again = yield* delegateUnnamed(a, key);
+      expect(again.structuredContent).toMatchObject({ childThreadId: started.childThreadId });
+      expect(yield* Ref.get(thread.launched)).toBeNull();
+
+      // With a description of the box, a check that gets no answer keeps a task here.
+      yield* a.settings.updateSettings({
+        workerEnvironmentNotes: { [box.environmentId]: "It has: app." },
+      });
+      const unsure = yield* delegateUnnamed(a);
+      expect(unsure.structuredContent).toMatchObject({
+        startedHere: expect.stringContaining("got no answer"),
+      });
+      expect(yield* Ref.get(thread.launched)).toBeNull();
+
+      // A named machine is never replaced by this one.
+      yield* Ref.set(b.descriptor, descriptorOf("environment-elsewhere", "Elsewhere"));
+      const named = yield* delegateUnnamed(a, { target: { environmentId: box.environmentId } });
+      expect(named.isError).toBe(true);
+      expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(2);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a lost launch reply is recovered with the same key and one result", () =>
+  Effect.gen(function* () {
+    const native = yield* FetchHttpClient.Fetch;
+    const launches: string[] = [];
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : "";
+      const response = await native(input, init);
+      if (!body.includes('"t3_thread_launch"')) return response;
+      const rpc: { params: { arguments: { clientRequestId: string } } } = JSON.parse(body);
+      launches.push(rpc.params.arguments.clientRequestId);
+      return launches.length === 1 ? new Response(null, { status: 502 }) : response;
+    };
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const { thread, a } = yield* setupDelegation({ startRemote: true });
+        const delegated = yield* delegateToBox(a);
+        expect(launches).toEqual([expect.any(String), launches[0]]);
+        yield* Ref.set(thread.reply, "Recovered.");
+        yield* Ref.set(thread.status, "completed");
+        yield* Deferred.succeed(thread.finished, undefined);
+        expect((yield* taskResult(a, delegated.taskId))?.result).toBe("Recovered.");
+        expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toHaveLength(
+          1,
+        );
+      }),
+    ).pipe(
+      Effect.provide(NodeHttpServer.layerTest),
+      Effect.provideService(FetchHttpClient.Fetch, fetch),
+      Effect.provideService(RemoteDelegation.FollowRetrySchedule, Schedule.recurs(1)),
+    );
+  }),
+);
+
+it.effect("a paused machine takes no new task, not even one that names it", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { thread, a } = yield* setupDelegation({ here: { workersOn: box.environmentId } });
+      const pause = (paused: Record<string, string>) =>
+        a.settings.updateSettings({ workerEnvironmentPaused: paused });
+      const named = { target: { environmentId: box.environmentId } };
+      const before = yield* delegateUnnamed(a, { ...named, clientRequestId: "before" });
+      expect(before.structuredContent).toMatchObject({ remoteChild: expect.anything() });
+      const launched = yield* Ref.get(thread.launched);
+
+      yield* pause({ [box.environmentId]: "Box is full." });
+      const here = {
+        childThreadId: expect.any(String),
+        startedHere: expect.stringContaining("Box takes no new tasks for now: Box is full."),
+      };
+      const during = yield* delegateUnnamed(a, { ...named, clientRequestId: "during" });
+      expect(during.isError, JSON.stringify(during.content)).toBe(false);
+      expect(during.structuredContent).toMatchObject(here);
+      expect((yield* delegateUnnamed(a)).structuredContent).toMatchObject(here);
+      expect(yield* Ref.get(thread.launched)).toBe(launched);
+      // What went there before is still found there.
+      const again = yield* delegateUnnamed(a, { ...named, clientRequestId: "before" });
+      expect(again.structuredContent).toMatchObject({
+        taskId: (before.structuredContent as { taskId: string }).taskId,
+        remoteChild: expect.anything(),
+      });
+
+      // Afterwards a retry of the one that started here does not start it there as well.
+      yield* pause({});
+      const retried = yield* delegateUnnamed(a, { ...named, clientRequestId: "during" });
+      expect(retried.structuredContent).toMatchObject({
+        taskId: (during.structuredContent as { taskId: string }).taskId,
+      });
+      expect(yield* Ref.get(thread.launched)).toBe(launched);
+      const after = yield* delegateUnnamed(a, named);
+      expect(after.structuredContent).toMatchObject({ remoteChild: expect.anything() });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a pause also keeps the tasks here that were still being decided", () =>
+  Effect.gen(function* () {
+    const native = yield* FetchHttpClient.Fetch;
+    const asked = Promise.withResolvers<void>();
+    const paused = Promise.withResolvers<void>();
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : "";
+      const response = await native(input, init);
+      if (body.includes('"t3_project_list"')) {
+        asked.resolve();
+        await paused.promise;
+      }
+      return response;
+    };
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const { thread, a } = yield* setupDelegation({ here: { workersOn: box.environmentId } });
+        const deciding = yield* Effect.all(
+          Array.from({ length: 10 }, () => delegateUnnamed(a)),
+          { concurrency: "unbounded" },
+        ).pipe(Effect.forkChild);
+        yield* Effect.promise(() => asked.promise);
+        yield* a.settings.updateSettings({
+          workerEnvironmentPaused: { [box.environmentId]: "Box is full." },
+        });
+        paused.resolve();
+        const burst = yield* Fiber.join(deciding);
+        for (const result of burst) {
+          expect(result.isError, JSON.stringify(result.content)).toBe(false);
+          expect(result.structuredContent).toMatchObject({
+            childThreadId: expect.any(String),
+            startedHere: expect.stringContaining("takes no new tasks for now: Box is full."),
+          });
+        }
+        expect(yield* Ref.get(thread.launched)).toBeNull();
+      }),
+    ).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch));
+  }).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a task whose start there was not confirmed starts nowhere else", () =>
+  Effect.gen(function* () {
+    const native = yield* FetchHttpClient.Fetch;
+    let loseLaunch = true;
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const body = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : "";
+      const response = await native(input, init);
+      return loseLaunch && body.includes('"t3_thread_launch"')
+        ? new Response(null, { status: 502 })
+        : response;
+    };
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const { thread, b, a } = yield* setupDelegation({
+          here: { workersOn: box.environmentId },
+        });
+        const lost = yield* delegateUnnamed(a);
+        expect(lost.isError).toBe(true);
+        const key = /clientRequestId \\*"([^"\\]+)/.exec(JSON.stringify(lost.content))?.[1];
+        expect(key).toBeDefined();
+        const running = yield* Ref.get(thread.launched);
+        expect(running).not.toBeNull();
+
+        // Even once the box is out of reach, the lost launch may have started it.
+        yield* Ref.set(b.descriptor, descriptorOf("environment-elsewhere", "Elsewhere"));
+        const cut = yield* delegateUnnamed(a, { clientRequestId: key });
+        expect(cut.isError).toBe(true);
+        expect((yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents).toEqual([]);
+
+        // The retry goes where the first try went, also once workers start here again, and is not
+        // judged anew: a check would find no model here and keep it.
+        yield* a.settings.updateSettings({
+          workerEnvironmentId: null,
+          workerEnvironmentNotes: { [box.environmentId]: "It has: app." },
+        });
+        yield* Ref.set(b.descriptor, box);
+        loseLaunch = false;
+        const found = yield* delegateUnnamed(a, { clientRequestId: key });
+        expect(found.structuredContent).toMatchObject({ remoteChild: { threadId: running } });
+
+        // The box knows a repeated launch only within one link, so a new link repeats none.
+        loseLaunch = true;
+        const target = { environmentId: box.environmentId };
+        const again = { clientRequestId: "over-a-new-link", target };
+        yield* delegateUnnamed(a, again);
+        const second = yield* Ref.get(thread.launched);
+        yield* TestClock.adjust("1 second");
+        yield* linkTo(a.links, b, "full-access");
+        loseLaunch = false;
+        const relinked = yield* delegateUnnamed(a, again);
+        expect(relinked.isError).toBe(true);
+        expect(yield* Ref.get(thread.launched)).toBe(second);
+      }),
+    ).pipe(
+      Effect.provide(NodeHttpServer.layerTest),
+      Effect.provideService(FetchHttpClient.Fetch, fetch),
+      Effect.provideService(RemoteDelegation.FollowRetrySchedule, Schedule.recurs(1)),
+    );
+  }),
+);
+
+it.effect("a parent hears once that a machine with its tasks has gone silent", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const thread = yield* makeBoxThread;
+      const b = yield* serveBox(thread);
+      const offers = yield* SubscriptionRef.make<
+        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+      >([]);
+      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+      const retries = yield* steppedRetries;
+      const a = yield* makeLaptop(database, offers).pipe(
+        Effect.provideService(RemoteDelegation.FollowRetrySchedule, retries.schedule),
+      );
+      yield* linkTo(a.links, b, "full-access");
+      yield* seedParent(a);
+      yield* Ref.set(
+        thread.afterLaunch,
+        Ref.set(b.descriptor, descriptorOf("environment-elsewhere", "Elsewhere")),
+      );
+      const { taskId } = yield* delegateToBox(a);
+      const notices = a.orchestrator
+        .getThreadProjection(parentThreadId)
+        .pipe(
+          Effect.map(({ messages }) =>
+            messages.filter((message) => message.notification?.summary === "No contact with Box"),
+          ),
+        );
+      yield* Queue.take(retries.failed);
+      const tryAgainAfter = (minutes: number) =>
+        TestClock.adjust(`${minutes} minutes`).pipe(
+          Effect.andThen(Queue.offer(retries.retry, undefined)),
+          Effect.andThen(Queue.take(retries.failed)),
+        );
+      yield* tryAgainAfter(9);
+      expect(yield* notices).toEqual([]);
+      yield* tryAgainAfter(1);
+      yield* tryAgainAfter(1);
+      const told = yield* notices;
+      expect(told).toHaveLength(1);
+      expect(told[0]?.text).toContain(taskId);
+
+      // The report still comes once the box is back.
+      yield* Ref.set(thread.reply, "Done meanwhile.");
+      yield* Ref.set(thread.status, "completed");
+      yield* Deferred.succeed(thread.finished, undefined);
+      yield* Ref.set(b.descriptor, box);
+      yield* Queue.offer(retries.retry, undefined);
+      expect(yield* taskResult(a, taskId)).toMatchObject({ result: "Done meanwhile." });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("releases only the claims on the box that a readable parent here has no task for", () =>

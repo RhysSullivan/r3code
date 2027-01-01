@@ -655,6 +655,17 @@ it.live.each([
           threadId,
           orderKey: "gm",
         });
+        // The chat that lists it does so from there too, wherever that chat is.
+        const chat = { threadId: ThreadId.make("thread:chat"), title: "The chat" };
+        const environmentId =
+          lost === 0 ? EnvironmentId.make("environment:elsewhere") : box.environmentId;
+        yield* a.orchestrator.dispatch({
+          type: "thread.captain.assign",
+          commandId: CommandId.make("command:list:laptop-login"),
+          threadId,
+          captainThreadId: null,
+          listUnder: { ...chat, environmentId },
+        });
         const reviewComment = {
           version: 1,
           kind: "review-comment",
@@ -765,6 +776,7 @@ it.live.each([
         expect(there.thread.historyOrigin).toBe("v1_import");
         expect(pinnedAt).toBeDefined();
         expect(there.thread).toMatchObject({ pinnedAt, pinOrderKey: "gm" });
+        expect(there.thread.startedFor).toEqual(lost === 0 ? { ...chat, environmentId } : chat);
         expect(there.messages.some((message) => message.text.includes("LAPTOP_QUESTION"))).toBe(
           lost > 0,
         );
@@ -987,6 +999,40 @@ it.live("a thread moves with the conversation it shows, across forks and rewinds
       });
       yield* rewind(yield* send(forkId, "REWOUND_IN_FORK"));
 
+      const asked = yield* send(threadId, "TO_CAPTAIN");
+      const source = yield* a.orchestrator.getThreadProjection(threadId);
+      const hidden = source.turnItems.findLast((item) => item.type === "assistant_message")!;
+      const promoted = {
+        ...source.thread,
+        captain: { promotedAt: DateTime.formatIso(asked.requestedAt) },
+      };
+      yield* a.sink.write({
+        events: [
+          {
+            type: "thread.metadata-updated",
+            id: EventId.make("event:captain"),
+            threadId,
+            occurredAt: asked.requestedAt,
+            payload: promoted,
+          },
+          {
+            type: "turn-item.updated",
+            id: EventId.make("event:sent"),
+            threadId,
+            occurredAt: hidden.updatedAt,
+            payload: {
+              ...hidden,
+              id: TurnItemId.make("turn-item:sent"),
+              ordinal: hidden.ordinal + 1,
+              type: "dynamic_tool",
+              toolName: "mcp__t3-code__message_user",
+              input: { message: "SENT_BY_CAPTAIN" },
+              output: { sentMessage: "SENT_BY_CAPTAIN" },
+            },
+          },
+        ],
+      });
+
       const reply = "assistant: laptop replied.";
       // A fork keeps showing a turn its source rewound later, so that turn moves too.
       expect(yield* moved(forkId)).toEqual([
@@ -997,7 +1043,13 @@ it.live("a thread moves with the conversation it shows, across forks and rewinds
         "user: IN_FORK",
         reply,
       ]);
-      expect(yield* moved(threadId)).toEqual(["user: BEFORE_FORK", reply]);
+      // A captain's own text stays hidden. What it sent the user moves.
+      expect(yield* moved(threadId)).toEqual([
+        "user: BEFORE_FORK",
+        reply,
+        "user: TO_CAPTAIN",
+        "assistant: SENT_BY_CAPTAIN",
+      ]);
     }),
   ).pipe(Effect.provide(layerTestHost)),
 );
@@ -1944,6 +1996,59 @@ it.live("a stalled upload does not block another thread's accepted move", () =>
       }),
     ).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch));
   }).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("an autonomous handoff can accept its own active turn without creating a move card", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const { root, laptopRepo, boxRepo } = yield* makeRepos;
+      const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+      const b = yield* serveBox(boxRepo, path.join(root, "box-state"), turns);
+      const releases = yield* Queue.unbounded<void>();
+      const a = yield* makeLaptop(laptopRepo, turns, Queue.take(releases));
+      yield* linkTo(a.links, b, "full-access");
+      yield* a.handoff.start_();
+      yield* createThread(a, laptopRepo);
+      yield* a.orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("command:send:direct-handoff"),
+        threadId,
+        messageId: MessageId.make("message:direct-handoff"),
+        text: "Move this when you are done.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+      });
+      yield* until(a.orchestrator, threadId, (projection) =>
+        projection.runs.some((run) => run.status === "running"),
+      );
+
+      const accepted = yield* a.handoff.start({
+        threadId,
+        environmentId: box.environmentId,
+        projectId: ProjectId.make("project:box"),
+        continuationPrompt: "Continue the remaining work.",
+        direct: true,
+      });
+      expect(accepted.state).toBe("pending");
+      const whileRunning = yield* a.orchestrator.getThreadProjection(threadId);
+      expect(whileRunning.turnItems.some((item) => item.type === "handoff_request")).toBe(false);
+
+      yield* Queue.offer(releases, undefined);
+      const departed = yield* until(
+        a.orchestrator,
+        threadId,
+        (projection) => projection.thread.handoff?.state === "departed",
+      );
+      if (departed.thread.handoff?.state !== "departed") {
+        return yield* Effect.die("direct handoff did not depart");
+      }
+      yield* idle(b.orchestrator, departed.thread.handoff.threadId);
+      expect((yield* Ref.get(turns)).at(-1)?.text).toContain("Continue the remaining work.");
+    }),
+  ).pipe(Effect.provide(layerTestHost)),
 );
 
 it.live(

@@ -965,6 +965,7 @@ describe("VcsStatusBroadcaster", () => {
               get: () => Effect.succeed(vcsDriver),
               resolve,
               detect: resolve,
+              isGitRepository: () => Effect.succeed(true),
             }),
           ),
         ),

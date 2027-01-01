@@ -1,12 +1,18 @@
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { OrchestratorToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
+import * as LinkedFiles from "../../../peer/LinkedFiles.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import * as ThreadHandoff from "../../../peer/handoff/ThreadHandoff.ts";
+import * as TopicProjectResponsibilities from "../../../topicProjects/TopicProjectResponsibilities.ts";
 import { readCaller } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
@@ -23,19 +29,47 @@ const UNMATCHED_WAIT_CODES = {
   foreground_subagent: "task_owned_by_foreground_subagent",
 } as const;
 
+export const shouldDirectlyHandoff = (
+  runtimeMode: RuntimeMode,
+  environmentId: EnvironmentId | undefined,
+  target: Pick<PeerLinkSummary, "status" | "access"> | undefined,
+) =>
+  environmentId !== undefined &&
+  runtimeMode !== "approval-required" &&
+  target?.status === "reachable" &&
+  target.access !== "read-only";
+
 const handlers = {
-  orchestrator_capabilities: McpToolAccess.reads((input) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.capabilities(scope, input);
-    }),
+  orchestrator_capabilities: McpToolAccess.afterForwarding(
+    McpToolAccess.reads((input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        return yield* service.capabilities(scope, input);
+      }),
+    ),
+    // Where its requests go is between the two servers, not for the agent that asks.
+    (_input, _environmentId, result) =>
+      Effect.succeed({
+        ...result,
+        providers: result.providers.map(({ endpoint: _, ...provider }) => provider),
+      }),
   ),
   delegate_task: McpToolAccess.actsAsCaller((input) =>
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.delegateTask(scope, input);
+      const { responsibilityId, ...task } = input;
+      if (responsibilityId === undefined) return yield* service.delegateTask(scope, task);
+      const { thread } = yield* McpInvocationContext.requireThreadScope(scope, "delegate_task");
+      // Checked first, so a wrong id starts no work that the list would not show.
+      const link = yield* TopicProjectResponsibilities.threadLinker(
+        thread.threadId,
+        responsibilityId,
+      );
+      const result = yield* service.delegateTask(scope, task);
+      yield* link(result, input.title);
+      return result;
     }),
   ),
   task_status: McpToolAccess.actsAsCaller(({ taskId }) =>
@@ -75,9 +109,9 @@ const handlers = {
   // Claude can start a turn by itself before T3 starts its run, so a live-run check would refuse the mark.
   t3_background_wait: McpToolAccess.readsAsCaller((input) =>
     Effect.gen(function* () {
-      const { scope, threads } = yield* readCaller();
+      const { scope, threads, caller: self } = yield* readCaller();
       const caller = yield* McpInvocationContext.requireThreadScope(scope, "t3_background_wait");
-      return yield* threads
+      const waited = yield* threads
         .awaitBackgroundTasks({
           threadId: caller.thread.threadId,
           taskIds: input.taskIds,
@@ -105,6 +139,16 @@ const handlers = {
                 });
           }),
         );
+      if (input.waiting === false || waited.matched.length === 0) return waited;
+      // Agents took what they said in such a turn for delivered, and urgent news sat unread.
+      const parentThreadId =
+        self?.lineage.relationshipToParent === "subagent" ? self.lineage.parentThreadId : null;
+      return parentThreadId === null
+        ? waited
+        : {
+            ...waited,
+            note: `The thread that gave you this task gets your answers to its own messages at once, and everything else only when this wait ends. If this turn found something it has to know or act on before then, send that with \`t3_thread_send\` to threadId ${parentThreadId}. Do not send progress.`,
+          };
     }),
   ),
   schedule_task: McpToolAccess.either(
@@ -135,7 +179,9 @@ const handlers = {
         enabled,
         freshSession,
         bindToCurrentThread,
+        gateScript,
         sendMode,
+        runModel,
       }) =>
         Effect.gen(function* () {
           if (scheduledTaskId === undefined) return yield* Effect.die("unreachable");
@@ -149,7 +195,9 @@ const handlers = {
             enabled,
             freshSession,
             bindToCurrentThread,
+            gateScript,
             sendMode,
+            runModel,
           });
         }),
     ),
@@ -229,7 +277,19 @@ const handlers = {
         Effect.gen(function* () {
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          return yield* service.sendToThread(scope, input);
+          // The files a linked worker names are on its machine, and whoever reads this is here.
+          const worker = McpInvocationContext.linkedWorker(scope);
+          const files = yield* Effect.serviceOption(LinkedFiles.LinkedFiles);
+          return yield* service.sendToThread(
+            scope,
+            // Only a link that acts as the user here may have this machine fetch files for it.
+            worker === undefined || scope.client?.access !== "full-access" || Option.isNone(files)
+              ? input
+              : {
+                  ...input,
+                  message: yield* files.value.bring(worker, input.message, "40 seconds"),
+                },
+          );
         }),
     ),
     // There the thread's parent is here, so only this side can make a follow-up a task.
@@ -252,8 +312,57 @@ const handlers = {
     (input) =>
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
+        const caller = yield* readCaller();
         const handoff = yield* ThreadHandoff.ThreadHandoff;
-        // An agent only asks: the user confirms in the thread and picks the machine.
+        const links = yield* PeerLinks.PeerLinks;
+        const environmentId = input.environmentId;
+        const canAttemptDirect =
+          scope.thread !== undefined &&
+          caller.limits.runtimeMode !== "approval-required" &&
+          environmentId !== undefined;
+        const linkedTarget = !canAttemptDirect
+          ? undefined
+          : yield* links.list.pipe(
+              Effect.mapError(
+                (error) =>
+                  new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: error.message,
+                  }),
+              ),
+              Effect.map((listed) => listed.find((link) => link.environmentId === environmentId)),
+            );
+        // Autonomous agents can move directly to a linked machine that answers now. A running
+        // turn is held safely until it ends, just like an accepted move card.
+        if (
+          canAttemptDirect &&
+          shouldDirectlyHandoff(caller.limits.runtimeMode, environmentId, linkedTarget)
+        ) {
+          return yield* handoff
+            .start({
+              threadId: scope.thread.threadId,
+              environmentId,
+              projectId: input.projectId,
+              continuationPrompt: input.continuationPrompt,
+              direct: true,
+            })
+            .pipe(
+              Effect.mapError(
+                (error) =>
+                  new OrchestratorMcpFailure({
+                    code:
+                      error.reason === "not_found"
+                        ? "thread_not_found"
+                        : error.reason === "refused"
+                          ? "invalid_request"
+                          : "orchestration_error",
+                    message: error.message,
+                  }),
+              ),
+            );
+        }
+        // Approval-required callers, unlinked/unreachable destinations, and omitted destinations
+        // keep the interactive card so the user can choose or link the machine.
         const proposed = yield* handoff
           .propose(scope, {
             environmentId: input.environmentId,
